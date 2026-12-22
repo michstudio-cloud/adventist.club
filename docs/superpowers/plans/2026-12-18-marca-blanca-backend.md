@@ -69,11 +69,25 @@ Lo que la app web da por cierto. Cambiar algo de aquí obliga a cambiar el plan 
 |---|---|---|
 | `GET /clubs/{club_id}/brand` | miembro activo del club, o permiso de logo | `ClubBrandOut` (404 `club_brand_not_set` si no hay fila) |
 | `PATCH /clubs/{club_id}/brand` | permiso de logo | crea la fila si falta; `ClubBrandOut` |
-| `POST`, `DELETE /media/clubs/{club_id}/brand/{kind}` | permiso de logo | `kind` ∈ `icon`, `wordmark`, `cover`, `share`; multipart `file`; `ClubBrandOut` |
+| `POST`, `DELETE /media/clubs/{club_id}/brand/{kind}` | permiso de logo | `kind` ∈ `icon`, `wordmark`, `cover`, `share`; multipart `file`; `ClubBrandOut`. `DELETE` responde 404 `club_brand_not_set` si el club no tiene marca |
 | `GET /clubs/{club_id}/sites` | permiso de logo | lista de `ClubSiteRow` |
 | `POST /clubs/{club_id}/sites` | MASTER | `{host, kind}` → `ClubSiteRow` (queda `pending`) |
 | `PATCH /club-sites/{site_id}` | MASTER | `{status?: "active"|"disabled", is_primary?: true}` → `ClubSiteRow` |
 | `DELETE /club-sites/{site_id}` | MASTER | 204 |
+
+**`sites/resolve` es sólo para el servidor de la app**: su proxy nunca debe exponer esa ruta a los navegadores (la vista previa `?slug=` y la exención de límite se conceden por `X-Proxy-Auth`, que el proxy añade).
+
+### Rutas que el API pone en los correos de un sitio de club
+
+La app debe servirlas en el dominio de cada club:
+
+- `/verify-email?token=…` — verificación pedida desde el sitio del club.
+- `/reset-password?token=…` — sólo para miembros activos de ese club sin ningún rol de administración; al resto le llega el enlace de la plataforma, aunque lo pida desde el sitio del club.
+- `/auth/login` — el botón de la bienvenida.
+- `/join?t=…` — invitación a ese club.
+- `/invitacion?t=…` — sólo en una invitación de organización de ese mismo club cuyo `return_to` sea su dominio.
+
+`/consent?t=…` se envía siempre con el origen de la plataforma, nunca con el de un club.
 
 ## Review Focus
 

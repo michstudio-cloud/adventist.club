@@ -76,8 +76,10 @@ Orden de despliegue: cualquiera. Si sólo uno de los dos lados lo tiene, todo si
 (la API ignora la cabecera o la web no la manda).
 
 El mismo secreto es el que hace creíble `X-Site-Host` (marca blanca por club), la vista previa
-`GET /sites/resolve?slug=` y la exención de límite de esa ruta: sin él en los dos lados, los correos
-salen con la marca de la plataforma.
+`GET /sites/resolve?slug=` y la exención de límite de esa ruta. Sin él (el mismo valor en los dos
+lados), los correos de verificación, recuperación de contraseña y bienvenida salen con la marca de la
+plataforma. La invitación a un club no depende del secreto (usa el dominio principal del club) y el
+correo de consentimiento es siempre de la plataforma.
 
 ## Nodo local del evento
 
