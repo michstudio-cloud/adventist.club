@@ -61,14 +61,17 @@ async def require_logo_rights(db: AsyncSession, actor: User, club: Organization)
         raise HTTPException(status.HTTP_409_CONFLICT, CLUB_NOT_LIVE)
 
 
-def validate(data: bytes, content_type: str, *, codes: str = "club_logo") -> str:
-    """-> the extension. 415 for anything but a real WebP/PNG/JPEG, 413 over 300 KB, 422 over
-    512 px on a side. `codes` prefixes the error details (the event logo reuses these rules
-    with `event_logo_*`)."""
+def validate(data: bytes, content_type: str, *, codes: str = "club_logo",
+             max_bytes: int = LOGO_MAX_BYTES,
+             max_px: tuple[int, int] = (LOGO_MAX_PX, LOGO_MAX_PX)) -> str:
+    """-> the extension. 415 for anything but a real WebP/PNG/JPEG, 413 over `max_bytes`, 422
+    over `max_px` (width, height); the defaults are the logo's: 300 KB and 512 px on a side.
+    `codes` prefixes the error details (the event logo reuses these rules with
+    `event_logo_*`, the brand images with `club_brand_image_*`)."""
     extension = LOGO_TYPES.get(content_type)
     if extension is None or not data or not storage.content_matches_type(data, content_type):
         raise HTTPException(status.HTTP_415_UNSUPPORTED_MEDIA_TYPE, f"{codes}_images_only")
-    if len(data) > LOGO_MAX_BYTES:
+    if len(data) > max_bytes:
         raise HTTPException(status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, f"{codes}_too_large")
     try:
         from PIL import Image
@@ -77,7 +80,7 @@ def validate(data: bytes, content_type: str, *, codes: str = "club_logo") -> str
             width, height = image.size
     except Exception:
         raise HTTPException(status.HTTP_415_UNSUPPORTED_MEDIA_TYPE, f"{codes}_unreadable")
-    if width > LOGO_MAX_PX or height > LOGO_MAX_PX or width < 1 or height < 1:
+    if width > max_px[0] or height > max_px[1] or width < 1 or height < 1:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, f"{codes}_too_big")
     return extension
 

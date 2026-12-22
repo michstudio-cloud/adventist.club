@@ -1,25 +1,33 @@
 """A club's own brand (035_club_sites.sql, `club_brands`): at most one row per club.
 
+Its images are stored at `clubs/<club_id>/brand-<kind>-<sha256[:16]>.<ext>` in the PUBLIC
+media bucket (`IMAGE_KINDS` has each one's limits), so every new image is a new URL.
+
 Who changes it is who changes the club logo (`club_logo.require_logo_rights`; the router
 checks). Nothing here commits: the caller does, so the change and its audit row go together.
 """
 from __future__ import annotations
 
+import hashlib
+import io
 import itertools
 import re
 import uuid
 from collections.abc import Iterator
+from dataclasses import dataclass
 
-from fastapi import HTTPException, Request, status
+from fastapi import HTTPException, Request, UploadFile, status
 from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db import violated_constraint
+from app.config import settings
 from app.models import ClubBrand, Organization, User
 from app.schemas.club_site import ClubBrandOut, ClubBrandPatch
 from app.security import utcnow
+from app.services import club_logo, storage
 from app.services.audit import record_audit
 from app.text import slugify
 
@@ -39,6 +47,30 @@ SLUG_TAKEN = "club_brand_slug_taken"
 COLOR_REQUIRED = "club_brand_color_required"
 NOT_SET = "club_brand_not_set"
 FORBIDDEN = "club_brand_forbidden"
+
+IMAGE_CODES = "club_brand_image"
+IMAGE_UNKNOWN_KIND = f"{IMAGE_CODES}_unknown_kind"
+IMAGE_NOT_SQUARE = f"{IMAGE_CODES}_not_square"
+IMAGE_TOO_SMALL = f"{IMAGE_CODES}_too_small"
+STORAGE_NOT_CONFIGURED = "Almacenamiento no configurado"
+# The smallest side of a square image (the icon is what a phone installs).
+SQUARE_MIN_PX = 512
+
+
+@dataclass(frozen=True)
+class ImageRule:
+    column: str
+    max_px: tuple[int, int]  # width, height
+    max_bytes: int
+    square: bool
+
+
+IMAGE_KINDS: dict[str, ImageRule] = {
+    "icon": ImageRule("icon_url", (1024, 1024), 500 * 1024, square=True),
+    "wordmark": ImageRule("wordmark_url", (1600, 600), 300 * 1024, square=False),
+    "cover": ImageRule("cover_url", (2400, 2400), 900 * 1024, square=False),
+    "share": ImageRule("share_image_url", (1600, 1600), 600 * 1024, square=False),
+}
 
 # What `null` means for the columns that cannot be empty.
 _DEFAULTS = {"font": "geist", "scheme": "auto", "published": False}
@@ -140,6 +172,72 @@ async def apply_patch(db: AsyncSession, club: Organization, brand: ClubBrand,
                  details=f"Brand of {club.name} updated", metadata={"changed": changed},
                  request=request)
     return brand
+
+
+def image_rule(kind: str) -> ImageRule:
+    rule = IMAGE_KINDS.get(kind)
+    if rule is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, IMAGE_UNKNOWN_KIND)
+    return rule
+
+
+def _check_square(data: bytes) -> None:
+    from PIL import Image
+
+    with Image.open(io.BytesIO(data)) as image:
+        width, height = image.size
+    if width != height:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, IMAGE_NOT_SQUARE)
+    if width < SQUARE_MIN_PX:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, IMAGE_TOO_SMALL)
+
+
+async def store_image(db: AsyncSession, actor: User, club: Organization, brand: ClubBrand,
+                      kind: str, file: UploadFile, request: Request | None) -> str | None:
+    """Uploads and points the brand at it. -> the previous key (to delete after the commit)."""
+    rule = image_rule(kind)
+    if not settings.storage_configured:
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, STORAGE_NOT_CONFIGURED)
+    content_type = (file.content_type or "").split(";")[0].strip().lower()
+    if file.size is not None and file.size > rule.max_bytes:
+        raise HTTPException(status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, f"{IMAGE_CODES}_too_large")
+    data = await file.read(rule.max_bytes + 1)
+    extension = club_logo.validate(data, content_type, codes=IMAGE_CODES,
+                                   max_bytes=rule.max_bytes, max_px=rule.max_px)
+    if rule.square:
+        _check_square(data)
+    key = f"clubs/{club.id}/brand-{kind}-{hashlib.sha256(data).hexdigest()[:16]}{extension}"
+    try:
+        url, key = await storage.upload_bytes_at(key, data, content_type)
+    except storage.StorageNotConfigured:
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, STORAGE_NOT_CONFIGURED)
+    except storage.StorageError as exc:
+        raise HTTPException(status.HTTP_502_BAD_GATEWAY, str(exc))
+    previous = club_logo.own_key(club, getattr(brand, rule.column))
+    setattr(brand, rule.column, url)
+    brand.updated_at = utcnow()
+    brand.updated_by = actor.id
+    record_audit(db, action="CLUB_BRAND_IMAGE_UPDATE", entity_type="ORGANIZATION",
+                 entity_id=club.id, actor=actor, details=f"Brand image of {club.name} updated",
+                 metadata={"kind": kind, "key": key}, request=request)
+    return previous if previous != key else None
+
+
+def clear_image(db: AsyncSession, actor: User, club: Organization, brand: ClubBrand,
+                kind: str, request: Request | None) -> str | None:
+    """Removes the image, if there is one. -> its key (to delete after the commit)."""
+    rule = image_rule(kind)
+    url = getattr(brand, rule.column)
+    if url is None:
+        return None
+    previous = club_logo.own_key(club, url)
+    setattr(brand, rule.column, None)
+    brand.updated_at = utcnow()
+    brand.updated_by = actor.id
+    record_audit(db, action="CLUB_BRAND_IMAGE_DELETE", entity_type="ORGANIZATION",
+                 entity_id=club.id, actor=actor, details=f"Brand image of {club.name} removed",
+                 metadata={"kind": kind, "key": previous}, request=request)
+    return previous
 
 
 def public_name(club: Organization, brand: ClubBrand) -> str:

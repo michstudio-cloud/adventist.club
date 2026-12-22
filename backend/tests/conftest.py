@@ -8,6 +8,7 @@ reached, every test that needs it is skipped.
 
 import asyncio
 import os
+import threading
 import uuid
 
 TEST_DATABASE_URL = os.environ.get("TEST_DATABASE_URL", "postgresql://test@127.0.0.1:55432/etl")
@@ -32,6 +33,7 @@ import pytest  # noqa: E402
 import pytest_asyncio  # noqa: E402
 from sqlalchemy import text  # noqa: E402
 
+from app.config import settings  # noqa: E402
 from app.db import (  # noqa: E402
     SessionLocal,
     connect_args_for,
@@ -40,6 +42,7 @@ from app.db import (  # noqa: E402
 )
 from app.main import app  # noqa: E402
 from app.security import create_access_token  # noqa: E402
+from app.services import storage  # noqa: E402
 
 # Every row created by this run carries this prefix, so cleanup is surgical.
 RUN = "t" + uuid.uuid4().hex[:8]
@@ -83,6 +86,29 @@ async def client():
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as http:
         yield http
     await engine.dispose()
+
+
+class FakeR2:
+    def __init__(self):
+        self.objects = []
+        self.threads = []
+
+    def put_object(self, **kwargs):
+        self.threads.append(threading.current_thread())
+        self.objects.append(kwargs)
+
+
+@pytest.fixture
+def r2(monkeypatch):
+    """R2 "configured", with the boto3 client replaced by an in-memory fake."""
+    fake = FakeR2()
+    monkeypatch.setattr(settings, "R2_ACCOUNT_ID", "acct")
+    monkeypatch.setattr(settings, "R2_ACCESS_KEY_ID", "key-id")
+    monkeypatch.setattr(settings, "R2_SECRET_ACCESS_KEY", "secret")
+    monkeypatch.setattr(settings, "R2_BUCKET_NAME", "test-bucket")
+    monkeypatch.setattr(settings, "R2_PUBLIC_URL", "https://media.test/")
+    monkeypatch.setattr(storage, "get_client", lambda: fake)
+    return fake
 
 
 class Factory:

@@ -19,29 +19,6 @@ PDF = b"%PDF-1.7\n" + b"\x00" * 64
 SVG = b'<?xml version="1.0"?><svg xmlns="http://www.w3.org/2000/svg"><circle r="4"/></svg>'
 
 
-class FakeR2:
-    def __init__(self):
-        self.objects = []
-        self.threads = []
-
-    def put_object(self, **kwargs):
-        self.threads.append(threading.current_thread())
-        self.objects.append(kwargs)
-
-
-@pytest.fixture
-def r2(monkeypatch):
-    """R2 "configured", with the boto3 client replaced by an in-memory fake."""
-    fake = FakeR2()
-    monkeypatch.setattr(settings, "R2_ACCOUNT_ID", "acct")
-    monkeypatch.setattr(settings, "R2_ACCESS_KEY_ID", "key-id")
-    monkeypatch.setattr(settings, "R2_SECRET_ACCESS_KEY", "secret")
-    monkeypatch.setattr(settings, "R2_BUCKET_NAME", "test-bucket")
-    monkeypatch.setattr(settings, "R2_PUBLIC_URL", "https://media.test/")
-    monkeypatch.setattr(storage, "get_client", lambda: fake)
-    return fake
-
-
 async def _upload(client, user, data, content_type, folder=None, filename="file.bin"):
     return await client.post(
         UPLOAD,
