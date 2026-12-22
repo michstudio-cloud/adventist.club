@@ -6,6 +6,8 @@ app's server only (the router checks). `X-Site-Host` is believed only from that 
 
 The access e-mails take the club's brand from here: of the request's site, or of the club's
 primary domain. A brand that cannot be read never fails the request: the mail is the platform's.
+A club controls its own domain, so a password reset only goes there for the club's own accounts
+(`brand_for_account`).
 """
 from __future__ import annotations
 
@@ -20,11 +22,13 @@ from fastapi import HTTPException, Request
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models import ClubBrand, ClubSite, Organization
+from app.models import ClubBrand, ClubSite, Organization, User
 from app.rate_limit import proxy_authenticated
+from app.rbac import effective_roles
 from app.schemas.club_site import ClubSiteOut, SiteBrandOut, SiteClubOut
 from app.schemas.ministry import MinistryRef
-from app.services import club_brand, club_logo, club_sites
+from app.security import ADMIN_ROLES
+from app.services import club_brand, club_logo, club_sites, memberships
 from app.services.email import EmailBrand
 
 logger = logging.getLogger(__name__)
@@ -113,24 +117,63 @@ def email_brand(resolved: ResolvedSite | None) -> EmailBrand | None:
         return None
 
 
+@dataclass(frozen=True)
+class SiteBrand:
+    """The brand of a club's site and whose it is: plain values, safe in a background task."""
+
+    brand: EmailBrand
+    club_id: uuid.UUID
+
+
 async def _brand_or_none(
     db: AsyncSession, lookup: Callable[[], Awaitable[ResolvedSite | None]]
-) -> EmailBrand | None:
+) -> SiteBrand | None:
     await db.flush()  # a failure of the caller's own writes stays the caller's
     try:
         # A savepoint: a failed query must not abort the caller's transaction.
         async with db.begin_nested():
-            return email_brand(await lookup())
+            resolved = await lookup()
+            brand = email_brand(resolved)
+            return SiteBrand(brand, resolved.club.id) if brand else None
     except Exception:
         logger.exception("could not resolve the club brand of an e-mail")
         return None
 
 
-async def email_brand_for_request(request: Request, db: AsyncSession) -> EmailBrand | None:
-    """The brand of the club site the request came from, if it came from one."""
+async def site_brand_for_request(request: Request, db: AsyncSession) -> SiteBrand | None:
+    """The brand, and the club, of the site the request came from, if it came from one."""
     if trusted_site_host(request) is None:
         return None  # no query for who does not use a club site
     return await _brand_or_none(db, lambda: request_site(request, db))
+
+
+async def email_brand_for_request(request: Request, db: AsyncSession) -> EmailBrand | None:
+    """`site_brand_for_request` for a mail that carries nothing of value outside that club."""
+    site = await site_brand_for_request(request, db)
+    return site.brand if site else None
+
+
+async def brand_for_account(
+    db: AsyncSession, site: SiteBrand | None, user: User
+) -> EmailBrand | None:
+    """The site's brand for a mail with a secret that opens `user`'s account; None (the
+    platform's mail) unless the account is the club's own.
+
+    The link leads to the club's domain, and whoever controls that domain can read it. So: an
+    ACTIVE member of that club, none of whose roles, principal or not, is administrative."""
+    if site is None:
+        return None
+    try:
+        async with db.begin_nested():
+            membership = await memberships.active_membership(db, user.id)
+            if membership is None or membership.club_id != site.club_id:
+                return None
+            if any(scoped.role in ADMIN_ROLES for scoped in await effective_roles(db, user)):
+                return None
+            return site.brand
+    except Exception:
+        logger.exception("could not tell whether an account is the club's own")
+        return None
 
 
 async def email_brand_for_club(db: AsyncSession, club_id: uuid.UUID) -> EmailBrand | None:
@@ -140,7 +183,8 @@ async def email_brand_for_club(db: AsyncSession, club_id: uuid.UUID) -> EmailBra
         primary = await club_sites.primary_site(db, club_id)
         return await resolve_host(db, primary.host) if primary else None
 
-    return await _brand_or_none(db, lookup)
+    site = await _brand_or_none(db, lookup)
+    return site.brand if site else None
 
 
 def brand_kwargs(brand: EmailBrand | None) -> dict:

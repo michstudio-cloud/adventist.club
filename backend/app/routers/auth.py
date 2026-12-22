@@ -735,17 +735,19 @@ async def verify_email_link_post(
 # Password reset
 # ----------------------------------------------------------------------------
 async def _process_forgot_password(
-    email: str, host: str | None = None, brand: email_service.EmailBrand | None = None
+    email: str, host: str | None = None, site: site_context.SiteBrand | None = None
 ) -> None:
     """
     Runs after the response has been sent, so the response time is identical
-    whether or not the account exists. Own session, one transaction.
+    whether or not the account exists. Own session, one transaction. That is also
+    why whether this account may get the club's link is decided here.
     """
     try:
         async with SessionLocal() as db:
             user = (await db.execute(select(User).where(User.email == email))).scalar_one_or_none()
             if user is None:
                 return
+            brand = await site_context.brand_for_account(db, site, user)
             await verification.invalidate_tokens(db, user.id, verification.PASSWORD_RESET)
             token_row = verification.stage_token(db, user.id, verification.PASSWORD_RESET)
             await db.commit()
@@ -764,11 +766,11 @@ async def forgot_password(
     request: Request, payload: ForgotPasswordRequest, background: BackgroundTasks
 ):
     FORGOT_PASSWORD_ACCOUNT_LIMIT.hit(payload.email)
-    # The brand depends on the site, never on the account: reading it here tells nothing.
+    # This depends on the site, never on the account: reading it here tells nothing.
     async with SessionLocal() as db:
-        brand = await site_context.email_brand_for_request(request, db)
+        site = await site_context.site_brand_for_request(request, db)
     background.add_task(
-        _process_forgot_password, payload.email.strip().lower(), payload.host, brand
+        _process_forgot_password, payload.email.strip().lower(), payload.host, site
     )
     return MessageResponse(message=FORGOT_PASSWORD_MESSAGE)
 

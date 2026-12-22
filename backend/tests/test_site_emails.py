@@ -18,6 +18,7 @@ from sqlalchemy import text
 from app.config import settings
 from app.db import SessionLocal
 from app.rate_limit import PROXY_AUTH_HEADER
+from app.routers.auth import FORGOT_PASSWORD_MESSAGE
 from app.services import club_sites, org_invitations, site_context
 from app.services import email as email_service
 from tests.conftest import DEFAULT_PASSWORD, fetch_one, module_factory, requires_db
@@ -30,6 +31,7 @@ SECRET = "s" * 40
 NAME = "Mahanaim"
 MINOR_BIRTH_DATE = "2014-05-04"
 BRAND = email_service.EmailBrand(name=NAME, origin="https://clubmahanaim.org")
+SEND_PASSWORD_RESET = email_service.send_password_reset_email  # the real one, under `sent`
 
 
 @pytest.fixture(autouse=True)
@@ -73,6 +75,12 @@ def _site_headers(host: str) -> dict:
 
 def _bearer(token: str) -> dict:
     return {"Authorization": f"Bearer {token}"}
+
+
+async def _exec(sql: str, **params) -> None:
+    async with SessionLocal() as db:
+        await db.execute(text(sql), params)
+        await db.commit()
 
 
 async def _brand(client, world, club: dict, **body) -> None:
@@ -139,14 +147,117 @@ async def test_register_from_the_club_site(client, factory, world, sent):
     _is_the_club(_one(sent, "verification", factory.email("reg"))["brand"], host)
 
 
+async def _account(factory, label: str, club: dict | None = None, *, role: str = "STUDENT",
+                   organization: dict | None = None, status: str = "ACTIVE") -> dict:
+    """An account and, with `club`, its membership there."""
+    user = await factory.user(label, role, (organization or club or {}).get("id"))
+    if club is not None:
+        await _exec(
+            "INSERT INTO club_memberships (id, user_id, club_id, role, status, source, started_at)"
+            " VALUES (gen_random_uuid(), :u, :c, 'STUDENT', :s, 'ADMIN', now())",
+            u=uuid.UUID(user["id"]), c=uuid.UUID(club["id"]), s=status)
+    return user
+
+
 @requires_db
-async def test_forgot_password_from_the_club_site(client, factory, world, sent):
-    host = world["host"]
-    await _register(client, factory, "forgot")
-    await _forgot(client, factory, "forgot", _site_headers(host), host="events")
-    mail = _one(sent, "password_reset", factory.email("forgot"))
-    # The club's site beats `host`: the brand is what the sender builds the link from.
-    _is_the_club(mail["brand"], host)
+@pytest.mark.parametrize("case, club_link", [
+    ("member", True),
+    ("club-director", True),
+    ("no-membership", False),
+    ("other-club", False),
+    ("pending", False),
+    ("removed", False),
+    ("coordinator", False),
+    ("second-role", False),
+    ("retired-second-role", True),
+    ("master", False),
+])
+async def test_forgot_password_link_goes_to_the_club_only_for_its_own_people(
+        client, factory, world, sent, monkeypatch, case, club_link):
+    """Whoever controls the club's domain can read the token, so only accounts that belong to
+    the club, and hold nothing above it, are sent there. The answer never tells which."""
+    club, association = world["club"], world["association"]
+    label = f"fp-{case}"
+    if case == "no-membership":
+        # Attached to the club by its account, but not a member of it.
+        await _account(factory, label, organization=club)
+    elif case == "other-club":
+        await _account(factory, label, await factory.org("fp-other", "club", association))
+    elif case in ("pending", "removed"):
+        status = {"pending": "PENDING_APPROVAL", "removed": "ENDED"}[case]
+        await _account(factory, label, club, status=status)
+    elif case == "coordinator":
+        zone = await factory.org("fp-zone", "zone", association)
+        await _account(factory, label, club, role="COORDINATOR_ZONE", organization=zone)
+    elif case == "master":
+        await _account(factory, label, club, role="MASTER_GC")
+    elif case == "club-director":
+        await _account(factory, label, club, role="CLUB_DIRECTOR")
+    else:
+        user = await _account(factory, label, club)
+        if case != "member":
+            await _exec(
+                "INSERT INTO role_assignments (user_id, role, organization_id, is_primary, source,"
+                " status, ended_at) VALUES (:u, 'ADMIN_ASSOCIATION', :o, false, 'ADMIN', "
+                + ("'ACTIVE', NULL)" if case == "second-role" else "'ENDED', now())"),
+                u=uuid.UUID(user["id"]), o=uuid.UUID(association["id"]))
+
+    delivered = []
+
+    async def fake_send(to, subject, html, *, from_name=None):
+        delivered.append((to, subject, html, from_name))
+        return True
+
+    monkeypatch.setattr(email_service, "send_password_reset_email", SEND_PASSWORD_RESET)
+    monkeypatch.setattr(email_service, "send_email", fake_send)
+    response = await client.post(f"{AUTH}/forgot-password", json={"email": factory.email(label)},
+                                 headers=_site_headers(world["host"]))
+    assert (response.status_code, response.json()) == (200, {"message": FORGOT_PASSWORD_MESSAGE})
+
+    [(to, subject, html, from_name)] = delivered
+    assert to == factory.email(label)
+    club_origin = f"https://{world['host']}"
+    if club_link:
+        assert f'href="{club_origin}/reset-password?token=' in html
+        assert (subject, from_name) == (f"Restablecer Contraseña - {NAME}", NAME)
+    else:
+        assert f'href="{settings.frontend_url}/reset-password?token=' in html
+        assert world["host"] not in html and NAME not in html
+        assert (subject, from_name) == ("Restablecer Contraseña - Adventist.Club", None)
+
+
+@requires_db
+async def test_forgot_password_of_an_unknown_address(client, factory, world, sent):
+    response = await client.post(f"{AUTH}/forgot-password",
+                                 json={"email": factory.email("fp-nobody")},
+                                 headers=_site_headers(world["host"]))
+    assert (response.status_code, response.json()) == (200, {"message": FORGOT_PASSWORD_MESSAGE})
+    assert sent == []
+
+
+@requires_db
+async def test_forgot_password_keeps_the_named_host(client, factory, world, sent):
+    """The club's site beats `host` for its members; for anyone else `host` works as always."""
+    await _account(factory, "fp-host-in", world["club"])
+    await _account(factory, "fp-host-out")
+    for label in ("fp-host-in", "fp-host-out"):
+        await _forgot(client, factory, label, _site_headers(world["host"]), host="events")
+    _is_the_club(_one(sent, "password_reset", factory.email("fp-host-in"))["brand"], world["host"])
+    outsider = _one(sent, "password_reset", factory.email("fp-host-out"))
+    assert (outsider["brand"], outsider["args"][4]) == (None, "events")
+
+
+@requires_db
+async def test_forgot_password_falls_back_when_the_roles_cannot_be_read(client, factory, world,
+                                                                        sent, monkeypatch):
+    await _account(factory, "fp-broken", world["club"])
+
+    async def broken(db, user):
+        await db.execute(text("SELECT 1 / 0"))
+
+    monkeypatch.setattr(site_context, "effective_roles", broken)
+    await _forgot(client, factory, "fp-broken", _site_headers(world["host"]))
+    assert _one(sent, "password_reset", factory.email("fp-broken"))["brand"] is None
 
 
 @requires_db
