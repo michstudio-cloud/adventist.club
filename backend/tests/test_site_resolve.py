@@ -35,13 +35,6 @@ MISSING = "public, max-age=15"
 PREVIEW = "no-store"  # every answer to `?slug=`
 
 
-@pytest.fixture(autouse=True)
-def _cold_cache():
-    club_sites.forget_hosts()
-    yield
-    club_sites.forget_hosts()
-
-
 @pytest.fixture
 def with_secret(monkeypatch):
     monkeypatch.setattr(settings, "PROXY_SHARED_SECRET", SECRET)

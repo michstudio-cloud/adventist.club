@@ -84,11 +84,17 @@ def state_of(invitation: OrgInvitation, now=None) -> str:
 RETURN_TO_INVALID = "return_to debe ser una ruta «/…» o una dirección de un sitio propio"
 
 
-async def clean_return_to(db: AsyncSession, value: str | None) -> str | None:
+async def clean_return_to(
+    db: AsyncSession, value: str | None, organization: Organization
+) -> str | None:
     """028: a "/path" (resolved on whichever host the invitee is) or an absolute http(s) URL
-    whose host is one of the platform's own (`settings.own_hosts`) or a club's active site
-    (035). Never `//host`, a backslash, credentials, another scheme or a foreign host: an
-    invitation must not become an open redirect. Blank = None."""
+    whose host is one of the platform's own (`settings.own_hosts`). Never `//host`, a
+    backslash, credentials, another scheme or a foreign host: an invitation must not become an
+    open redirect. Blank = None.
+
+    035: also an active site of `organization` itself, https and without a port. The link of
+    the invitation, with its token, goes to that host, which the club controls: never for an
+    invitation of another club, of an association or of an event."""
     if value is None:
         return None
     value = value.strip()
@@ -107,8 +113,12 @@ async def clean_return_to(db: AsyncSession, value: str | None) -> str | None:
         parts.port  # noqa: B018 — raises ValueError on a malformed port
     except ValueError:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, RETURN_TO_INVALID)
-    if parts.scheme not in ("http", "https") or not host or has_credentials \
-            or (host not in settings.own_hosts and host not in await club_sites.active_hosts(db)):
+    if parts.scheme not in ("http", "https") or not host or has_credentials:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, RETURN_TO_INVALID)
+    if host not in settings.own_hosts and not (
+        parts.scheme == "https" and parts.netloc.lower() == host  # no port, not even an empty one
+        and await club_sites.is_active_host_of(db, organization.id, host)
+    ):
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, RETURN_TO_INVALID)
     return value
 
@@ -198,7 +208,7 @@ async def create(
             raise HTTPException(status.HTTP_409_CONFLICT, "La organización no está activa.")
     else:
         _check_target(role, organization)
-    return_to = await clean_return_to(db, return_to)
+    return_to = await clean_return_to(db, return_to, organization)
     if role != EVENT_STAFF:
         await require_can_invite(db, actor, role, organization)
     email = _normalize(email)
@@ -344,11 +354,16 @@ async def resend(
     event_authorized: bool = False,
 ) -> tuple[OrgInvitation, str]:
     """A NEW token for the same person, role and node; the old one is revoked whatever
-    state it was in (pending or expired). Returns the new row and its token, shown ONCE."""
+    state it was in (pending or expired). Returns the new row and its token, shown ONCE.
+    A `return_to` that is no longer good (the club's domain was disabled) is dropped."""
     if invitation.accepted_at is not None:
         raise HTTPException(status.HTTP_409_CONFLICT, "La invitación ya fue aceptada.")
     await revoke(db, invitation, actor=actor, request=request, audit_action="ORG_INVITATION_REVOKE")
     await db.flush()  # the old one stops counting as pending
+    try:
+        return_to = await clean_return_to(db, invitation.return_to, organization)
+    except HTTPException:
+        return_to = None
     renewed, token = await create(
         db,
         organization=organization,
@@ -357,7 +372,7 @@ async def resend(
         email=invitation.email,
         request=request,
         audit_action="ORG_INVITATION_RESEND",
-        return_to=invitation.return_to,
+        return_to=return_to,
         on_accept=invitation.on_accept,
         event_authorized=invitation.role == EVENT_STAFF and event_authorized,
     )

@@ -5,13 +5,11 @@ Only MASTER_GC manages them in this stage; reading takes the right to change the
 `club_sites.host` is unique across the whole database, so every host here carries the run.
 """
 import asyncio
-import time
 import uuid
 
 import pytest
 import pytest_asyncio
 from fastapi import HTTPException
-from sqlalchemy import text
 
 from app.config import settings
 from app.db import SessionLocal
@@ -24,13 +22,6 @@ SITE_FIELDS = {
     "id", "club_id", "host", "kind", "status", "is_primary", "created_at", "activated_at",
     "disabled_at",
 }
-
-
-@pytest.fixture(autouse=True)
-def _cold_cache():
-    club_sites.forget_hosts()
-    yield
-    club_sites.forget_hosts()
 
 
 def _sites(club: dict) -> str:
@@ -398,47 +389,3 @@ async def test_the_primary_index_is_a_409(client, factory, world, monkeypatch):
 
     assert (refused.status_code, refused.json()["detail"]) == (409, "club_site_primary_conflict")
     assert await _primaries(club) == ([first["host"]], 1)
-
-
-@requires_db
-async def test_active_hosts_cache(client, factory, world, monkeypatch):
-    club, _ = await _club(factory, world, "cache")
-    host = _host(factory, "cache")
-
-    async def hosts() -> frozenset[str]:
-        async with SessionLocal() as db:
-            return await club_sites.active_hosts(db)
-
-    async def set_status(status: str) -> None:
-        async with SessionLocal() as db:
-            await db.execute(text("UPDATE club_sites SET status = :s, is_primary = false"
-                                  " WHERE host = :h"), {"s": status, "h": host})
-            await db.commit()
-
-    site = await _add(client, world, club, host)
-    assert host not in await hosts()
-
-    # Every write route empties the cache.
-    await _patch(client, world, site, status="active")
-    assert host in await hosts()
-    await _patch(client, world, site, status="disabled")
-    assert host not in await hosts()
-    await _patch(client, world, site, status="active")
-    assert host in await hosts()
-
-    # A change made behind its back is only seen once it is emptied or 60 s old.
-    await set_status("disabled")
-    assert host in await hosts()
-    club_sites.forget_hosts()
-    assert host not in await hosts()
-
-    await set_status("active")
-    assert host not in await hosts()
-    now = time.monotonic()
-    monkeypatch.setattr(club_sites, "monotonic", lambda: now + 61)
-    assert host in await hosts()
-    monkeypatch.undo()
-
-    deleted = await client.delete(_site(site), headers=world["master"]["headers"])
-    assert deleted.status_code == 204, deleted.text
-    assert host not in await hosts()

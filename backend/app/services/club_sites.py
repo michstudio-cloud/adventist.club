@@ -2,7 +2,7 @@
 
 A site is `pending` until activated, and only `active` ones resolve. While a club has active
 sites exactly one of them is its primary (the canonical address). MASTER_GC manages them (the
-router checks). Nothing here commits: the caller does, and then calls `forget_hosts()`.
+router checks). Nothing here commits: the caller does.
 
 Every write locks the club's row first, so two requests cannot both pass the limit of sites or
 both pick a primary; the unique indexes remain the last word.
@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import re
 import uuid
-from time import monotonic
 
 from fastapi import HTTPException, Request, status
 from sqlalchemy import func, select
@@ -26,7 +25,6 @@ from app.services import club_brand
 from app.services.audit import record_audit
 
 MAX_SITES = 5
-HOSTS_TTL_SECONDS = 60
 # Longest input `clean_host` looks at: a host (253) with room for a scheme and a port. The
 # IDNA codec is quadratic on a long label, and anonymous requests reach it.
 MAX_RAW_HOST = 512
@@ -111,26 +109,11 @@ async def primary_site(db: AsyncSession, club_id: uuid.UUID) -> ClubSite | None:
         ClubSite.club_id == club_id, ClubSite.is_primary, ClubSite.status == "active"))
 
 
-_hosts: tuple[float, frozenset[str]] | None = None  # (read at, active hosts)
-_generation = 0  # bumped by `forget_hosts`, so a read that started before it is not kept
-
-
-def forget_hosts() -> None:
-    global _hosts, _generation
-    _hosts = None
-    _generation += 1
-
-
-async def active_hosts(db: AsyncSession) -> frozenset[str]:
-    """Every active host, cached in memory for 60 s (per process)."""
-    global _hosts
-    if _hosts is not None and monotonic() - _hosts[0] < HOSTS_TTL_SECONDS:
-        return _hosts[1]
-    read_at, generation = monotonic(), _generation
-    hosts = frozenset(await db.scalars(select(ClubSite.host).where(ClubSite.status == "active")))
-    if generation == _generation:
-        _hosts = (read_at, hosts)
-    return hosts
+async def is_active_host_of(db: AsyncSession, club_id: uuid.UUID, host: str) -> bool:
+    """Whether `host` is an active site of this very club."""
+    return await db.scalar(select(ClubSite.id).where(
+        ClubSite.host == host, ClubSite.status == "active", ClubSite.club_id == club_id)
+    ) is not None
 
 
 # ----------------------------------------------------------------------------

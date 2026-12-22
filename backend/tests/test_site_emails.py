@@ -17,9 +17,10 @@ from sqlalchemy import text
 
 from app.config import settings
 from app.db import SessionLocal
+from app.models import Organization, User
 from app.rate_limit import PROXY_AUTH_HEADER
 from app.routers.auth import FORGOT_PASSWORD_MESSAGE
-from app.services import club_sites, org_invitations, site_context
+from app.services import org_invitations, site_context
 from app.services import email as email_service
 from tests.conftest import DEFAULT_PASSWORD, fetch_one, module_factory, requires_db
 
@@ -37,9 +38,6 @@ SEND_PASSWORD_RESET = email_service.send_password_reset_email  # the real one, u
 @pytest.fixture(autouse=True)
 def _site_settings(monkeypatch):
     monkeypatch.setattr(settings, "PROXY_SHARED_SECRET", SECRET)
-    club_sites.forget_hosts()
-    yield
-    club_sites.forget_hosts()
 
 
 @pytest.fixture
@@ -498,23 +496,70 @@ def test_email_brand_of_a_site():
 # ----------------------------------------------------------------------------
 # return_to of the organization invitations
 # ----------------------------------------------------------------------------
+async def _org_invite(client, world, organization: dict, role: str, email: str, return_to: str):
+    return await client.post(f"/api/v1/org-nodes/{organization['id']}/invitations",
+                             headers=world["master"]["headers"],
+                             json={"role": role, "email": email, "return_to": return_to})
+
+
+def _refused(response) -> None:
+    assert response.status_code == 422, response.text
+    assert response.json()["detail"] == org_invitations.RETURN_TO_INVALID
+
+
 @requires_db
-async def test_return_to_accepts_an_active_club_site(client, factory, world):
+async def test_return_to_a_club_site_only_for_that_club(client, factory, world):
     club = await factory.org("back", "club", world["association"])
+    other = await factory.org("back-other", "club", world["association"])
     host = _host(factory, "back")
     url = f"https://{host}/dash"
 
-    async def check():
-        async with SessionLocal() as db:
-            return await org_invitations.clean_return_to(db, url)
-
-    with pytest.raises(HTTPException) as refused:
-        await check()
-    assert refused.value.status_code == 422
-
+    _refused(await _org_invite(client, world, club, "CLUB_DIRECTOR", factory.email("rt-1"), url))
     site = await _site(client, world, club, host)
-    assert await check() == url
+    created = await _org_invite(client, world, club, "CLUB_DIRECTOR", factory.email("rt-1"), url)
+    assert created.status_code == 201, created.text
+    created = created.json()
+    assert created["invitation"]["return_to"] == url
+    assert created["url"] == f"https://{host}/invitacion?t={created['token']}"
 
+    # The token of any other invitation never travels to this club's domain.
+    for organization, role in ((world["association"], "ADMIN_ASSOCIATION"),
+                               (world["association"], "INSTRUCTOR"), (other, "CLUB_DIRECTOR")):
+        _refused(await _org_invite(client, world, organization, role, factory.email("rt-2"), url))
+    async with SessionLocal() as db:
+        with pytest.raises(HTTPException) as refused:
+            await org_invitations.create(
+                db, organization=await db.get(Organization, uuid.UUID(world["association"]["id"])),
+                actor=await db.get(User, uuid.UUID(world["master"]["id"])),
+                role=org_invitations.EVENT_STAFF, email=factory.email("rt-3"), return_to=url,
+                on_accept={"event_id": str(uuid.uuid4())}, event_authorized=True)
+    assert (refused.value.status_code, refused.value.detail) == (
+        422, org_invitations.RETURN_TO_INVALID)
+
+    for bad in (f"http://{host}/dash", f"https://{host}:443/dash", f"https://{host}:8443/dash",
+                f"https://{host}:/dash", f"https://a.{host}/dash"):
+        _refused(await _org_invite(client, world, club, "CLUB_DIRECTOR", factory.email("rt-4"), bad))
+
+    # With the domain disabled: refused in a new one, dropped when an older one is sent again.
     await _set_status(client, world, site, "disabled")
-    with pytest.raises(HTTPException):
-        await check()
+    _refused(await _org_invite(client, world, club, "CLUB_DIRECTOR", factory.email("rt-5"), url))
+    resent = await client.post(
+        f"/api/v1/org-nodes/{club['id']}/invitations/{created['invitation']['id']}/resend",
+        headers=world["master"]["headers"])
+    assert resent.status_code == 201, resent.text
+    resent = resent.json()
+    assert resent["invitation"]["return_to"] is None
+    assert resent["url"] == f"{settings.frontend_url}/invitacion?t={resent['token']}"
+
+
+@requires_db
+async def test_resend_keeps_a_club_site_that_is_still_good(client, factory, world):
+    url = f"https://{world['host']}/dash"
+    created = await _org_invite(client, world, world["club"], "CLUB_DIRECTOR",
+                                factory.email("rt-keep"), url)
+    assert created.status_code == 201, created.text
+    resent = await client.post(
+        f"/api/v1/org-nodes/{world['club']['id']}/invitations"
+        f"/{created.json()['invitation']['id']}/resend", headers=world["master"]["headers"])
+    assert resent.status_code == 201, resent.text
+    assert resent.json()["invitation"]["return_to"] == url

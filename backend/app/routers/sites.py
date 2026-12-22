@@ -156,7 +156,6 @@ async def add_club_site(
     club = await club_logo.get_club(db, club_id)
     site = await club_sites.create(db, club, payload.host, payload.kind, current_user, request)
     await db.commit()
-    club_sites.forget_hosts()
     return site
 
 
@@ -176,7 +175,6 @@ async def update_club_site(
     if payload.is_primary:
         site = await club_sites.make_primary(db, site, current_user, request)
     await db.commit()
-    club_sites.forget_hosts()
     return site
 
 
@@ -191,4 +189,3 @@ async def delete_club_site(
     site = await club_sites.get(db, site_id)
     await club_sites.remove(db, site, current_user, request)
     await db.commit()
-    club_sites.forget_hosts()
