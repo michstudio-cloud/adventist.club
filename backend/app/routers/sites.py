@@ -21,9 +21,11 @@ from app.services import ministries as ministry_service
 
 router = APIRouter(prefix="/api/v1", tags=["sites"])
 
-# The web app reads both `Cache-Control` values and the code.
+# The web app reads the `Cache-Control` values and the code.
 RESOLVE_FOUND_CACHE = "public, max-age=60"
 RESOLVE_MISSING_CACHE = "public, max-age=15"
+# Every answer to `?slug=`: it depends on `X-Proxy-Auth` and may show an unpublished brand.
+RESOLVE_PREVIEW_CACHE = "no-store"
 SITE_NOT_FOUND = "site_not_found"
 SITE_QUERY_INVALID = "club_site_query_invalid"
 
@@ -39,7 +41,8 @@ async def resolve_site(
     """Public: the brand of the club a domain leads to. Give exactly one of `host` or `slug`
     (422 `club_site_query_invalid`); 404 `site_not_found` for anything that does not resolve.
     `slug` is a preview, answered only to the web app's server (`X-Proxy-Auth`), which is
-    also the only caller without a rate limit. 304 when `If-None-Match` has the ETag."""
+    also the only caller without a rate limit. 304 when `If-None-Match` has the ETag; a
+    preview is never cached and has no ETag."""
     trusted = proxy_authenticated(request)
     if not trusted:
         SITE_RESOLVE_LIMIT.hit(client_ip(request))
@@ -58,12 +61,16 @@ async def resolve_site(
         else:
             resolved = await site_context.resolve_host(db, requested_host)
     if resolved is None:
+        cache = RESOLVE_PREVIEW_CACHE if slug is not None else RESOLVE_MISSING_CACHE
         raise HTTPException(status.HTTP_404_NOT_FOUND, SITE_NOT_FOUND,
-                            headers={"Cache-Control": RESOLVE_MISSING_CACHE})
+                            headers={"Cache-Control": cache})
 
     ministry = (await ministry_service.refs_for(db, [resolved.club])).get(resolved.club.id)
     out = site_context.as_site_out(resolved, requested_host=requested_host, ministry=ministry,
                                    preview=slug is not None)
+    if slug is not None:
+        response.headers["Cache-Control"] = RESOLVE_PREVIEW_CACHE
+        return out
     etag = f'"{out.version}"'
     headers = {"ETag": etag, "Cache-Control": RESOLVE_FOUND_CACHE}
     sent = request.headers.get("if-none-match", "")

@@ -34,7 +34,7 @@ Lo que la app web da por cierto. Cambiar algo de aquí obliga a cambiar el plan 
 
 - 200 con `ClubSiteOut` si `host` (normalizado) es un `club_sites` con `status = 'active'` y la marca del club tiene `published = true`. Cualquier otro caso: 404 `{"detail": "site_not_found"}`.
 - Cabeceras del 200: `ETag: "<version>"` y `Cache-Control: public, max-age=60`. Con `If-None-Match` igual → 304 sin cuerpo. El 404 lleva `Cache-Control: public, max-age=15`.
-- `GET /api/v1/sites/resolve?slug=<slug>` — **solo** con `X-Proxy-Auth` válido (si no, 404 igual que un dominio desconocido). Devuelve la marca de ese `slug` aunque no esté publicada ni tenga dominio activo, con `preview: true`, `requested_host: ""`, `is_canonical: true` y `host` = el dominio principal activo si lo hay, o `""`. Es para desarrollo (`<slug>.localhost`) y despliegues de prueba.
+- `GET /api/v1/sites/resolve?slug=<slug>` — **solo** con `X-Proxy-Auth` válido (si no, 404 igual que un dominio desconocido). Devuelve la marca de ese `slug` aunque no esté publicada ni tenga dominio activo, con `preview: true`, `requested_host: ""`, `is_canonical: true` y `host` = el dominio principal activo si lo hay, o `""`. Es para desarrollo (`<slug>.localhost`) y despliegues de prueba. Toda respuesta a una consulta por `slug` lleva `Cache-Control: no-store` y ninguna lleva `ETag`: una vista previa sin publicar no puede quedar en una caché compartida.
 
 ```json
 {

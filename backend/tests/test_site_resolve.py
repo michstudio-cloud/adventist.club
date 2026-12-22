@@ -32,6 +32,7 @@ BRAND_FIELDS = {
 }
 FOUND = "public, max-age=60"
 MISSING = "public, max-age=15"
+PREVIEW = "no-store"  # every answer to `?slug=`
 
 
 @pytest.fixture(autouse=True)
@@ -111,10 +112,10 @@ async def _live_club(client, factory, world, label: str, **brand) -> tuple[dict,
     return club, host
 
 
-def _not_found(response) -> None:
+def _not_found(response, cache: str = MISSING) -> None:
     assert response.status_code == 404, response.text
     assert response.json() == {"detail": "site_not_found"}
-    assert response.headers["cache-control"] == MISSING
+    assert response.headers["cache-control"] == cache
     assert "etag" not in response.headers
 
 
@@ -273,12 +274,12 @@ async def test_slug_needs_the_app(client, factory, world, monkeypatch):
     async def ask(value: str = slug, headers: dict | None = None):
         return await client.get(RESOLVE, params={"slug": value}, headers=headers or {})
 
-    _not_found(await ask(headers=trusted))  # no secret configured
+    _not_found(await ask(headers=trusted), PREVIEW)  # no secret configured
     monkeypatch.setattr(settings, "PROXY_SHARED_SECRET", SECRET)
-    _not_found(await ask())
-    _not_found(await ask(headers={PROXY_AUTH_HEADER: "x" * 40}))
+    _not_found(await ask(), PREVIEW)
+    _not_found(await ask(headers={PROXY_AUTH_HEADER: "x" * 40}), PREVIEW)
     for value in (f"{slug}-nope", "", "a\x00b", "admin", "x" * 3000):
-        _not_found(await ask(value, trusted))
+        _not_found(await ask(value, trusted), PREVIEW)
 
     response = await ask(f" {slug.upper()} ", trusted)
     assert response.status_code == 200, response.text
@@ -289,8 +290,14 @@ async def test_slug_needs_the_app(client, factory, world, monkeypatch):
             body["slug"]) == (True, "", "", True, slug)
     assert body["brand"]["color"] is None
     assert body["brand"]["name"] == "Vista previa"
-    assert response.headers["etag"] == f'"{body["version"]}"'
-    assert response.headers["cache-control"] == FOUND
+    assert response.headers["cache-control"] == PREVIEW
+    assert "etag" not in response.headers
+    # `If-None-Match` means nothing here: always the full answer.
+    for sent in (f'"{body["version"]}"', f'W/"{body["version"]}"', "*"):
+        again = await ask(headers={**trusted, "If-None-Match": sent})
+        assert (again.status_code, again.json()) == (200, body), sent
+        assert again.headers["cache-control"] == PREVIEW
+        assert "etag" not in again.headers
 
     # A pending domain does not count; the active primary one does.
     host = _host(factory, "prev")
@@ -304,7 +311,7 @@ async def test_slug_needs_the_app(client, factory, world, monkeypatch):
 
     await _sql("UPDATE organizations SET status = 'inactive' WHERE id = :id",
                id=uuid.UUID(club["id"]))
-    _not_found(await ask(headers=trusted))
+    _not_found(await ask(headers=trusted), PREVIEW)
 
 
 def test_oversized_host_is_refused_before_idna():
