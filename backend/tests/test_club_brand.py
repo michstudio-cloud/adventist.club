@@ -181,6 +181,8 @@ async def test_members_read_outsiders_do_not(client, factory, world):
     member = await _member(factory, "read-member", club)
     pending = await _member(factory, "read-pending", club, status="PENDING_APPROVAL")
     outsider = await factory.user("read-outsider")
+    second_club, _ = await _club(factory, world, "read-second")
+    neighbour = await _member(factory, "read-neighbour", second_club)
 
     assert (await client.get(_url(club))).status_code == 401
 
@@ -197,7 +199,7 @@ async def test_members_read_outsiders_do_not(client, factory, world):
         read = await client.get(_url(club), headers=user["headers"])
         assert read.status_code == 200, read.text
         assert read.json()["color"] == "#333333"
-    for user in (outsider, pending, world["other_admin"]):
+    for user in (outsider, pending, neighbour, world["other_admin"]):
         refused = await client.get(_url(club), headers=user["headers"])
         assert refused.status_code == 403, refused.text
         assert refused.json()["detail"] == "club_brand_forbidden"

@@ -277,12 +277,17 @@ async def test_lifecycle(client, factory, world):
     assert await listed() == {}
 
     audit = await _audit(club)
-    assert [(e["action"], e["metadata_json"]) for e in audit] == [
-        (f"CLUB_SITE_{action}", {"host": host}) for action, host in (
+    entries = [(e["action"].removeprefix("CLUB_SITE_"), e["metadata_json"]) for e in audit]
+    # Disabling the primary writes two rows in one transaction, with the same `created_at`:
+    # nothing says which of the two comes first.
+    entries[5:7] = sorted(entries[5:7], key=lambda entry: entry[0])
+    assert entries == [
+        (action, {"host": host}) for action, host in (
             ("CREATE", one), ("ACTIVATE", one), ("CREATE", two), ("ACTIVATE", two),
             ("PRIMARY", two), ("DISABLE", two), ("PRIMARY", one), ("DELETE", one),
             ("DELETE", two))
     ]
+    assert all(e["action"].startswith("CLUB_SITE_") for e in audit)
     assert {(e["entity_type"], e["user_email"]) for e in audit} == {
         ("ORGANIZATION", master["email"])}
 
