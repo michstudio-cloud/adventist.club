@@ -1,7 +1,8 @@
 """A club's own brand (035_club_sites.sql, `club_brands`): at most one row per club.
 
 Its images are stored at `clubs/<club_id>/brand-<kind>-<sha256[:16]>.<ext>` in the PUBLIC
-media bucket (`IMAGE_KINDS` has each one's limits), so every new image is a new URL.
+media bucket (`IMAGE_KINDS` has each one's limits), so every new image is a new URL. They are
+written again before that, so none carries its EXIF (GPS), XMP, ICC profile or comments.
 
 Who changes it is who changes the club logo (`club_logo.require_logo_rights`; the router
 checks). Nothing here commits: the caller does, so the change and its audit row go together.
@@ -16,6 +17,7 @@ import uuid
 from collections.abc import Iterator
 from dataclasses import dataclass
 
+import anyio
 from fastapi import HTTPException, Request, UploadFile, status
 from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert
@@ -71,6 +73,10 @@ IMAGE_KINDS: dict[str, ImageRule] = {
     "cover": ImageRule("cover_url", (2400, 2400), 900 * 1024, square=False),
     "share": ImageRule("share_image_url", (1600, 1600), 600 * 1024, square=False),
 }
+
+# How each one is written again: Pillow's format and options, by the extension it is stored with.
+_FORMATS = {".jpg": ("JPEG", {"quality": 90, "optimize": True}), ".webp": ("WEBP", {"quality": 90}),
+            ".png": ("PNG", {"optimize": True})}
 
 # What `null` means for the columns that cannot be empty.
 _DEFAULTS = {"font": "geist", "scheme": "auto", "published": False}
@@ -198,9 +204,36 @@ def _check_square(data: bytes) -> None:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, IMAGE_TOO_SMALL)
 
 
+def _reencode(data: bytes, extension: str) -> bytes:
+    """-> the same picture, upright, in the same format and with nothing else in the file: a
+    photo's EXIF can say where a club's children were. 415 for an animated or broken image."""
+    from PIL import Image, ImageOps
+
+    image_format, options = _FORMATS[extension]
+    out = io.BytesIO()
+    try:
+        with Image.open(io.BytesIO(data)) as image:
+            # Of a JPEG with several pictures (a phone's MPO) only the first, the photo, is kept.
+            animated = image_format != "JPEG" and getattr(image, "is_animated", False)
+            if not animated:
+                clean = ImageOps.exif_transpose(image)
+                # `save` copies the ICC profile and the comment from here. The transparent
+                # colour of a palette PNG is part of the picture.
+                clean.info = {key: value for key, value in clean.info.items()
+                              if key == "transparency"}
+                clean.save(out, format=image_format, **options)
+    except Exception:
+        raise HTTPException(status.HTTP_415_UNSUPPORTED_MEDIA_TYPE, f"{IMAGE_CODES}_unreadable")
+    if animated:
+        raise HTTPException(status.HTTP_415_UNSUPPORTED_MEDIA_TYPE, f"{IMAGE_CODES}_images_only")
+    return out.getvalue()
+
+
 async def store_image(db: AsyncSession, actor: User, club: Organization, brand: ClubBrand,
                       kind: str, file: UploadFile, request: Request | None) -> str | None:
-    """Uploads and points the brand at it. -> the previous key (to delete after the commit)."""
+    """Stores the image without its metadata and points the brand at it. The limits hold for
+    the upload, and the weight also for what is stored. -> the previous key (to delete after
+    the commit)."""
     rule = image_rule(kind)
     if not settings.storage_configured:
         raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, STORAGE_NOT_CONFIGURED)
@@ -212,6 +245,9 @@ async def store_image(db: AsyncSession, actor: User, club: Organization, brand: 
                                    max_bytes=rule.max_bytes, max_px=rule.max_px)
     if rule.square:
         _check_square(data)
+    data = await anyio.to_thread.run_sync(_reencode, data, extension)
+    if len(data) > rule.max_bytes:
+        raise HTTPException(status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, f"{IMAGE_CODES}_too_large")
     key = f"clubs/{club.id}/brand-{kind}-{hashlib.sha256(data).hexdigest()[:16]}{extension}"
     try:
         url, key = await storage.upload_bytes_at(key, data, content_type)

@@ -2,6 +2,7 @@
 
 Real images made with Pillow, the real API and database; only R2 is faked (`r2`).
 """
+import hashlib
 import io
 import os
 import re
@@ -11,6 +12,7 @@ import pytest
 import pytest_asyncio
 from fastapi import HTTPException
 from PIL import Image
+from PIL.PngImagePlugin import PngInfo
 
 from app.services import club_logo, storage
 from tests.conftest import fetch_all, fetch_one, module_factory, requires_db
@@ -34,6 +36,32 @@ def _image(width: int, height: int, fmt: str = "PNG", noisy_rows: int = 0) -> by
     buffer = io.BytesIO()
     image.save(buffer, format=fmt)
     return buffer.getvalue()
+
+
+def _pixels(data: bytes) -> tuple:
+    with Image.open(io.BytesIO(data)) as image:
+        return image.size, image.convert("RGBA").tobytes()
+
+
+def _halves(width: int, height: int) -> Image.Image:
+    """Left half red, right half blue."""
+    image = Image.new("RGB", (width, height), (220, 20, 20))
+    image.paste((20, 20, 220), (width // 2, 0, width, height))
+    return image
+
+
+def _saved(image: Image.Image, fmt: str, **options) -> bytes:
+    buffer = io.BytesIO()
+    image.save(buffer, format=fmt, **options)
+    return buffer.getvalue()
+
+
+def _gps_exif(orientation: int) -> Image.Exif:
+    exif = Image.Exif()
+    exif[0x0112] = orientation
+    exif[0x010F] = "SecretCamera"
+    exif.get_ifd(0x8825).update({1: "N", 2: (19.0, 26.0, 1.5), 3: "W", 4: (99.0, 7.0, 59.5)})
+    return exif
 
 
 async def _upload(client, club, kind, user, data, content_type="image/png"):
@@ -86,7 +114,10 @@ async def test_upload_points_the_brand_at_it(client, factory, r2):
     assert re.fullmatch(rf"{MEDIA}/clubs/{club['id']}/brand-icon-[0-9a-f]{{16}}\.png", body["icon_url"])
     [stored] = r2.objects
     assert f"{MEDIA}/{stored['Key']}" == body["icon_url"]
-    assert stored["Body"] == png and stored["ContentType"] == "image/png"
+    assert stored["ContentType"] == "image/png"
+    assert _pixels(stored["Body"]) == _pixels(png)
+    # The name is the hash of what is stored, not of what was uploaded.
+    assert hashlib.sha256(stored["Body"]).hexdigest()[:16] in stored["Key"]
     row = await _row(club)
     assert row["icon_url"] == body["icon_url"] and str(row["updated_by"]) == director["id"]
     [entry] = await _audit(club)
@@ -184,6 +215,118 @@ async def test_only_real_raster_images(client, factory, r2):
     assert r2.objects == [] and await _row(club) is None
 
 
+XMP = b'<x:xmpmeta xmlns:x="adobe:ns:meta/">SecretPlace</x:xmpmeta>'
+MARKS = (b"Exif", b"SecretCamera", b"SecretPlace", b"SecretNote", b"SecretProfile", b"iCCP",
+         b"ICC_PROFILE", b"tEXt", b"iTXt", b"zTXt", b"eXIf")
+
+
+@requires_db
+@pytest.mark.parametrize("fmt, content_type", [("JPEG", "image/jpeg"), ("WEBP", "image/webp"),
+                                               ("PNG", "image/png")])
+async def test_a_photo_is_stored_upright_and_without_metadata(client, factory, r2, fmt,
+                                                              content_type):
+    club, director = await _club(factory, f"exif-{fmt.lower()}")
+    options = {"exif": _gps_exif(6), "icc_profile": b"SecretProfile" * 20}
+    if fmt == "PNG":
+        options["pnginfo"] = PngInfo()
+        options["pnginfo"].add_text("Comment", "SecretNote")
+        options["pnginfo"].add_itxt("XML:com.adobe.xmp", XMP.decode())
+    else:
+        options |= {"xmp": XMP, "quality": 95}
+        if fmt == "JPEG":
+            options["comment"] = b"SecretNote"
+    photo = _saved(_halves(600, 400), fmt, **options)
+    with Image.open(io.BytesIO(photo)) as sent:
+        assert sent.getexif().get_ifd(0x8825) and sent.getexif()[0x0112] == 6
+    assert b"SecretPlace" in photo
+
+    response = await _upload(client, club, "cover", director, photo, content_type)
+
+    assert response.status_code == 201, response.text
+    [stored] = r2.objects
+    assert stored["ContentType"] == content_type
+    assert [mark for mark in MARKS if mark in stored["Body"]] == []
+    with Image.open(io.BytesIO(stored["Body"])) as image:
+        image.load()
+        assert image.format == fmt
+        assert dict(image.getexif()) == {} and not image.getexif().get_ifd(0x8825)
+        assert not {"exif", "xmp", "icc_profile", "comment"} & set(image.info)
+        assert not getattr(image, "text", {})
+        # Orientation 6 is shown turned 90 degrees clockwise: the left half ends up on top.
+        assert image.size == (400, 600)
+        rgb = image.convert("RGB")
+        (top_r, _, top_b), (low_r, _, low_b) = rgb.getpixel((200, 100)), rgb.getpixel((200, 500))
+        assert top_r > 180 > 60 > top_b and low_b > 180 > 60 > low_r
+
+
+@requires_db
+async def test_transparency_survives(client, factory, r2):
+    club, director = await _club(factory, "alpha")
+    rgba = Image.new("RGBA", (300, 100), (10, 20, 30, 0))
+    rgba.paste((200, 30, 40, 255), (0, 0, 150, 100))
+    palette = Image.new("P", (300, 100), 0)
+    palette.putpalette([0, 0, 0, 200, 30, 40])
+    palette.paste(1, (0, 0, 150, 100))
+    for data, content_type in (
+        (_saved(rgba, "PNG"), "image/png"),
+        (_saved(rgba, "WEBP", lossless=True), "image/webp"),
+        (_saved(palette, "PNG", transparency=0), "image/png"),
+    ):
+        response = await _upload(client, club, "wordmark", director, data, content_type)
+        assert response.status_code == 201, response.text
+        with Image.open(io.BytesIO(r2.objects[-1]["Body"])) as image:
+            stored = image.convert("RGBA")
+        assert stored.getpixel((250, 50))[3] == 0 and stored.getpixel((50, 50))[3] == 255
+
+
+@requires_db
+async def test_an_animated_image_is_refused(client, factory, r2):
+    club, director = await _club(factory, "animated")
+    frames = [Image.new("RGB", (600, 300), colour) for colour in ((255, 0, 0), (0, 0, 255))]
+    for fmt, content_type in (("WEBP", "image/webp"), ("PNG", "image/png")):
+        moving = _saved(frames[0], fmt, save_all=True, append_images=frames[1:], duration=100)
+        response = await _upload(client, club, "cover", director, moving, content_type)
+        assert response.status_code == 415, response.text
+        assert response.json() == {"detail": "club_brand_image_images_only"}
+    assert r2.objects == [] and await _row(club) is None
+
+
+@requires_db
+async def test_a_phone_photo_with_a_second_picture_inside_is_not_animated(client, factory, r2):
+    """Phones append a preview or a depth map to the JPEG (MPO): only the photo is kept."""
+    club, director = await _club(factory, "mpo")
+    photo = _saved(_halves(600, 300), "MPO", save_all=True,
+                   append_images=[Image.new("RGB", (600, 300), (0, 255, 0))])
+    response = await _upload(client, club, "cover", director, photo, "image/jpeg")
+    assert response.status_code == 201, response.text
+    with Image.open(io.BytesIO(r2.objects[-1]["Body"])) as image:
+        assert image.format == "JPEG" and image.size == (600, 300)
+        assert image.getpixel((50, 150))[0] > 180
+
+
+@requires_db
+async def test_an_image_cut_short_is_unreadable(client, factory, r2):
+    club, director = await _club(factory, "cut")
+    whole = _image(600, 300, noisy_rows=100)
+    response = await _upload(client, club, "cover", director, whole[: len(whole) // 2])
+    assert response.status_code == 415, response.text
+    assert response.json() == {"detail": "club_brand_image_unreadable"}
+    assert r2.objects == [] and await _row(club) is None
+
+
+@requires_db
+async def test_the_weight_limit_also_holds_for_what_is_stored(client, factory, r2):
+    """A very compressed photo grows when it is written again."""
+    club, director = await _club(factory, "grows")
+    noise = Image.frombytes("RGB", (1600, 600), os.urandom(1600 * 600 * 3))
+    light = _saved(noise, "JPEG", quality=30)
+    assert len(light) < 300 * 1024
+    response = await _upload(client, club, "wordmark", director, light, "image/jpeg")
+    assert response.status_code == 413, response.text
+    assert response.json() == {"detail": "club_brand_image_too_large"}
+    assert r2.objects == [] and await _row(club) is None
+
+
 @requires_db
 async def test_unknown_kind(client, factory, r2):
     club, director = await _club(factory, "banner")
@@ -247,11 +390,11 @@ async def test_replace_and_delete(client, factory, r2, deleted):
 
 
 @requires_db
-async def test_delete_on_a_club_without_brand_creates_nothing(client, factory, r2, deleted):
+async def test_delete_on_a_club_without_brand(client, factory, r2, deleted):
     club, director = await _club(factory, "nobrand")
     response = await client.delete(_url(club, "share"), headers=director["headers"])
-    assert response.status_code == 200, response.text
-    assert response.json()["share_image_url"] is None
+    assert response.status_code == 404, response.text
+    assert response.json() == {"detail": "club_brand_not_set"}
     assert await _row(club) is None and await _audit(club) == [] and deleted == []
 
 
