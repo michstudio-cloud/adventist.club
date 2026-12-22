@@ -76,10 +76,16 @@ IMAGE_KINDS: dict[str, ImageRule] = {
 _DEFAULTS = {"font": "geist", "scheme": "auto", "published": False}
 
 
+def is_ace_label(label: str) -> bool:
+    """`xn--…` (punycode), or any label with `--` as 3rd and 4th characters: a browser may
+    show it as other characters, so no slug or platform label of ours is one."""
+    return label[2:4] == "--"
+
+
 def clean_slug(value: str) -> str:
     """-> the slug, trimmed and lower-cased; 422 if it is not one or it is reserved."""
     slug = value.strip().lower()
-    if not SLUG_PATTERN.fullmatch(slug):
+    if not SLUG_PATTERN.fullmatch(slug) or is_ace_label(slug):
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, SLUG_INVALID)
     if slug in RESERVED_SLUGS:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, SLUG_RESERVED)

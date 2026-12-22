@@ -3,9 +3,12 @@
 Who changes it is who changes the logo (director and the association or above, in scope);
 reading it also takes an ACTIVE membership of the club.
 """
+import itertools
 import uuid
 
+import pytest
 import pytest_asyncio
+from fastapi import HTTPException
 from sqlalchemy import text
 
 from app.db import SessionLocal
@@ -344,6 +347,21 @@ def test_slug_from_names():
     for name in ("***", "Ñu", "A", "", "Club", "x" * 80, "abc " * 30):
         slug = _first(name)
         assert club_brand.clean_slug(slug) == slug, name
+
+
+@pytest.mark.parametrize("slug", ["xn--maana-pta", "XN--abc", "ab--cd"])
+def test_a_slug_is_never_punycode(slug):
+    with pytest.raises(HTTPException) as refused:
+        club_brand.clean_slug(slug)
+    assert (refused.value.status_code, refused.value.detail) == (422, "club_brand_slug_invalid")
+
+
+def test_a_derived_slug_is_never_punycode():
+    assert club_brand.clean_slug("abc--d") == "abc--d"  # only positions 3 and 4 make a label ACE
+    for name in ("xn--maana-pta", "ab--cd", "Club xn--abc", "ab  --  cd", "xn--" + "a" * 60):
+        for slug in itertools.islice(club_brand.slug_candidates(name), 3):
+            assert "--" not in slug, (name, slug)
+            assert club_brand.clean_slug(slug) == slug, name
 
 
 def test_public_names_are_never_empty():
