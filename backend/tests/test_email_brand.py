@@ -6,7 +6,6 @@ No database. Without a brand they must be the very bytes they were before brands
 import hashlib
 import inspect
 import re
-from email.header import decode_header, make_header
 from email.utils import parseaddr
 
 import pytest
@@ -33,6 +32,7 @@ FACTORIES = [
     ("club_invitation", lambda **kw: mail.club_invitation_email_html("Orión", "STUDENT", LINK, "Luis", **kw)),
 ]
 IDS = [case[0] for case in FACTORIES]
+PLATFORM_NAMES = re.compile(r"adventist\.club|conquistadores\.app", re.I)
 
 # sha256 of the UTF-8 bytes of each FACTORIES mail and of the consent one, produced by running the code of commit
 # 8944dad (before this module existed) with the arguments above and the three settings of
@@ -66,8 +66,7 @@ def test_branded_mail_never_names_the_platform(case_id, factory, monkeypatch):
     html = factory(brand=BRAND)
     visible = re.sub(r'src="[^"]*"', "", html)
 
-    for word in ("Adventist.Club", "adventist.club", "conquistadores.app"):
-        assert word.lower() not in visible.lower()
+    assert PLATFORM_NAMES.findall(visible) == []
     assert "Club Mahanaim" in html and BRAND.logo_url in html and ORIGIN in html
     assert f'alt="{BRAND.name}"' in html and html.count("<img") == 1
     assert f">{BRAND.name}</p>" in html  # footer tagline
@@ -81,6 +80,14 @@ def test_branded_mail_never_names_the_platform(case_id, factory, monkeypatch):
 def test_without_brand_nothing_changes(case_id, factory):
     assert factory(brand=None) == factory()
     assert hashlib.sha256(factory().encode()).hexdigest() == GOLDEN[case_id]
+
+
+def test_branded_verification_opening():
+    brand = mail.EmailBrand(name="Orión & Co", origin=ORIGIN)
+    html = mail.verification_email_html("Ana", "482913", LINK, brand=brand)
+    assert "Gracias por crear tu cuenta en Orión &amp; Co. Para activar tu cuenta" in html
+    assert "ecosistema digital" not in html.lower()
+    assert "ecosistema digital" in mail.verification_email_html("Ana", "482913", LINK)
 
 
 def test_the_consent_mail_is_the_platform_s():
@@ -137,12 +144,14 @@ def test_a_bad_link_falls_back_to_the_club_site():
     assert f'href="{ORIGIN}"' in html
 
 
-@pytest.mark.parametrize("role", ["STUDENT", "ADMIN_ASSOCIATION", "MASTER_GC", "SOMETHING_NEW"])
-def test_welcome_button_stays_on_the_club_site(role):
+@pytest.mark.parametrize("role", [*mail.ROLE_NAMES, "SOMETHING_NEW"])
+def test_welcome_of_every_role_stays_on_the_club_site(role, monkeypatch):
+    monkeypatch.setattr(settings, "FRONTEND_URL", "https://conquistadores.app")
+    monkeypatch.setattr(settings, "ADMIN_WEB_URL", "https://admin.adventist.club")
     html = mail.welcome_email_html("Dan", role, brand=BRAND)
+    assert PLATFORM_NAMES.findall(re.sub(r'src="[^"]*"', "", html)) == []
     assert f'href="{ORIGIN}/auth/login"' in html
     assert "/admin" not in html and "Ir a la administración" not in html
-    assert "Adventist.Club" not in html
     assert "Entra en clubmahanaim.org para empezar." in html
 
 
@@ -167,15 +176,46 @@ def test_from_header(monkeypatch):
     assert mail._from_header() == "Adventist.Club <hi@adventist.club>"
     assert mail._from_header("\r\n\t ") == "Adventist.Club <hi@adventist.club>"
 
-    for name in ('Mal"o\r\nBcc: x@y.z', "Otro <otro@evil.test>", "Orión\u2028Bcc: x@y.z"):
+    for name in ('Mal"o\r\nBcc: x@y.z', "Otro <otro@evil.test>", "Orión\u2028Bcc: x@y.z",
+                 'Orión\\" <otro@evil.test>, "x'):
         header = mail._from_header(name)
-        assert not any(c in header for c in "\r\n\u2028")
-        assert header.endswith("<hi@adventist.club>")
+        assert not any(c in header for c in "\r\n\u2028\\")
+        assert header.endswith(" <hi@adventist.club>")
+        assert header.count("<") == header.count(">") == 1 and header.count('"') in (0, 2)
         assert parseaddr(header)[1] == "hi@adventist.club"
 
     assert mail._from_header("x" * 200) == "x" * 80 + " <hi@adventist.club>"
-    display = parseaddr(mail._from_header("Club Orión"))[0]
-    assert str(make_header(decode_header(display))) == "Club Orión"
+
+
+FAMILY = "\U0001f468\u200d\U0001f469\u200d\U0001f467"
+
+
+@pytest.mark.parametrize("name, header", [
+    # UTF-8 between quotes, never an RFC 2047 encoded word: Resend takes JSON, not a MIME header.
+    ("Orión", '"Orión" <hi@adventist.club>'),
+    ("Club \u26fa Orión", '"Club \u26fa Orión" <hi@adventist.club>'),
+    (f"Familia {FAMILY}", f'"Familia {FAMILY}" <hi@adventist.club>'),
+    (" Orión\t \r\n del  Sur ", '"Orión del Sur" <hi@adventist.club>'),
+    ("Or\u202eió\x00n", '"Orión" <hi@adventist.club>'),
+    ("ñ" * 180, '"' + "ñ" * 80 + '" <hi@adventist.club>'),
+    ("Club  del\tSur", "Club del Sur <hi@adventist.club>"),
+    ('<>"\\\r\n', "Adventist.Club <hi@adventist.club>"),
+    ("\u200d", "Adventist.Club <hi@adventist.club>"),
+    ("", "Adventist.Club <hi@adventist.club>"),
+])
+def test_from_header_of_any_club_name(monkeypatch, name, header):
+    monkeypatch.setattr(settings, "EMAIL_FROM", "Adventist.Club <hi@adventist.club>")
+    assert mail._from_header(name) == header
+
+
+def test_from_header_leaves_no_loose_joiner_at_the_cut(monkeypatch):
+    monkeypatch.setattr(settings, "EMAIL_FROM", "hi@adventist.club")
+    header = mail._from_header("x" * 78 + FAMILY)
+    assert header == '"' + "x" * 78 + '\U0001f468" <hi@adventist.club>'
+
+
+def test_one_line():
+    assert mail._one_line(f"Club\r\nSur\t{FAMILY}\u2028\x07fin") == f"Club Sur {FAMILY} fin"
 
 
 def test_from_header_with_a_bare_sender(monkeypatch):

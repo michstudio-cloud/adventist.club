@@ -209,9 +209,15 @@ class EmailBrand:
             raise ValueError(f"not an https origin: {self.origin!r}")
 
 
+_JOINER = "\u200d"  # holds an emoji sequence together (a family, a flag)
+
+
 def _one_line(text: str) -> str:
-    """For headers: no CR/LF, no control or format characters, no line separators."""
-    return "".join(c for c in text if unicodedata.category(c)[0] != "C" and c not in "\u2028\u2029")
+    """For headers: any run of whitespace, line breaks included, is one space, and no control or
+    format character is left but the emoji joiner."""
+    kept = (c for c in text
+            if c.isspace() or c == _JOINER or unicodedata.category(c)[0] != "C")
+    return " ".join("".join(kept).split())
 
 
 def _brand_origin(brand: EmailBrand) -> str:
@@ -600,10 +606,15 @@ def verification_email_html(
     name: str, code: str, link: str, *, brand: EmailBrand | None = None
 ) -> str:
     platform = _platform_name(brand)
+    thanks = (
+        f"Gracias por crear tu cuenta en {escape(platform)}."
+        if brand
+        else "Gracias por registrarte en el ecosistema digital del Ministerio Joven Adventista."
+    )
     body = (
         _hello(name)
         + _p(
-            "Gracias por registrarte en el ecosistema digital del Ministerio Joven Adventista. "
+            f"{thanks} "
             "Para activar tu cuenta, ingresa este código en la aplicación:"
         )
         + _code(code, f"Vence en {VERIFICATION_EXPIRES_HOURS} horas.")
@@ -1484,9 +1495,13 @@ def certificate_revoked_email_html(name: str, certificate_no: str, honor_name: s
 def _from_header(from_name: str | None = None) -> str:
     """`from_name` (a club's) only changes the display name: the address is always ours."""
     sender = settings.EMAIL_FROM
-    name = _one_line(from_name or "")[:80].strip()
+    # Without the characters that could end the name and start an address.
+    name = _one_line(re.sub(r'[<>"\\]', "", from_name or ""))[:80].strip(f" {_JOINER}")
     if name:
-        return formataddr((name, parseaddr(sender)[1]))
+        address = parseaddr(sender)[1]
+        # Not `formataddr` for the rest: it writes an RFC 2047 encoded word, and this goes to
+        # Resend as JSON, in UTF-8.
+        return formataddr((name, address)) if name.isascii() else f'"{name}" <{address}>'
     if "<" in sender:
         return sender
     return f"{settings.EMAIL_FROM_NAME} <{sender}>"
