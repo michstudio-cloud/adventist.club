@@ -1,4 +1,4 @@
-"""Marca blanca por club (035_club_sites.sql): a club's brand.
+"""Marca blanca por club (035_club_sites.sql): a club's brand and its domains.
 
 In `ClubBrandPatch` a field that is not sent is left alone (`model_fields_set`) and one sent as
 `null` (or blank) is cleared; the ones with a default go back to it. The image URLs are not
@@ -9,6 +9,7 @@ from __future__ import annotations
 import unicodedata
 import uuid
 from datetime import datetime
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
 
@@ -84,3 +85,33 @@ class ClubBrandPatch(BaseModel):
         if value is not None and value not in SCHEMES:
             raise ValueError(f"aspecto desconocido; usa uno de: {', '.join(SCHEMES)}")
         return value
+
+
+class ClubSiteRow(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    club_id: uuid.UUID
+    host: str
+    kind: str
+    status: str
+    is_primary: bool
+    created_at: datetime
+    activated_at: datetime | None
+    disabled_at: datetime | None
+
+
+class ClubSiteCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    # No length or pattern here: `club_sites.clean_host` answers with a code.
+    host: str
+    kind: Literal["custom", "platform"] = "custom"
+
+
+class ClubSitePatch(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["active", "disabled"] | None = None
+    # Only `true`: the flag leaves a site when another one takes it, or with its status.
+    is_primary: Literal[True] | None = None
