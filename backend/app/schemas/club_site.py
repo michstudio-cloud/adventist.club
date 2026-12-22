@@ -1,0 +1,86 @@
+"""Marca blanca por club (035_club_sites.sql): a club's brand.
+
+In `ClubBrandPatch` a field that is not sent is left alone (`model_fields_set`) and one sent as
+`null` (or blank) is cleared; the ones with a default go back to it. The image URLs are not
+here on purpose: only the upload writes them.
+"""
+from __future__ import annotations
+
+import unicodedata
+import uuid
+from datetime import datetime
+
+from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
+
+from app.schemas.event import _hex_color
+
+FONTS: tuple[str, ...] = ("geist", "inter", "manrope", "montserrat", "nunito", "poppins", "lora")
+SCHEMES = ("auto", "light", "dark")
+
+
+class ClubBrandOut(BaseModel):
+    club_id: uuid.UUID
+    slug: str
+    display_name: str | None
+    short_name: str | None
+    color: str | None
+    accent: str | None
+    font: str
+    scheme: str
+    logo_url: str | None
+    wordmark_url: str | None
+    icon_url: str | None
+    cover_url: str | None
+    share_image_url: str | None
+    cover_alt: str | None
+    tagline: str | None
+    contact_email: str | None
+    published: bool
+    updated_at: datetime
+
+
+class ClubBrandPatch(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    # No length or pattern here: `club_brand.clean_slug` answers with a code.
+    slug: str | None = None
+    display_name: str | None = Field(default=None, max_length=80)
+    short_name: str | None = Field(default=None, max_length=12)
+    color: str | None = None
+    accent: str | None = None
+    font: str | None = None
+    scheme: str | None = None
+    cover_alt: str | None = Field(default=None, max_length=160)
+    tagline: str | None = Field(default=None, max_length=160)
+    contact_email: EmailStr | None = None
+    published: bool | None = None
+
+    @field_validator("display_name", "short_name", "font", "scheme", "cover_alt", "tagline",
+                     "contact_email", mode="before")
+    @classmethod
+    def _clean_text(cls, value):
+        if not isinstance(value, str):
+            return value  # None, or a wrong type for pydantic to refuse
+        value = value.strip()
+        if any(unicodedata.category(char) in ("Cc", "Cs", "Zl", "Zp") for char in value):
+            raise ValueError("no se admiten caracteres de control")
+        return value or None
+
+    @field_validator("color", "accent", mode="before")
+    @classmethod
+    def _colour(cls, value):
+        return _hex_color(value) if isinstance(value, str) else value
+
+    @field_validator("font")
+    @classmethod
+    def _known_font(cls, value: str | None) -> str | None:
+        if value is not None and value not in FONTS:
+            raise ValueError(f"fuente desconocida; usa una de: {', '.join(FONTS)}")
+        return value
+
+    @field_validator("scheme")
+    @classmethod
+    def _known_scheme(cls, value: str | None) -> str | None:
+        if value is not None and value not in SCHEMES:
+            raise ValueError(f"aspecto desconocido; usa uno de: {', '.join(SCHEMES)}")
+        return value
