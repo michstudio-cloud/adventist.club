@@ -339,6 +339,30 @@ y lo activa al verificarse (la llave de Vercel vive en el backend).
   como ya hace con el logo de eventos. Los SVG de clubes no se incrustan en línea.
 - La resolución pública no revela qué clubes existen más allá de los que ya tienen sitio público.
 
+## Correcciones tras la revisión de seguridad del backend (2026-12-22)
+
+Al construir el backend, la revisión encontró un riesgo que este diseño no había tratado: **el
+dominio de un club lo controla el club** (su DNS), o quien lo compre si caduca. Todo secreto que el
+sistema mande a ese dominio puede acabar en manos de quien lo controle. De ahí salen estas reglas,
+que mandan sobre lo dicho más arriba:
+
+1. **Recuperar contraseña** (cambia §3): el enlace va al dominio del club solo si la cuenta es
+   miembro activo de ese club y no tiene ningún rol de administración (zona, asociación, unión,
+   división, MASTER). En cualquier otro caso, el correo y el enlace son los de la plataforma.
+2. **Consentimiento del tutor** (cambia §3 y §7): el correo y el enlace son **siempre los de la
+   plataforma**. Ese enlace da tutela sobre un menor y el club es la otra parte, no el dueño.
+   Decisión provisional de quien construye; el propietario puede revisarla.
+3. **Invitaciones de organización** (cambia §3): un enlace de invitación solo puede volver al
+   dominio de un club si la invitación es de ese mismo club.
+4. **Imágenes de marca**: se guardan sin metadatos (una foto de portada no publica dónde se tomó).
+5. **Sesiones al desactivar un dominio** (§13): **no está hecho**. Las sesiones no se pueden
+   invalidar hoy una a una; queda como decisión del propietario antes del segundo club.
+6. **Riesgo que permanece**: quien controla el dominio de un club puede suplantar ese sitio y
+   capturar contraseñas y sesiones de quien entre ahí. Por eso: las cuentas de administración de la
+   plataforma no deben iniciar sesión en el sitio de un club (propuesto para la app web); un
+   dominio se desactiva el día que cambia de manos o deja de apuntar a la app; y vigilar eso de
+   forma automática es parte de la etapa 2.
+
 ## Etapas
 
 | Etapa | Qué entrega | Dónde se trabaja |

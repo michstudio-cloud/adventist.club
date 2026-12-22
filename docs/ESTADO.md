@@ -301,6 +301,13 @@ quien inicie sesión **allí**. Ninguna regla de los correos lo evita. Por eso:
 - [ ] Si se publica la marca a la vez que se borra su color, una de las dos peticiones responde 500 (los datos quedan
       bien).
 - [ ] Faltan slugs reservados: `login`, `auth`, `soporte`, `support`, `help`, `status`.
+- [ ] Antes del segundo club: una persona con un rol dado sobre una asociación o zona que NO es de administración
+      (p. ej. instructor de una asociación) y que además es miembro activo del club recibe el enlace de recuperación
+      en el dominio del club. La regla más estricta sería exigir que todo rol con ámbito sea de ese club.
+- [ ] Un wordmark guardado «de lado» (con orientación en sus metadatos) se mide antes de enderezarlo: puede quedar
+      guardado más alto de lo permitido, o rechazarse uno válido.
+- [ ] Una invitación de organización creada antes de desactivar el dominio de un club sigue devolviendo ese
+      `return_to` al abrirla o aceptarla (reenviarla lo corrige). La app web debe revalidarlo antes de redirigir.
 
 **Antes de que los dominios sean autoservicio (etapa 2)**
 
