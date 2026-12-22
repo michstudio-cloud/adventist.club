@@ -1,8 +1,10 @@
-"""The five e-mails a club's site sends carry the club's brand, and nothing of the platform's.
+"""The four e-mails a club's site sends carry the club's brand, and nothing of the platform's;
+the guardian consent never takes one.
 
 No database. Without a brand they must be the very bytes they were before brands existed.
 """
 import hashlib
+import inspect
 import re
 from email.header import decode_header, make_header
 from email.utils import parseaddr
@@ -29,11 +31,10 @@ FACTORIES = [
     ("welcome_member", lambda **kw: mail.welcome_email_html("Ana", "STUDENT", **kw)),
     ("welcome_staff", lambda **kw: mail.welcome_email_html("Dan", "ADMIN_ASSOCIATION", **kw)),
     ("club_invitation", lambda **kw: mail.club_invitation_email_html("Orión", "STUDENT", LINK, "Luis", **kw)),
-    ("consent_request", lambda **kw: mail.consent_request_email_html("Sofía", "Orión", LINK, **kw)),
 ]
 IDS = [case[0] for case in FACTORIES]
 
-# sha256 of the UTF-8 bytes of each FACTORIES mail, produced by running the code of commit
+# sha256 of the UTF-8 bytes of each FACTORIES mail and of the consent one, produced by running the code of commit
 # 8944dad (before this module existed) with the arguments above and the three settings of
 # `_pinned_settings`. They are not to be regenerated from the code under test.
 GOLDEN = {
@@ -80,6 +81,13 @@ def test_branded_mail_never_names_the_platform(case_id, factory, monkeypatch):
 def test_without_brand_nothing_changes(case_id, factory):
     assert factory(brand=None) == factory()
     assert hashlib.sha256(factory().encode()).hexdigest() == GOLDEN[case_id]
+
+
+def test_the_consent_mail_is_the_platform_s():
+    html = mail.consent_request_email_html("Sofía", "Orión", LINK)
+    assert hashlib.sha256(html.encode()).hexdigest() == GOLDEN["consent_request"]
+    for function in (mail.consent_request_email_html, mail.send_consent_request_email):
+        assert "brand" not in inspect.signature(function).parameters
 
 
 @pytest.mark.parametrize("color", [None, "red", "#1D4ED8;x:url(//evil)", '#1D4ED8"', "#1D4ED8\n", "#FFF"])

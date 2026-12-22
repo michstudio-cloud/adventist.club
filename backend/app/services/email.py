@@ -16,7 +16,7 @@ E-mail engineering rules the helpers below keep for every message:
 - every string that comes from a person (names, clubs, reasons, notes) goes through
   `escape`; links are accepted only as http(s).
 
-A club with its own site sends its account and membership mails under its own brand
+A club with its own site sends its account mails and its invitations under its own brand
 (`EmailBrand`): its logo, colour, name and domain instead of the platform's.
 """
 import logging
@@ -929,17 +929,15 @@ def event_staff_invitation_email_html(
     )
 
 
-def consent_request_email_html(
-    child_name: str, club_name: str, link: str, *, brand: EmailBrand | None = None
-) -> str:
+def consent_request_email_html(child_name: str, club_name: str, link: str) -> str:
     """Goes to an adult about a minor in their care, so it does name the minor.
-    Nothing else in block E sends a minor's name to a third party."""
+    Nothing else in block E sends a minor's name to a third party. It takes no club brand:
+    the club is the other party of this consent."""
     child = escape(child_name)
     club = escape(club_name)
-    platform = _platform_name(brand)
     body = (
         _p(
-            f"{_strong(child)} pidió unirse a {_strong(club)} en {escape(platform)} y necesita la "
+            f"{_strong(child)} pidió unirse a {_strong(club)} en Adventist.Club y necesita la "
             "autorización de su madre, padre o tutor."
         )
         + _notice(
@@ -948,7 +946,7 @@ def consent_request_email_html(
             "En la página verás qué datos vería el club (nombre, edad, avance y evidencias) y "
             "quiénes los verían. Sin tu autorización, el club no tiene acceso a nada.",
         )
-        + _button("Revisar y autorizar", _link(link, brand))
+        + _button("Revisar y autorizar", _safe_url(link))
         + '<div style="height:24px;line-height:24px;font-size:0;">&nbsp;</div>'
         + _notice(
             "warning",
@@ -958,7 +956,7 @@ def consent_request_email_html(
         )
     )
     return _render(
-        title=f"Autorización para unirse a un club - {platform}",
+        title="Autorización para unirse a un club - Adventist.Club",
         preheader=f"{child} necesita tu autorización para unirse a {club}.",
         eyebrow="Autorización",
         heading="Autorización para unirse a un club",
@@ -968,7 +966,6 @@ def consent_request_email_html(
             "Recibes este correo porque esta dirección figura como madre, padre o tutor(a) "
             f"de {child}."
         ),
-        brand=brand,
     )
 
 
@@ -1595,13 +1592,12 @@ async def send_event_staff_invitation_email(
 
 
 async def send_consent_request_email(
-    to: str, child_name: str, club_name: str, link: str, brand: EmailBrand | None = None
+    to: str, child_name: str, club_name: str, link: str
 ) -> bool:
-    return await _send_as(
-        brand,
+    return await send_email(
         to,
         "Autorización para unirse a un club - Adventist.Club",
-        consent_request_email_html(child_name, club_name, link, brand=brand),
+        consent_request_email_html(child_name, club_name, link),
     )
 
 

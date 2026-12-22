@@ -1,8 +1,9 @@
 """The access e-mails of a club's own site: its name, its logo and links back to its domain.
 
-The five of them: verification, password reset, welcome, club invitation and guardian consent.
-The first three follow the site the request came from (`X-Site-Host`, believed only from the web
-app's server); the last two follow the club's primary domain.
+Four of them: verification, password reset, welcome and club invitation. The first three follow
+the site the request came from (`X-Site-Host`, believed only from the web app's server), the reset
+only for the club's own accounts; the invitation follows the club's primary domain. The guardian
+consent is always the platform's.
 
 `club_sites.host` is unique across the whole database, so every host here carries the run.
 """
@@ -343,7 +344,7 @@ async def test_a_failing_brand_lookup_does_not_break_the_request(client, factory
 
 
 # ----------------------------------------------------------------------------
-# The club's site: invitation and guardian consent
+# The club's site: invitation, and the guardian consent that ignores it
 # ----------------------------------------------------------------------------
 async def _invite(client, world, club: dict, **body) -> dict:
     response = await client.post(f"{CLUBS}/{club['id']}/invitations",
@@ -361,16 +362,18 @@ def _check_links(created: dict, origin: str, *, branded: bool) -> None:
     assert ("Adventist.Club" in whatsapp) is not branded
 
 
-async def _minor_joins(client, factory, label: str, token: str) -> str:
+async def _minor_joins(client, factory, label: str, token: str,
+                       headers: dict | None = None) -> str:
     guardian = factory.email(f"{label}-guardian")
-    await _register(client, factory, label, birth_date=MINOR_BIRTH_DATE,
+    await _register(client, factory, label, headers, birth_date=MINOR_BIRTH_DATE,
                     invitation_token=token, guardian_email=guardian)
     return guardian
 
 
 @requires_db
-async def test_invitation_and_consent_use_the_club_site(client, factory, world, sent):
-    """Created from the shared panel, with no site headers at all."""
+async def test_invitation_uses_the_club_site_and_consent_never_does(client, factory, world, sent):
+    """Created from the shared panel, with no site headers at all. The consent makes whoever
+    holds its token a guardian of a minor: it stays on the platform, whatever the club has."""
     club, host = world["club"], world["host"]
     guest = factory.email("guest")
     created = await _invite(client, world, club, email=guest)
@@ -386,10 +389,11 @@ async def test_invitation_and_consent_use_the_club_site(client, factory, world, 
     assert renewed.status_code == 201, renewed.text
     _check_links(renewed.json(), f"https://{host}", branded=True)
 
-    guardian = await _minor_joins(client, factory, "minor", renewed.json()["token"])
+    guardian = await _minor_joins(client, factory, "minor", renewed.json()["token"],
+                                  _site_headers(host))
     consent = _one(sent, "consent_request", guardian)
-    _is_the_club(consent["brand"], host)
-    assert consent["args"][3].startswith(f"https://{host}/consent?t=")
+    assert consent["brand"] is None
+    assert consent["args"][3].startswith(f"{settings.frontend_url}/consent?t=")
 
 
 async def _assert_platform(client, factory, world, sent, club: dict, label: str,
@@ -448,18 +452,15 @@ async def test_send_wrappers_use_brand(monkeypatch):
     await email_service.send_welcome_email("a@b.c", "Ana", "STUDENT", brand=BRAND)
     await email_service.send_club_invitation_email(
         "a@b.c", "Orión", "STUDENT", link, "Luis", brand=BRAND)
-    await email_service.send_consent_request_email(
-        "a@b.c", "Ana", "Orión", f"{origin}/consent?t=tok-5", brand=BRAND)
 
     assert [(subject, from_name) for subject, from_name, _ in calls] == [
         (f"Verifica tu cuenta - {NAME}", NAME),
         (f"Restablecer Contraseña - {NAME}", NAME),
         (f"¡Bienvenido a {NAME}! 🎉", NAME),
         (f"Te invitaron a Orión - {NAME}", NAME),
-        (f"Autorización para unirse a un club - {NAME}", NAME),
     ]
     links = [f"{origin}/verify-email?token=tok-1", f"{origin}/reset-password?token=tok-2",
-             f"{origin}/auth/login", link, f"{origin}/consent?t=tok-5"]
+             f"{origin}/auth/login", link]
     for (subject, _, html), expected in zip(calls, links):
         assert f'href="{expected}"' in html, subject
         assert "Adventist.Club" not in html, subject
