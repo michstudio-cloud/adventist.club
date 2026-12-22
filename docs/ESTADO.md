@@ -217,6 +217,68 @@ Nada es destructivo; cada paso se deshace desactivando código, no datos.
       `church` sigue aceptándose un ciclo), `POST /org-nodes/{id}/approve` admite cuerpo con la ubicación, y las
       respuestas de clubes añaden `zone` y `church`.
 
+## Marca blanca por club — etapa 1, backend listo, sin desplegar
+
+Spec: `docs/superpowers/specs/2026-12-17-marca-blanca-club-design.md`. Cada club puede tener su propia marca y sus
+propios dominios. El código está en la rama `feat/marca-blanca`: **la 035 no se ha aplicado en producción y nada se
+ha desplegado**. Sin una marca creada, todo sigue como hasta hoy.
+
+**Qué hay**
+
+- Migración `035_club_sites.sql` (aditiva, idempotente): dos tablas nuevas, `club_brands` (una fila por club) y
+  `club_sites` (sus dominios). No toca otras tablas.
+- Marca del club: `GET/PATCH /clubs/{id}/brand` (nombre, nombre corto, colores, fuente, aspecto, lema, correo de
+  contacto, `slug`, publicada o no) y `POST/DELETE /media/clubs/{id}/brand/{kind}` para las imágenes `icon`,
+  `wordmark`, `cover` y `share` (WebP, PNG o JPEG, al almacén público). La cambia quien puede cambiar el logo del
+  club; los miembros activos pueden leerla. Publicar exige color principal.
+- Dominios: `GET /clubs/{id}/sites` (quien puede cambiar el logo); alta, activación, principal y borrado **sólo
+  `MASTER_GC`**. Un dominio nace `pending`; hasta 5 por club. El API sólo lo registra: conectar el dominio a la web
+  (DNS, Vercel) es un paso aparte que este código no hace.
+- `GET /sites/resolve?host=` (público, sin sesión): devuelve sólo la marca, si el dominio está `active`, la marca
+  publicada y el club activo o pendiente. `?slug=` es una vista previa que sólo se le responde al servidor de la web.
+- Cabecera `X-Site-Host` (junto con `X-Proxy-Auth`): el correo de verificación, el de recuperación de contraseña y
+  el de bienvenida salen con el nombre, logo, color y dominio del club. La invitación de club y la solicitud de
+  consentimiento usan la marca y el dominio principal del club, si está publicada y tiene uno activo. La dirección
+  que envía el correo es siempre la de la plataforma; sólo cambia el nombre visible.
+- Las invitaciones de organización aceptan además como `return_to` una dirección de un dominio de club activo.
+- Cada cambio de marca o de dominio queda en la auditoría.
+
+**Orden de despliegue**
+
+1. `backend/migrations/035_club_sites.sql` en la base (Neon), **antes** de desplegar el código. Aún no está aplicada.
+2. Desplegar el backend.
+3. La web app, cuando tenga su parte.
+
+**Variables**
+
+| Variable | Dónde | Qué hace |
+|---|---|---|
+| `PLATFORM_DOMAINS` | API (opcional) | Dominios de la propia plataforma; por defecto `adventist.club,conquistadores.app,aventureros.app`. Un club puede recibir `<etiqueta>.<uno de ellos>`, y ninguno de ellos (ni lo que cuelgue) se puede registrar como dominio propio |
+| `PROXY_SHARED_SECRET` | API **y** web app, mismo valor (≥ 32 caracteres) | Sin él en los dos lados, `X-Site-Host` se ignora y los correos pedidos desde el dominio de un club salen con la marca de la plataforma. La vista previa por `slug` tampoco responde |
+
+**Sin verificar**
+
+- No se ha enviado ningún correo real: no se sabe cómo muestra el proveedor (Resend) un nombre de club con acentos
+  en el remitente.
+- No se ha conectado ningún dominio real.
+
+**Pendientes conocidos**
+
+- [ ] Un nombre de club con caracteres no ASCII se pone hoy en el remitente como palabra codificada RFC 2047; se
+      decidió que vaya como UTF-8 entre comillas.
+- [ ] El correo de verificación con marca de club todavía menciona «el ecosistema digital del Ministerio Joven
+      Adventista».
+- [ ] `DELETE /media/clubs/{id}/brand/{kind}` en un club sin marca responde 200 (no guarda nada); debe responder
+      404 `club_brand_not_set`.
+
+**Antes de que los dominios sean autoservicio (etapa 2)**
+
+- [ ] La etiqueta de un dominio de la plataforma debe ser igual al `slug` del club (hoy no se exige, porque sólo
+      `MASTER_GC` registra dominios).
+- [ ] Pasar de IDNA2003 a UTS-46, o rechazar el dominio cuando lo decodificado difiera de lo escrito (hoy
+      `straße.de` queda registrado como `strasse.de` sin aviso).
+- [ ] Admitir terminaciones internacionales (`.рф`, `.xn--p1ai`), que hoy se rechazan.
+
 ## Pendiente — backend
 
 - [ ] Firmas criptográficas reales con `issuer_keys` / `certificate_signatures` (hoy solo hash SHA-256; una imagen de firma **no** es una firma).

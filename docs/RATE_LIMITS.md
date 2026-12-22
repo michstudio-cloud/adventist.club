@@ -75,6 +75,10 @@ Dónde poner `PROXY_SHARED_SECRET` (el mismo valor en ambos lados, generado al a
 Orden de despliegue: cualquiera. Si sólo uno de los dos lados lo tiene, todo sigue como hoy
 (la API ignora la cabecera o la web no la manda).
 
+El mismo secreto es el que hace creíble `X-Site-Host` (marca blanca por club), la vista previa
+`GET /sites/resolve?slug=` y la exención de límite de esa ruta: sin él en los dos lados, los correos
+salen con la marca de la plataforma.
+
 ## Nodo local del evento
 
 La API del nodo recibe la IP real de cada teléfono: Caddy la pone en `X-Forwarded-For` (no

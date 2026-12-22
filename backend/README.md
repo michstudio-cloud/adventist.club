@@ -15,6 +15,13 @@ Endpoints iniciales:
 - GET /api/v1/certificates/verify/{certificate_no}
 - POST /api/v1/printing/pdf
 
+Marca blanca por club (migración 035):
+- GET /api/v1/sites/resolve?host=<dominio> (público; ?slug= sólo para el servidor de la web)
+- GET, PATCH /api/v1/clubs/{club_id}/brand
+- POST, DELETE /api/v1/media/clubs/{club_id}/brand/{kind} (icon, wordmark, cover, share)
+- GET, POST /api/v1/clubs/{club_id}/sites (POST sólo MASTER_GC)
+- PATCH, DELETE /api/v1/club-sites/{site_id} (sólo MASTER_GC)
+
 ## Base de datos desde cero (pruebas, CI, nodo del evento)
 
 Las migraciones (`migrations/*.sql`) sólo ALTERAN un esquema heredado que en producción ya existía;
