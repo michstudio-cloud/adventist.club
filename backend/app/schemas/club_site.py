@@ -14,6 +14,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
 
 from app.schemas.event import _hex_color
+from app.schemas.ministry import MinistryRef
 
 FONTS: tuple[str, ...] = ("geist", "inter", "manrope", "montserrat", "nunito", "poppins", "lora")
 SCHEMES = ("auto", "light", "dark")
@@ -115,3 +116,41 @@ class ClubSitePatch(BaseModel):
     status: Literal["active", "disabled"] | None = None
     # Only `true`: the flag leaves a site when another one takes it, or with its status.
     is_primary: Literal[True] | None = None
+
+
+# ----------------------------------------------------------------------------
+# The public answer of `GET /sites/resolve`: the brand and nothing else of the club. The web
+# app depends on exactly these keys.
+# ----------------------------------------------------------------------------
+class SiteClubOut(BaseModel):
+    id: uuid.UUID
+    name: str
+
+
+class SiteBrandOut(BaseModel):
+    name: str
+    short_name: str
+    color: str | None  # null only in a preview
+    accent: str | None
+    font: str
+    scheme: str
+    logo_url: str | None
+    wordmark_url: str | None
+    icon_url: str | None
+    cover_url: str | None
+    share_image_url: str | None
+    cover_alt: str | None
+    tagline: str | None
+    contact_email: str | None
+
+
+class ClubSiteOut(BaseModel):
+    club: SiteClubOut
+    ministry: MinistryRef | None
+    slug: str
+    host: str  # the canonical one; "" in a preview of a club without an active domain
+    requested_host: str
+    is_canonical: bool
+    preview: bool
+    version: str
+    brand: SiteBrandOut

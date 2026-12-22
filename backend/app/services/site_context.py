@@ -1,0 +1,114 @@
+"""Which club a domain belongs to, and which domain a request came from.
+
+A host resolves only when its site is `active`, the club's brand is `published` and the club is
+live. A slug resolves without looking at domains or publication: it is a preview, for the web
+app's server only (the router checks). `X-Site-Host` is believed only from that server.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+from dataclasses import dataclass
+
+from fastapi import HTTPException, Request
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.models import ClubBrand, ClubSite, Organization
+from app.rate_limit import proxy_authenticated
+from app.schemas.club_site import ClubSiteOut, SiteBrandOut, SiteClubOut
+from app.schemas.ministry import MinistryRef
+from app.services import club_brand, club_logo, club_sites
+
+# Set by the web app's server on its calls to the API: the domain the visitor is on.
+SITE_HOST_HEADER = "x-site-host"
+
+
+@dataclass(frozen=True)
+class ResolvedSite:
+    club: Organization
+    brand: ClubBrand
+    site: ClubSite | None  # the one asked for; in a preview the primary one, if any
+    canonical_host: str
+
+
+def trusted_site_host(request: Request) -> str | None:
+    """The domain the web app's server says the request is for, normalized; None without a
+    valid `X-Proxy-Auth` or when it is not a domain. Never raises."""
+    if not proxy_authenticated(request):
+        return None
+    try:
+        return club_sites.clean_host(request.headers.get(SITE_HOST_HEADER) or "")
+    except HTTPException:
+        return None
+
+
+def _live_clubs():
+    return (Organization.type == club_logo.CLUB_TYPE,
+            Organization.status.in_(club_logo.LIVE_STATUSES))
+
+
+async def resolve_host(db: AsyncSession, host: str) -> ResolvedSite | None:
+    """`host` must be clean (`club_sites.clean_host`)."""
+    row = (await db.execute(
+        select(ClubSite, ClubBrand, Organization)
+        .join(ClubBrand, ClubBrand.club_id == ClubSite.club_id)
+        .join(Organization, Organization.id == ClubSite.club_id)
+        .where(ClubSite.host == host, ClubSite.status == "active", ClubBrand.published,
+               *_live_clubs())
+    )).first()
+    if row is None:
+        return None
+    site, brand, club = row
+    primary = await club_sites.primary_site(db, club.id)
+    return ResolvedSite(club, brand, site, primary.host if primary else site.host)
+
+
+async def resolve_slug(db: AsyncSession, slug: str) -> ResolvedSite | None:
+    slug = slug.strip().lower()
+    if not club_brand.SLUG_PATTERN.fullmatch(slug):
+        return None
+    row = (await db.execute(
+        select(ClubBrand, Organization)
+        .join(Organization, Organization.id == ClubBrand.club_id)
+        .where(ClubBrand.slug == slug, *_live_clubs())
+    )).first()
+    if row is None:
+        return None
+    brand, club = row
+    primary = await club_sites.primary_site(db, club.id)
+    return ResolvedSite(club, brand, primary, primary.host if primary else "")
+
+
+async def request_site(request: Request, db: AsyncSession) -> ResolvedSite | None:
+    """The published site the request came from, if the web app's server named one."""
+    host = trusted_site_host(request)
+    return await resolve_host(db, host) if host else None
+
+
+def version_of(out: ClubSiteOut) -> str:
+    """Changes whenever anything else in the answer does (it is also its ETag)."""
+    canonical = json.dumps(out.model_dump(mode="json", exclude={"version"}), sort_keys=True,
+                           separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
+
+
+def as_site_out(resolved: ResolvedSite, *, requested_host: str, ministry: MinistryRef | None,
+                preview: bool) -> ClubSiteOut:
+    club, brand = resolved.club, resolved.brand
+    copied = {field: getattr(brand, field) for field in SiteBrandOut.model_fields
+              if field not in ("name", "short_name", "logo_url")}
+    out = ClubSiteOut(
+        club=SiteClubOut(id=club.id, name=club.name),
+        ministry=ministry,
+        slug=brand.slug,
+        host=resolved.canonical_host,
+        requested_host=requested_host,
+        is_canonical=preview or requested_host == resolved.canonical_host,
+        preview=preview,
+        version="",
+        brand=SiteBrandOut(name=club_brand.public_name(club, brand),
+                           short_name=club_brand.public_short_name(club, brand),
+                           logo_url=club.logo_url, **copied),
+    )
+    return out.model_copy(update={"version": version_of(out)})

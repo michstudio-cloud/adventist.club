@@ -27,6 +27,9 @@ from app.services.audit import record_audit
 
 MAX_SITES = 5
 HOSTS_TTL_SECONDS = 60
+# Longest input `clean_host` looks at: a host (253) with room for a scheme and a port. The
+# IDNA codec is quadratic on a long label, and anonymous requests reach it.
+MAX_RAW_HOST = 512
 _LABEL = re.compile(r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?")
 
 # Error details the frontend reads as codes.
@@ -50,6 +53,8 @@ def clean_host(raw: str) -> str:
     """-> the host as it is stored: lower case, punycode. Accepts what someone would paste (an
     `http(s)://` address with a port, one trailing slash or dot); 422 `club_site_host_invalid`
     for anything else, including a path, an IP address or a single label."""
+    if len(raw) > MAX_RAW_HOST:
+        raise _invalid()
     host = re.sub(r"^https?://", "", raw.strip(), flags=re.IGNORECASE).removesuffix("/")
     host = re.sub(r":[0-9]{1,5}\Z", "", host).removesuffix(".")
     try:

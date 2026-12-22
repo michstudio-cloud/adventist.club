@@ -5,19 +5,72 @@ serialize. In this stage only MASTER_GC changes domains.
 """
 import uuid
 
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db import get_db
 from app.deps import get_current_user
 from app.models import User
+from app.rate_limit import SITE_RESOLVE_LIMIT, client_ip, proxy_authenticated
 from app.rbac import is_master
 from app.schemas.club_site import (ClubBrandOut, ClubBrandPatch, ClubSiteCreate,
-                                   ClubSitePatch, ClubSiteRow)
-from app.services import club_brand, club_logo, club_sites
+                                   ClubSiteOut, ClubSitePatch, ClubSiteRow)
+from app.services import club_brand, club_logo, club_sites, site_context
 from app.services import memberships as membership_service
+from app.services import ministries as ministry_service
 
 router = APIRouter(prefix="/api/v1", tags=["sites"])
+
+# The web app reads both `Cache-Control` values and the code.
+RESOLVE_FOUND_CACHE = "public, max-age=60"
+RESOLVE_MISSING_CACHE = "public, max-age=15"
+SITE_NOT_FOUND = "site_not_found"
+SITE_QUERY_INVALID = "club_site_query_invalid"
+
+
+@router.get("/sites/resolve", response_model=ClubSiteOut)
+async def resolve_site(
+    request: Request,
+    response: Response,
+    host: str | None = None,
+    slug: str | None = None,
+    db: AsyncSession = Depends(get_db),
+):
+    """Public: the brand of the club a domain leads to. Give exactly one of `host` or `slug`
+    (422 `club_site_query_invalid`); 404 `site_not_found` for anything that does not resolve.
+    `slug` is a preview, answered only to the web app's server (`X-Proxy-Auth`), which is
+    also the only caller without a rate limit. 304 when `If-None-Match` has the ETag."""
+    trusted = proxy_authenticated(request)
+    if not trusted:
+        SITE_RESOLVE_LIMIT.hit(client_ip(request))
+    if (host is None) == (slug is None):
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, SITE_QUERY_INVALID)
+
+    resolved, requested_host = None, ""
+    if slug is not None:
+        if trusted:
+            resolved = await site_context.resolve_slug(db, slug)
+    else:
+        try:
+            requested_host = club_sites.clean_host(host)
+        except HTTPException:
+            pass  # not a domain: the same answer as an unknown one
+        else:
+            resolved = await site_context.resolve_host(db, requested_host)
+    if resolved is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, SITE_NOT_FOUND,
+                            headers={"Cache-Control": RESOLVE_MISSING_CACHE})
+
+    ministry = (await ministry_service.refs_for(db, [resolved.club])).get(resolved.club.id)
+    out = site_context.as_site_out(resolved, requested_host=requested_host, ministry=ministry,
+                                   preview=slug is not None)
+    etag = f'"{out.version}"'
+    headers = {"ETag": etag, "Cache-Control": RESOLVE_FOUND_CACHE}
+    sent = request.headers.get("if-none-match", "")
+    if etag in {tag.strip().removeprefix("W/") for tag in sent.split(",")}:
+        return Response(status_code=status.HTTP_304_NOT_MODIFIED, headers=headers)
+    response.headers.update(headers)
+    return out
 
 
 @router.get("/clubs/{club_id}/brand", response_model=ClubBrandOut)
