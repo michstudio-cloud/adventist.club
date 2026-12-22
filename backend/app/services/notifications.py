@@ -35,7 +35,7 @@ from app.db import SessionLocal
 from app.models import Notification, NotificationLog
 from app.security import utcnow
 from app.services import email as email_service
-from app.services import memberships
+from app.services import memberships, site_context
 
 logger = logging.getLogger(__name__)
 
@@ -342,9 +342,10 @@ async def _email_allowed(db: AsyncSession, *, kind, entity_id, within: timedelta
 # ----------------------------------------------------------------------------
 # Guardian consent (E3)
 # ----------------------------------------------------------------------------
-def consent_url(token: str) -> str:
-    """Single purpose link: it opens the consent screen and nothing else."""
-    return f"{settings.frontend_url}/consent?t={token}"
+def consent_url(token: str, origin: str | None = None) -> str:
+    """Single purpose link: it opens the consent screen and nothing else. `origin` is the
+    club's own domain, when it has one."""
+    return f"{origin or settings.frontend_url}/consent?t={token}"
 
 
 async def consent_recipients(db: AsyncSession, membership, member) -> list[str]:
@@ -371,6 +372,8 @@ async def queue_consent_request(
     sends for after its commit, so a mail outage can never fail the request
     that caused it (the pattern `org.py` already uses).
     """
+    brand = await site_context.email_brand_for_club(db, club.id)
+    origin = brand.origin if brand else None
     for address in recipients:
         log = stage_log(
             db,
@@ -386,7 +389,8 @@ async def queue_consent_request(
             address,
             member.name,
             club.name,
-            consent_url(token),
+            consent_url(token, origin),
+            **site_context.brand_kwargs(brand),
         )
 
 

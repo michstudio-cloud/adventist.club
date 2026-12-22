@@ -116,11 +116,9 @@ def test_hostile_brand_name_is_escaped(case_id, factory):
 
 
 def test_hostile_brand_addresses_stay_inside_their_attribute():
-    brand = mail.EmailBrand(
-        name="Club",
-        origin='https://club.test/"><script>',
-        logo_url='https://media.test/a.png"><script>',
-    )
+    brand = mail.EmailBrand(name="Club", origin=ORIGIN, logo_url='https://media.test/a.png"><script>')
+    # The constructor refuses such an origin: forced past it to check the templates escape it too.
+    object.__setattr__(brand, "origin", 'https://club.test/"><script>')
     html = mail.welcome_email_html("Ana", "STUDENT", brand=brand)
     assert "<script>" not in html
 

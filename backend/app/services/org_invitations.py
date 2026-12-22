@@ -36,7 +36,7 @@ from app.security import (
     sha256_hex,
     utcnow,
 )
-from app.services import role_assignments
+from app.services import club_sites, role_assignments
 from app.services.audit import record_audit
 
 # Role -> the node types it can be given on.
@@ -84,11 +84,11 @@ def state_of(invitation: OrgInvitation, now=None) -> str:
 RETURN_TO_INVALID = "return_to debe ser una ruta «/…» o una dirección de un sitio propio"
 
 
-def clean_return_to(value: str | None) -> str | None:
+async def clean_return_to(db: AsyncSession, value: str | None) -> str | None:
     """028: a "/path" (resolved on whichever host the invitee is) or an absolute http(s) URL
-    whose host is one of the platform's own (`settings.own_hosts`). Never `//host`, a
-    backslash, credentials, another scheme or a foreign host: an invitation must not become
-    an open redirect. Blank = None."""
+    whose host is one of the platform's own (`settings.own_hosts`) or a club's active site
+    (035). Never `//host`, a backslash, credentials, another scheme or a foreign host: an
+    invitation must not become an open redirect. Blank = None."""
     if value is None:
         return None
     value = value.strip()
@@ -108,7 +108,7 @@ def clean_return_to(value: str | None) -> str | None:
     except ValueError:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, RETURN_TO_INVALID)
     if parts.scheme not in ("http", "https") or not host or has_credentials \
-            or host not in settings.own_hosts:
+            or (host not in settings.own_hosts and host not in await club_sites.active_hosts(db)):
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, RETURN_TO_INVALID)
     return value
 
@@ -198,7 +198,7 @@ async def create(
             raise HTTPException(status.HTTP_409_CONFLICT, "La organización no está activa.")
     else:
         _check_target(role, organization)
-    return_to = clean_return_to(return_to)
+    return_to = await clean_return_to(db, return_to)
     if role != EVENT_STAFF:
         await require_can_invite(db, actor, role, organization)
     email = _normalize(email)

@@ -3,11 +3,17 @@
 A host resolves only when its site is `active`, the club's brand is `published` and the club is
 live. A slug resolves without looking at domains or publication: it is a preview, for the web
 app's server only (the router checks). `X-Site-Host` is believed only from that server.
+
+The access e-mails take the club's brand from here: of the request's site, or of the club's
+primary domain. A brand that cannot be read never fails the request: the mail is the platform's.
 """
 from __future__ import annotations
 
 import hashlib
 import json
+import logging
+import uuid
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 
 from fastapi import HTTPException, Request
@@ -19,6 +25,9 @@ from app.rate_limit import proxy_authenticated
 from app.schemas.club_site import ClubSiteOut, SiteBrandOut, SiteClubOut
 from app.schemas.ministry import MinistryRef
 from app.services import club_brand, club_logo, club_sites
+from app.services.email import EmailBrand
+
+logger = logging.getLogger(__name__)
 
 # Set by the web app's server on its calls to the API: the domain the visitor is on.
 SITE_HOST_HEADER = "x-site-host"
@@ -84,6 +93,59 @@ async def request_site(request: Request, db: AsyncSession) -> ResolvedSite | Non
     """The published site the request came from, if the web app's server named one."""
     host = trusted_site_host(request)
     return await resolve_host(db, host) if host else None
+
+
+# ----------------------------------------------------------------------------
+# The brand of an access e-mail
+# ----------------------------------------------------------------------------
+def email_brand(resolved: ResolvedSite | None) -> EmailBrand | None:
+    if resolved is None:
+        return None
+    try:
+        return EmailBrand(
+            name=club_brand.public_name(resolved.club, resolved.brand),
+            origin=f"https://{resolved.canonical_host}",
+            logo_url=resolved.club.logo_url,
+            color=resolved.brand.color,
+        )
+    except ValueError:
+        logger.warning("club %s has no usable domain for its e-mails", resolved.club.id)
+        return None
+
+
+async def _brand_or_none(
+    db: AsyncSession, lookup: Callable[[], Awaitable[ResolvedSite | None]]
+) -> EmailBrand | None:
+    await db.flush()  # a failure of the caller's own writes stays the caller's
+    try:
+        # A savepoint: a failed query must not abort the caller's transaction.
+        async with db.begin_nested():
+            return email_brand(await lookup())
+    except Exception:
+        logger.exception("could not resolve the club brand of an e-mail")
+        return None
+
+
+async def email_brand_for_request(request: Request, db: AsyncSession) -> EmailBrand | None:
+    """The brand of the club site the request came from, if it came from one."""
+    if trusted_site_host(request) is None:
+        return None  # no query for who does not use a club site
+    return await _brand_or_none(db, lambda: request_site(request, db))
+
+
+async def email_brand_for_club(db: AsyncSession, club_id: uuid.UUID) -> EmailBrand | None:
+    """The brand of a club with a published brand and an active primary domain."""
+
+    async def lookup() -> ResolvedSite | None:
+        primary = await club_sites.primary_site(db, club_id)
+        return await resolve_host(db, primary.host) if primary else None
+
+    return await _brand_or_none(db, lookup)
+
+
+def brand_kwargs(brand: EmailBrand | None) -> dict:
+    """For the `send_*` calls: without a club's brand they are called as they always were."""
+    return {"brand": brand} if brand else {}
 
 
 def version_of(out: ClubSiteOut) -> str:

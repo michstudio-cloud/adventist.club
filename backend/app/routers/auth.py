@@ -77,7 +77,7 @@ from app.services import ministries as ministry_service
 from app.services import ministry_context
 from app.services import notifications
 from app.services import mfa as mfa_service
-from app.services import device_tracker, verification
+from app.services import device_tracker, site_context, verification
 from app.services.audit import record_audit
 
 logger = logging.getLogger(__name__)
@@ -192,6 +192,9 @@ async def register(
         if org is None:
             raise HTTPException(status.HTTP_400_BAD_REQUEST, "Organization node not found")
 
+    # The club site the visitor is on, for the verification mail. Read before anything is staged.
+    brand = await site_context.email_brand_for_request(request, db)
+
     user = User(
         id=uuid.uuid4(),
         email=email,
@@ -297,6 +300,7 @@ async def register(
         token_row.code,
         token_row.token,
         payload.host,
+        **site_context.brand_kwargs(brand),
     )
     if admin_notice is not None:
         kind, notice_club, link, event_name = admin_notice
@@ -601,6 +605,7 @@ async def mfa_disable(
 # ----------------------------------------------------------------------------
 @router.post("/send-verification-email")
 async def send_verification_email(
+    request: Request,
     background: BackgroundTasks,
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
@@ -608,6 +613,7 @@ async def send_verification_email(
     if current_user.verification_status == "VERIFIED":
         return {"message": "Email already verified", "email": current_user.email}
 
+    brand = await site_context.email_brand_for_request(request, db)
     await verification.invalidate_tokens(db, current_user.id, verification.EMAIL_VERIFICATION)
     token_row = verification.stage_token(db, current_user.id, verification.EMAIL_VERIFICATION)
     await db.commit()
@@ -618,6 +624,7 @@ async def send_verification_email(
         current_user.name,
         token_row.code,
         token_row.token,
+        **site_context.brand_kwargs(brand),
     )
     return {"message": "Verification email sent successfully", "email": current_user.email}
 
@@ -653,16 +660,20 @@ async def verify_email_with_code(
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "Invalid or expired verification code")
 
     code_attempts.reset(attempts_key)
+    brand = await site_context.email_brand_for_request(request, db)
     await _mark_verified(db, current_user.id)
     await db.commit()
 
     background.add_task(
-        email_service.send_welcome_email, current_user.email, current_user.name, current_user.role
+        email_service.send_welcome_email, current_user.email, current_user.name, current_user.role,
+        **site_context.brand_kwargs(brand),
     )
     return {"message": "Email verified successfully", "status": "VERIFIED"}
 
 
-async def _verify_email_by_token(token: str, background: BackgroundTasks, db: AsyncSession) -> dict:
+async def _verify_email_by_token(
+    token: str, background: BackgroundTasks, db: AsyncSession, brand: email_service.EmailBrand | None
+) -> dict:
     user_id = await verification.claim_by_token(db, token, verification.EMAIL_VERIFICATION)
 
     if user_id is None:
@@ -693,7 +704,10 @@ async def _verify_email_by_token(token: str, background: BackgroundTasks, db: As
     user = await _mark_verified(db, user_id)
     await db.commit()
 
-    background.add_task(email_service.send_welcome_email, user.email, user.name, user.role)
+    background.add_task(
+        email_service.send_welcome_email, user.email, user.name, user.role,
+        **site_context.brand_kwargs(brand),
+    )
     return {
         "message": "Email verified successfully. You can now login.",
         "email": user.email,
@@ -703,6 +717,7 @@ async def _verify_email_by_token(token: str, background: BackgroundTasks, db: As
 
 @router.post("/verify-email-link")
 async def verify_email_link_post(
+    request: Request,
     payload: VerifyEmailTokenRequest,
     background: BackgroundTasks,
     db: AsyncSession = Depends(get_db),
@@ -712,13 +727,16 @@ async def verify_email_link_post(
     token is a secret, so it is only accepted in a JSON body, never in a URL
     (URLs end up in access logs, browser history and Referer headers).
     """
-    return await _verify_email_by_token(payload.token, background, db)
+    brand = await site_context.email_brand_for_request(request, db)
+    return await _verify_email_by_token(payload.token, background, db, brand)
 
 
 # ----------------------------------------------------------------------------
 # Password reset
 # ----------------------------------------------------------------------------
-async def _process_forgot_password(email: str, host: str | None = None) -> None:
+async def _process_forgot_password(
+    email: str, host: str | None = None, brand: email_service.EmailBrand | None = None
+) -> None:
     """
     Runs after the response has been sent, so the response time is identical
     whether or not the account exists. Own session, one transaction.
@@ -733,7 +751,8 @@ async def _process_forgot_password(email: str, host: str | None = None) -> None:
             await db.commit()
         code_attempts.reset(f"reset:{user.id}")
         await email_service.send_password_reset_email(
-            user.email, user.name, token_row.code, token_row.token, host
+            user.email, user.name, token_row.code, token_row.token, host,
+            **site_context.brand_kwargs(brand),
         )
     except Exception:
         logger.exception("forgot-password processing failed")
@@ -745,7 +764,12 @@ async def forgot_password(
     request: Request, payload: ForgotPasswordRequest, background: BackgroundTasks
 ):
     FORGOT_PASSWORD_ACCOUNT_LIMIT.hit(payload.email)
-    background.add_task(_process_forgot_password, payload.email.strip().lower(), payload.host)
+    # The brand depends on the site, never on the account: reading it here tells nothing.
+    async with SessionLocal() as db:
+        brand = await site_context.email_brand_for_request(request, db)
+    background.add_task(
+        _process_forgot_password, payload.email.strip().lower(), payload.host, brand
+    )
     return MessageResponse(message=FORGOT_PASSWORD_MESSAGE)
 
 

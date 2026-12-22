@@ -192,12 +192,21 @@ def _safe_url(url: str | None, fallback: str | None = None) -> str:
 # ----------------------------------------------------------------------------
 # Club brand (white label)
 # ----------------------------------------------------------------------------
+_BRAND_ORIGIN = re.compile(r"https://[a-z0-9]([a-z0-9.-]*[a-z0-9])?")
+
+
 @dataclass(frozen=True)
 class EmailBrand:
     name: str
     origin: str  # https://<canonical domain>, no trailing slash
     logo_url: str | None = None
     color: str | None = None  # #RRGGBB
+
+    def __post_init__(self) -> None:
+        # A bad origin would fall back to the platform's address inside the templates, and the
+        # platform's domain must not turn up in a club's mail.
+        if not _BRAND_ORIGIN.fullmatch(self.origin):
+            raise ValueError(f"not an https origin: {self.origin!r}")
 
 
 def _one_line(text: str) -> str:
@@ -1506,21 +1515,34 @@ async def send_email(to: str, subject: str, html: str, *, from_name: str | None 
         return False
 
 
-async def send_verification_email(to: str, name: str, code: str, token: str, host: str | None = None) -> bool:
-    link = f"{link_origin(host)}/verify-email?token={token}"
-    html = verification_email_html(name, code, link)
-    return await send_email(to, "Verifica tu cuenta - Adventist.Club", html)
+async def _send_as(brand: EmailBrand | None, to: str, subject: str, html: str) -> bool:
+    """`send_email` under the club's name when the mail is a club's."""
+    if brand is None:
+        return await send_email(to, subject, html)
+    return await send_email(to, subject_for(subject, brand), html, from_name=brand.name)
 
 
-async def send_password_reset_email(to: str, name: str, code: str, token: str, host: str | None = None) -> bool:
+async def send_verification_email(
+    to: str, name: str, code: str, token: str, host: str | None = None, brand: EmailBrand | None = None
+) -> bool:
+    # A club's site wins over `host`.
+    link = f"{brand.origin if brand else link_origin(host)}/verify-email?token={token}"
+    html = verification_email_html(name, code, link, brand=brand)
+    return await _send_as(brand, to, "Verifica tu cuenta - Adventist.Club", html)
+
+
+async def send_password_reset_email(
+    to: str, name: str, code: str, token: str, host: str | None = None, brand: EmailBrand | None = None
+) -> bool:
     # The link carries only the token; the 6-digit code is never derivable from it.
-    link = f"{link_origin(host)}/reset-password?token={token}"
-    html = password_reset_email_html(name, code, link)
-    return await send_email(to, "Restablecer Contraseña - Adventist.Club", html)
+    link = f"{brand.origin if brand else link_origin(host)}/reset-password?token={token}"
+    html = password_reset_email_html(name, code, link, brand=brand)
+    return await _send_as(brand, to, "Restablecer Contraseña - Adventist.Club", html)
 
 
-async def send_welcome_email(to: str, name: str, role: str) -> bool:
-    return await send_email(to, "¡Bienvenido a Adventist.Club! 🎉", welcome_email_html(name, role))
+async def send_welcome_email(to: str, name: str, role: str, brand: EmailBrand | None = None) -> bool:
+    html = welcome_email_html(name, role, brand=brand)
+    return await _send_as(brand, to, "¡Bienvenido a Adventist.Club! 🎉", html)
 
 
 async def send_mfa_reset_email(to: str, name: str, reason: str) -> bool:
@@ -1541,12 +1563,13 @@ async def send_recovery_code_used_email(to: str, name: str) -> bool:
 
 
 async def send_club_invitation_email(
-    to: str, club_name: str, role: str, link: str, inviter_name: str
+    to: str, club_name: str, role: str, link: str, inviter_name: str, brand: EmailBrand | None = None
 ) -> bool:
-    return await send_email(
+    return await _send_as(
+        brand,
         to,
         f"Te invitaron a {club_name} - Adventist.Club",
-        club_invitation_email_html(club_name, role, link, inviter_name),
+        club_invitation_email_html(club_name, role, link, inviter_name, brand=brand),
     )
 
 
@@ -1572,12 +1595,13 @@ async def send_event_staff_invitation_email(
 
 
 async def send_consent_request_email(
-    to: str, child_name: str, club_name: str, link: str
+    to: str, child_name: str, club_name: str, link: str, brand: EmailBrand | None = None
 ) -> bool:
-    return await send_email(
+    return await _send_as(
+        brand,
         to,
         "Autorización para unirse a un club - Adventist.Club",
-        consent_request_email_html(child_name, club_name, link),
+        consent_request_email_html(child_name, club_name, link, brand=brand),
     )
 
 

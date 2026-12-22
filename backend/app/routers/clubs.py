@@ -69,6 +69,7 @@ from app.services import memberships as membership_service
 from app.services import ministries as ministry_service
 from app.services import notifications
 from app.services import officers as officer_service
+from app.services import site_context
 from app.services import units as unit_service
 from app.services.audit import record_audit
 
@@ -630,6 +631,8 @@ async def create_invitation(
     """The link the club shares. Its token comes back ONCE: it is never stored
     in the clear and no later read can show it again."""
     club = await _club_for_manager(db, current_user, club_id)
+    brand = await site_context.email_brand_for_club(db, club.id)
+    origin = brand.origin if brand else None
     invitation, token = await invitation_service.create(
         db,
         club=club,
@@ -661,8 +664,9 @@ async def create_invitation(
             invitation.email,
             club.name,
             invitation.role,
-            invitation_service.join_url(token),
+            invitation_service.join_url(token, origin),
             current_user.name,
+            **site_context.brand_kwargs(brand),
         )
     return InvitationCreated(
         invitation=as_invitation_out(
@@ -671,8 +675,8 @@ async def create_invitation(
             requires_approval=invitation_service.requires_approval(invitation),
         ),
         token=token,
-        url=invitation_service.join_url(token),
-        whatsapp_url=invitation_service.whatsapp_url(club.name, token),
+        url=invitation_service.join_url(token, origin),
+        whatsapp_url=invitation_service.whatsapp_url(club.name, token, origin),
     )
 
 
@@ -747,6 +751,8 @@ async def renew_invitation(
         raise HTTPException(
             status.HTTP_403_FORBIDDEN, "No puedes renovar invitaciones de ese rol."
         )
+    brand = await site_context.email_brand_for_club(db, club.id)
+    origin = brand.origin if brand else None
     renewed, token = await invitation_service.renew(
         db, invitation, club=club, actor=current_user, request=request
     )
@@ -758,8 +764,8 @@ async def renew_invitation(
             requires_approval=invitation_service.requires_approval(renewed),
         ),
         token=token,
-        url=invitation_service.join_url(token),
-        whatsapp_url=invitation_service.whatsapp_url(club.name, token),
+        url=invitation_service.join_url(token, origin),
+        whatsapp_url=invitation_service.whatsapp_url(club.name, token, origin),
     )
 
 
