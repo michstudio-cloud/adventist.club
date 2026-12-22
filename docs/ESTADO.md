@@ -217,6 +217,106 @@ Nada es destructivo; cada paso se deshace desactivando código, no datos.
       `church` sigue aceptándose un ciclo), `POST /org-nodes/{id}/approve` admite cuerpo con la ubicación, y las
       respuestas de clubes añaden `zone` y `church`.
 
+## Marca blanca por club — etapa 1, backend implementado y probado en local, sin desplegar
+
+Spec: `docs/superpowers/specs/2026-12-17-marca-blanca-club-design.md`. Cada club puede tener su propia marca y sus
+propios dominios. El código está en la rama `feat/marca-blanca`: **la 035 no se ha aplicado en producción y nada se
+ha desplegado**. Sin una marca creada, todo sigue como hasta hoy.
+
+**Qué hay**
+
+- Migración `035_club_sites.sql` (aditiva, idempotente): dos tablas nuevas, `club_brands` (una fila por club) y
+  `club_sites` (sus dominios). No toca otras tablas.
+- Marca del club: `GET/PATCH /clubs/{id}/brand` (nombre, nombre corto, colores, fuente, aspecto, lema, correo de
+  contacto, `slug`, publicada o no) y `POST/DELETE /media/clubs/{id}/brand/{kind}` para las imágenes `icon`,
+  `wordmark`, `cover` y `share` (WebP, PNG o JPEG, al almacén público). La cambia quien puede cambiar el logo del
+  club; los miembros activos pueden leerla. Publicar exige color principal.
+- Esas imágenes se vuelven a escribir antes de guardarlas, sin metadatos: una foto de los niños del club no publica
+  dónde ni cuándo se tomó (EXIF, GPS). Una imagen animada se rechaza. El límite de peso se comprueba al subir y otra
+  vez sobre lo que se guarda (JPEG y WebP a calidad 90), así que una foto muy comprimida y cerca del límite puede
+  dar 413. El logo del club no pasa por esto.
+- Dominios: `GET /clubs/{id}/sites` (quien puede cambiar el logo); alta, activación, principal y borrado **sólo
+  `MASTER_GC`**. Un dominio nace `pending`; hasta 5 por club. El API sólo lo registra: conectar el dominio a la web
+  (DNS, Vercel) es un paso aparte que este código no hace.
+- `GET /sites/resolve?host=` (público, sin sesión): devuelve sólo la marca, si el dominio está `active`, la marca
+  publicada y el club activo o pendiente. `?slug=` es una vista previa que sólo se le responde al servidor de la web.
+- Cabecera `X-Site-Host` (junto con `X-Proxy-Auth`): dice desde qué dominio de club llega la petición; de ella
+  depende la marca de los correos de cuenta (tabla de abajo). La dirección que envía el correo es siempre la de la
+  plataforma; con marca sólo cambia el nombre visible.
+- Cada cambio de marca o de dominio queda en la auditoría.
+
+**Qué correos llevan al dominio del club y cuáles a la plataforma**
+
+El dominio de un club lo controla el club (o quien lo compre si caduca), y puede leer lo que llegue a él. Por eso sólo
+recibe enlaces secretos de su propia gente y de sus propias cosas.
+
+| Correo | Va con la marca y el dominio del club | En cualquier otro caso |
+|---|---|---|
+| Verificación y bienvenida | Si se pidió desde el sitio del club | Plataforma |
+| Recuperación de contraseña | Si se pidió desde el sitio del club **y** la cuenta es miembro activo de ese club **y** ninguno de sus roles (el principal o los añadidos) es de administración: ni `MASTER_GC`, ni división, unión o asociación, ni coordinación de zona | Plataforma. La respuesta de la petición es la misma siempre: no revela si la cuenta existe ni de quién es |
+| Invitación a un club | Si ese club tiene la marca publicada y un dominio principal activo, se cree desde donde se cree | Plataforma |
+| Invitación de organización (`return_to`) | Sólo el enlace, y sólo si la invitación es de ese mismo club y el dominio está activo, con `https` y sin puerto. Para otro club, una asociación o un evento: 422. Al reenviar una antigua cuyo dominio ya no vale, se envía sin `return_to` | Los sitios de la plataforma, como siempre |
+| Consentimiento del tutor | Nunca: quien tiene ese enlace puede quedar como tutor de un menor, y el club es la otra parte | Siempre plataforma |
+
+Un dominio de club no debe añadirse a `RETURN_TO_HOSTS` ni a `CORS_ORIGINS`: contaría como sitio de la plataforma y
+las invitaciones de cualquier organización podrían llevar a él.
+
+**Orden de despliegue**
+
+1. `backend/migrations/035_club_sites.sql` en la base (Neon), **antes** de desplegar el código. Aún no está aplicada.
+2. Desplegar el backend.
+3. La web app, cuando tenga su parte.
+
+**Variables**
+
+| Variable | Dónde | Qué hace |
+|---|---|---|
+| `PLATFORM_DOMAINS` | API (opcional) | Dominios de la propia plataforma; por defecto `adventist.club,conquistadores.app,aventureros.app`. Un club puede recibir `<etiqueta>.<uno de ellos>`, y ninguno de ellos (ni lo que cuelgue) se puede registrar como dominio propio |
+| `PROXY_SHARED_SECRET` | API **y** web app, mismo valor (≥ 32 caracteres) | Sin él (el mismo valor en los dos lados), `X-Site-Host` se ignora y los correos de verificación, recuperación de contraseña y bienvenida salen con la marca de la plataforma. La invitación a un club no depende de él (usa el dominio principal del club) y el consentimiento es siempre de la plataforma. La vista previa por `slug` tampoco responde |
+
+**Decisiones pendientes del propietario**
+
+- [ ] ¿Puede el enlace de consentimiento del tutor ir alguna vez al dominio del club? Hoy, nunca.
+- [ ] Las sesiones no se invalidan al desactivar un dominio: los refresh tokens son JWT de 7 días sin registro en el
+      servidor. La spec (§13) lo prometía y ninguna tarea lo hizo. Hace falta antes del segundo club.
+
+**Riesgo de fondo y operación**
+
+Quien controla el DNS del dominio de un club puede suplantar ese sitio y capturar las contraseñas y las sesiones de
+quien inicie sesión **allí**. Ninguna regla de los correos lo evita. Por eso:
+
+- Desactivar un dominio el mismo día en que cambie de manos o deje de apuntar a la app.
+- Activar un dominio y publicar la marca cambia al momento los enlaces de invitación de ese club a ese dominio:
+  hacerlo sólo cuando la web ya responda en él.
+- Las cuentas del personal de la plataforma no deben iniciar sesión en el sitio de un club (lo tiene que imponer la
+  web app; el API no lo hace).
+- Comprobar cada cierto tiempo que los dominios siguen apuntando a la app y vigilar cuándo caducan: etapa 2.
+
+**Sin verificar y pendientes menores**
+
+- No se ha enviado ningún correo real: no se sabe cómo muestra el proveedor (Resend) un nombre de club con acentos o
+  emoji en el remitente (va en UTF-8, entre comillas).
+- No se ha conectado ningún dominio real.
+- [ ] Un director puede poner un nombre visible que imite a la plataforma; hay que rechazarlo antes de la etapa 2.
+- [ ] Si se publica la marca a la vez que se borra su color, una de las dos peticiones responde 500 (los datos quedan
+      bien).
+- [ ] Faltan slugs reservados: `login`, `auth`, `soporte`, `support`, `help`, `status`.
+- [ ] Antes del segundo club: una persona con un rol dado sobre una asociación o zona que NO es de administración
+      (p. ej. instructor de una asociación) y que además es miembro activo del club recibe el enlace de recuperación
+      en el dominio del club. La regla más estricta sería exigir que todo rol con ámbito sea de ese club.
+- [ ] Un wordmark guardado «de lado» (con orientación en sus metadatos) se mide antes de enderezarlo: puede quedar
+      guardado más alto de lo permitido, o rechazarse uno válido.
+- [ ] Una invitación de organización creada antes de desactivar el dominio de un club sigue devolviendo ese
+      `return_to` al abrirla o aceptarla (reenviarla lo corrige). La app web debe revalidarlo antes de redirigir.
+
+**Antes de que los dominios sean autoservicio (etapa 2)**
+
+- [ ] La etiqueta de un dominio de la plataforma debe ser igual al `slug` del club (hoy no se exige, porque sólo
+      `MASTER_GC` registra dominios).
+- [ ] Pasar de IDNA2003 a UTS-46, o rechazar el dominio cuando lo decodificado difiera de lo escrito (hoy
+      `straße.de` queda registrado como `strasse.de` sin aviso).
+- [ ] Admitir terminaciones internacionales (`.рф`, `.xn--p1ai`), que hoy se rechazan.
+
 ## Pendiente — backend
 
 - [ ] Firmas criptográficas reales con `issuer_keys` / `certificate_signatures` (hoy solo hash SHA-256; una imagen de firma **no** es una firma).

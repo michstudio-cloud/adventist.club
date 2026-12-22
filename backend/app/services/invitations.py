@@ -78,12 +78,14 @@ def requires_approval(invitation: ClubInvitation) -> bool:
     return invitation.max_uses > 1
 
 
-def join_url(token: str) -> str:
-    return f"{settings.frontend_url}/join?t={token}"
+def join_url(token: str, origin: str | None = None) -> str:
+    """`origin` is the club's own domain, when it has one."""
+    return f"{origin or settings.frontend_url}/join?t={token}"
 
 
-def whatsapp_url(club_name: str, token: str) -> str:
-    text = f"Te invito a unirte al club {club_name} en Adventist.Club: {join_url(token)}"
+def whatsapp_url(club_name: str, token: str, origin: str | None = None) -> str:
+    where = "" if origin else " en Adventist.Club"
+    text = f"Te invito a unirte al club {club_name}{where}: {join_url(token, origin)}"
     return "https://wa.me/?text=" + urllib.parse.quote(text)
 
 

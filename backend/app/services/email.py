@@ -15,8 +15,15 @@ E-mail engineering rules the helpers below keep for every message:
   desktop Outlook) and the plain URL printed below for copy and paste;
 - every string that comes from a person (names, clubs, reasons, notes) goes through
   `escape`; links are accepted only as http(s).
+
+A club with its own site sends its account mails and its invitations under its own brand
+(`EmailBrand`): its logo, colour, name and domain instead of the platform's.
 """
 import logging
+import re
+import unicodedata
+from dataclasses import dataclass
+from email.utils import formataddr, parseaddr
 from html import escape
 from urllib.parse import urlsplit
 
@@ -68,6 +75,7 @@ NOTICE_KINDS = {
     "danger": ("#ff375f", "!"),
 }
 
+PLATFORM_NAME = "Adventist.Club"
 FOOTER_TAGLINE = "Adventist.Club · Ecosistema Digital del Ministerio Joven Adventista"
 MEMBER_PRODUCT = "conquistadores.app"
 STAFF_PRODUCT = "admin.adventist.club"
@@ -182,6 +190,82 @@ def _safe_url(url: str | None, fallback: str | None = None) -> str:
 
 
 # ----------------------------------------------------------------------------
+# Club brand (white label)
+# ----------------------------------------------------------------------------
+_BRAND_ORIGIN = re.compile(r"https://[a-z0-9]([a-z0-9.-]*[a-z0-9])?")
+
+
+@dataclass(frozen=True)
+class EmailBrand:
+    name: str
+    origin: str  # https://<canonical domain>, no trailing slash
+    logo_url: str | None = None
+    color: str | None = None  # #RRGGBB
+
+    def __post_init__(self) -> None:
+        # A bad origin would fall back to the platform's address inside the templates, and the
+        # platform's domain must not turn up in a club's mail.
+        if not _BRAND_ORIGIN.fullmatch(self.origin):
+            raise ValueError(f"not an https origin: {self.origin!r}")
+
+
+_JOINER = "\u200d"  # holds an emoji sequence together (a family, a flag)
+
+
+def _one_line(text: str) -> str:
+    """For headers: any run of whitespace, line breaks included, is one space, and no control or
+    format character is left but the emoji joiner."""
+    kept = (c for c in text
+            if c.isspace() or c == _JOINER or unicodedata.category(c)[0] != "C")
+    return " ".join("".join(kept).split())
+
+
+def _brand_origin(brand: EmailBrand) -> str:
+    return _safe_url(brand.origin).rstrip("/")
+
+
+def _brand_domain(brand: EmailBrand) -> str:
+    return urlsplit(_brand_origin(brand)).netloc
+
+
+def _brand_color(brand: EmailBrand) -> str | None:
+    """The colour goes into inline CSS: a plain #RRGGBB or nothing."""
+    color = brand.color or ""
+    return color if re.fullmatch(r"#[0-9A-Fa-f]{6}", color) else None
+
+
+def _ink_on(color: str) -> str:
+    """Light or dark text, whichever contrasts more with `color`."""
+    r, g, b = (int(color[i : i + 2], 16) / 255 for i in (1, 3, 5))
+    r, g, b = (c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4 for c in (r, g, b))
+    luminance = 0.2126 * r + 0.7152 * g + 0.0722 * b
+    return BUTTON_TEXT if luminance > 0.18 else TEXT
+
+
+def _platform_name(brand: EmailBrand | None) -> str:
+    """Who the mail speaks as. Raw text: escape it where it lands in HTML."""
+    return brand.name if brand else PLATFORM_NAME
+
+
+def _member_product(brand: EmailBrand | None) -> str:
+    """The site a member is sent to, ready for HTML."""
+    return escape(_brand_domain(brand)) if brand else MEMBER_PRODUCT
+
+
+def _link(url: str, brand: EmailBrand | None) -> str:
+    """`_safe_url` whose fallback stays on the club's site for a branded mail."""
+    return _safe_url(url, _brand_origin(brand) if brand else None)
+
+
+def subject_for(text: str, brand: EmailBrand | None) -> str:
+    """The subject with the last «Adventist.Club» replaced by the club's name."""
+    if brand is None:
+        return text
+    head, found, tail = text.rpartition(PLATFORM_NAME)
+    return head + _one_line(brand.name) + tail if found else text
+
+
+# ----------------------------------------------------------------------------
 # Building blocks. They take HTML: callers escape what comes from a person.
 # ----------------------------------------------------------------------------
 def _brand_bar() -> str:
@@ -198,7 +282,49 @@ def _brand_bar() -> str:
     )
 
 
-def _hero(eyebrow: str, heading: str, lead: str = "", tone: str = "warm") -> str:
+def _brand_stripe(color: str | None) -> str:
+    """In a club's mail, one stripe of its colour where the platform paints its four."""
+    if color is None:
+        return ""
+    return (
+        '<table role="presentation" cellpadding="0" cellspacing="0" border="0" '
+        'style="border-collapse:separate;margin:0 0 20px 0;"><tr>'
+        f'<td width="104" height="4" bgcolor="{color}" '
+        f'style="width:104px;height:4px;background-color:{color};border-radius:2px;'
+        'font-size:0;line-height:0;">&nbsp;</td></tr></table>'
+    )
+
+
+def _brand_mark(brand: EmailBrand) -> str:
+    """The club's logo, or a square of its colour with its initial."""
+    name = escape(brand.name, quote=True)
+    logo = (brand.logo_url or "").strip()
+    # Without a usable logo there is nothing to fall back to: any other address is not an image.
+    if logo and _safe_url(logo, "about:invalid") == logo:
+        return (
+            f'<img src="{escape(logo, quote=True)}" height="48" alt="{name}"\n'
+            f'                   style="display:block;margin:0 auto;width:auto;height:48px;border:0;outline:none;'
+            f'text-decoration:none;font-family:{FONT};font-size:14px;color:{TEXT};">'
+        )
+    color = _brand_color(brand)
+    bg, ink = (color, _ink_on(color)) if color else (CARD, TEXT)
+    return (
+        '<table role="presentation" cellpadding="0" cellspacing="0" border="0" '
+        'style="border-collapse:separate;"><tr>'
+        f'<td width="48" height="48" align="center" valign="middle" bgcolor="{bg}" '
+        f'style="width:48px;height:48px;border-radius:12px;background-color:{bg};font-family:{FONT};'
+        f'font-size:22px;line-height:48px;font-weight:800;color:{ink};" title="{name}">'
+        f"{escape(brand.name.strip()[:1].upper())}</td></tr></table>"
+    )
+
+
+def _hero(
+    eyebrow: str,
+    heading: str,
+    lead: str = "",
+    tone: str = "warm",
+    brand: EmailBrand | None = None,
+) -> str:
     bg = HERO_TONES.get(tone, HERO_TONES["warm"])
     lead_html = (
         f'<p style="margin:14px 0 0 0;font-family:{FONT};font-size:16px;line-height:1.5;'
@@ -211,7 +337,7 @@ def _hero(eyebrow: str, heading: str, lead: str = "", tone: str = "warm") -> str
        style="border-collapse:separate;">
   <tr>
     <td bgcolor="{bg}" style="background-color:{bg};border:1px solid {LINE};border-radius:36px;padding:32px 30px 34px 30px;">
-      {_brand_bar()}
+      {_brand_bar() if brand is None else _brand_stripe(_brand_color(brand))}
       <p style="margin:0;font-family:{FONT};font-size:12px;line-height:1;letter-spacing:0.16em;text-transform:uppercase;font-weight:800;color:{EYEBROW};">{eyebrow}</p>
       <h1 class="ac-text" style="margin:12px 0 0 0;font-family:{FONT};font-size:30px;line-height:1.1;letter-spacing:-0.02em;font-weight:700;color:{TEXT};">{heading}</h1>
       {lead_html}
@@ -337,19 +463,30 @@ def base_template(
     reason: str = "",
     footnote: str = "",
     audience: str = "member",
+    brand: EmailBrand | None = None,
 ) -> str:
     """The page around every message: logo, `content`, footer.
 
     `content` is HTML (normally `_hero(...)` + a body). `preheader`, `reason` and
     `footnote` are HTML too: whoever builds them escapes what comes from a person.
     `audience` picks the product the footer links to: conquistadores.app for members,
-    admin.adventist.club for staff.
+    admin.adventist.club for staff. With a `brand`, the header, the footer and the
+    link are the club's, whatever the audience.
     """
     logo = f"{settings.R2_PUBLIC_URL.rstrip('/')}/adventist-club-fav.png"
-    if audience == "staff":
+    if brand:
+        product_url, product_name = _brand_origin(brand), _member_product(brand)
+    elif audience == "staff":
         product_url, product_name = _admin_url(), STAFF_PRODUCT
     else:
         product_url, product_name = settings.frontend_url, MEMBER_PRODUCT
+    mark = (
+        _brand_mark(brand)
+        if brand
+        else f'''<img src="{escape(logo, quote=True)}" width="48" height="48" alt="Adventist.Club"
+                   style="display:block;width:48px;height:48px;border:0;outline:none;text-decoration:none;font-family:{FONT};font-size:14px;color:{TEXT};">'''
+    )
+    tagline = escape(brand.name) if brand else FOOTER_TAGLINE
     spacer = "&#8199;&#65279;&#847; " * 40
     preheader_html = (
         f'<div style="display:none;font-size:1px;line-height:1px;max-height:0;max-width:0;'
@@ -395,8 +532,7 @@ def base_template(
         <tr>
           <td align="center" style="padding:0 0 18px 0;">
             <a href="{escape(product_url, quote=True)}" target="_blank" style="text-decoration:none;">
-              <img src="{escape(logo, quote=True)}" width="48" height="48" alt="Adventist.Club"
-                   style="display:block;width:48px;height:48px;border:0;outline:none;text-decoration:none;font-family:{FONT};font-size:14px;color:{TEXT};">
+              {mark}
             </a>
           </td>
         </tr>
@@ -410,7 +546,7 @@ def base_template(
             <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">
               <tr><td height="1" bgcolor="{LINE}" style="height:1px;line-height:1px;font-size:0;background-color:{LINE};">&nbsp;</td></tr>
             </table>
-            <p style="margin:24px 0 10px 0;font-family:{FONT};font-size:13px;line-height:1.5;font-weight:700;color:{TEXT_2};">{FOOTER_TAGLINE}</p>
+            <p style="margin:24px 0 10px 0;font-family:{FONT};font-size:13px;line-height:1.5;font-weight:700;color:{TEXT_2};">{tagline}</p>
             {reason_html}
             {footnote_html}
             <p style="margin:0;font-family:{FONT};font-size:13px;line-height:1.5;color:{MUTED};">
@@ -441,9 +577,10 @@ def _render(
     reason: str = "",
     footnote: str = "",
     audience: str = "member",
+    brand: EmailBrand | None = None,
 ) -> str:
     content = (
-        _hero(eyebrow, heading, lead, tone)
+        _hero(eyebrow, heading, lead, tone, brand)
         + '\n<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">'
         + f'<tr><td style="padding:28px 4px 0 4px;">{body}</td></tr></table>'
     )
@@ -454,6 +591,7 @@ def _render(
         reason=reason,
         footnote=footnote,
         audience=audience,
+        brand=brand,
     )
 
 
@@ -464,16 +602,24 @@ def _hello(name: str) -> str:
 # ----------------------------------------------------------------------------
 # Account
 # ----------------------------------------------------------------------------
-def verification_email_html(name: str, code: str, link: str) -> str:
+def verification_email_html(
+    name: str, code: str, link: str, *, brand: EmailBrand | None = None
+) -> str:
+    platform = _platform_name(brand)
+    thanks = (
+        f"Gracias por crear tu cuenta en {escape(platform)}."
+        if brand
+        else "Gracias por registrarte en el ecosistema digital del Ministerio Joven Adventista."
+    )
     body = (
         _hello(name)
         + _p(
-            "Gracias por registrarte en el ecosistema digital del Ministerio Joven Adventista. "
+            f"{thanks} "
             "Para activar tu cuenta, ingresa este código en la aplicación:"
         )
         + _code(code, f"Vence en {VERIFICATION_EXPIRES_HOURS} horas.")
         + _p("O verifica tu correo con un solo toque:")
-        + _button("Verificar mi cuenta", _safe_url(link))
+        + _button("Verificar mi cuenta", _link(link, brand))
         + '<div style="height:24px;line-height:24px;font-size:0;">&nbsp;</div>'
         + _notice(
             "warning",
@@ -482,21 +628,24 @@ def verification_email_html(name: str, code: str, link: str) -> str:
         )
     )
     return _render(
-        title="Verifica tu cuenta - Adventist.Club",
+        title=f"Verifica tu cuenta - {platform}",
         preheader=f"Tu código para activar tu cuenta. Vence en {VERIFICATION_EXPIRES_HOURS} horas.",
         eyebrow="Tu cuenta",
         heading="Verifica tu correo",
-        lead="Un paso más y podrás usar todas las funciones de Adventist.Club.",
+        lead=f"Un paso más y podrás usar todas las funciones de {escape(platform)}.",
         tone="blue",
         body=body,
         reason=(
             "Recibes este correo porque alguien creó una cuenta en "
-            f"{MEMBER_PRODUCT} con esta dirección."
+            f"{_member_product(brand)} con esta dirección."
         ),
+        brand=brand,
     )
 
 
-def password_reset_email_html(name: str, code: str, link: str) -> str:
+def password_reset_email_html(
+    name: str, code: str, link: str, *, brand: EmailBrand | None = None
+) -> str:
     hours = PASSWORD_RESET_EXPIRES_HOURS
     expiry = f"{hours} hora" if hours == 1 else f"{hours} horas"
     body = (
@@ -507,7 +656,7 @@ def password_reset_email_html(name: str, code: str, link: str) -> str:
         )
         + _code(code, f"Vence en {expiry}.")
         + _p("O crea una contraseña nueva desde este botón:")
-        + _button("Restablecer contraseña", _safe_url(link))
+        + _button("Restablecer contraseña", _link(link, brand))
         + '<div style="height:24px;line-height:24px;font-size:0;">&nbsp;</div>'
         + _notice(
             "warning",
@@ -518,7 +667,7 @@ def password_reset_email_html(name: str, code: str, link: str) -> str:
         + _p("Si tienes problemas, contacta a tu coordinador o administrador.")
     )
     return _render(
-        title="Restablecer Contraseña - Adventist.Club",
+        title=f"Restablecer Contraseña - {_platform_name(brand)}",
         preheader=f"Tu código para restablecer la contraseña. Vence en {expiry}.",
         eyebrow="Seguridad",
         heading="Restablece tu contraseña",
@@ -528,17 +677,23 @@ def password_reset_email_html(name: str, code: str, link: str) -> str:
             "Recibes este correo porque se pidió restablecer la contraseña de la cuenta "
             "asociada a esta dirección."
         ),
+        brand=brand,
     )
 
 
-def welcome_email_html(name: str, role: str) -> str:
+def welcome_email_html(name: str, role: str, *, brand: EmailBrand | None = None) -> str:
     staff = role in ADMIN_ROLES
-    role_message = ROLE_WELCOME_MESSAGES.get(role, "Ya puedes comenzar a usar Adventist.Club.")
+    platform = _platform_name(brand)
+    role_message = ROLE_WELCOME_MESSAGES.get(role, f"Ya puedes comenzar a usar {platform}.")
     role_name = ROLE_NAMES.get(role, role)
     steps = ROLE_WELCOME_STEPS.get(
         role, DEFAULT_STAFF_STEPS if staff else DEFAULT_MEMBER_STEPS
     )
-    if staff:
+    if brand:
+        # A club's site has no /admin: every role signs in there.
+        cta = _button("Iniciar sesión", f"{_brand_origin(brand)}/auth/login")
+        where = _member_product(brand)
+    elif staff:
         cta = _button("Ir a la administración", f"{_admin_url()}/admin")
         where = STAFF_PRODUCT
     else:
@@ -546,14 +701,14 @@ def welcome_email_html(name: str, role: str) -> str:
         where = MEMBER_PRODUCT
     body = (
         _hello(name)
-        + _p("Tu cuenta quedó verificada. ¡Bienvenido a la familia Adventist.Club!")
+        + _p(f"Tu cuenta quedó verificada. ¡Bienvenido a la familia {escape(platform)}!")
         + _notice("success", f"Tu rol: {escape(role_name)}", escape(role_message))
         + _eyebrow_label("Próximos pasos")
         + _list(escape(step) for step in steps)
         + cta
     )
     return _render(
-        title="¡Bienvenido! - Adventist.Club",
+        title=f"¡Bienvenido! - {platform}",
         preheader=f"Tu cuenta está lista. Entra en {where} para empezar.",
         eyebrow="Tu cuenta",
         heading="¡Cuenta verificada!",
@@ -562,6 +717,7 @@ def welcome_email_html(name: str, role: str) -> str:
         body=body,
         reason="Recibes este correo porque acabas de verificar tu cuenta.",
         audience="staff" if staff else "member",
+        brand=brand,
     )
 
 
@@ -679,16 +835,19 @@ ROLE_LABELS = {
 }
 
 
-def club_invitation_email_html(club_name: str, role: str, link: str, inviter_name: str) -> str:
+def club_invitation_email_html(
+    club_name: str, role: str, link: str, inviter_name: str, *, brand: EmailBrand | None = None
+) -> str:
+    platform = _platform_name(brand)
     role_label = ROLE_LABELS.get(role, "miembro")
     inviter = escape(inviter_name)
     club = escape(club_name)
     body = (
         _p(
-            f"{_strong(inviter)} te invita a unirte a {_strong(club)} en Adventist.Club como "
+            f"{_strong(inviter)} te invita a unirte a {_strong(club)} en {escape(platform)} como "
             f"{escape(role_label)}."
         )
-        + _button("Unirme al club", _safe_url(link))
+        + _button("Unirme al club", _link(link, brand))
         + '<div style="height:24px;line-height:24px;font-size:0;">&nbsp;</div>'
         + _notice(
             "warning",
@@ -697,14 +856,15 @@ def club_invitation_email_html(club_name: str, role: str, link: str, inviter_nam
         )
     )
     return _render(
-        title="Invitación a un club - Adventist.Club",
+        title=f"Invitación a un club - {platform}",
         preheader=f"{inviter} te invita a {club} como {escape(role_label)}.",
         eyebrow="Invitación",
         heading="Te invitaron a un club",
-        lead=f"{club} te espera en {MEMBER_PRODUCT}.",
+        lead=f"{club} te espera en {_member_product(brand)}.",
         tone="blue",
         body=body,
         reason=f"Recibes este correo porque {inviter} te invitó a su club.",
+        brand=brand,
     )
 
 
@@ -782,7 +942,8 @@ def event_staff_invitation_email_html(
 
 def consent_request_email_html(child_name: str, club_name: str, link: str) -> str:
     """Goes to an adult about a minor in their care, so it does name the minor.
-    Nothing else in block E sends a minor's name to a third party."""
+    Nothing else in block E sends a minor's name to a third party. It takes no club brand:
+    the club is the other party of this consent."""
     child = escape(child_name)
     club = escape(club_name)
     body = (
@@ -1331,48 +1492,69 @@ def certificate_revoked_email_html(name: str, certificate_no: str, honor_name: s
 # ----------------------------------------------------------------------------
 # Sending
 # ----------------------------------------------------------------------------
-def _from_header() -> str:
+def _from_header(from_name: str | None = None) -> str:
+    """`from_name` (a club's) only changes the display name: the address is always ours."""
     sender = settings.EMAIL_FROM
+    # Without the characters that could end the name and start an address.
+    name = _one_line(re.sub(r'[<>"\\]', "", from_name or ""))[:80].strip(f" {_JOINER}")
+    if name:
+        address = parseaddr(sender)[1]
+        # Not `formataddr` for the rest: it writes an RFC 2047 encoded word, and this goes to
+        # Resend as JSON, in UTF-8.
+        return formataddr((name, address)) if name.isascii() else f'"{name}" <{address}>'
     if "<" in sender:
         return sender
     return f"{settings.EMAIL_FROM_NAME} <{sender}>"
 
 
-def _send_sync(to: str, subject: str, html: str) -> None:
+def _send_sync(to: str, subject: str, html: str, from_name: str | None = None) -> None:
     import resend
 
     resend.api_key = settings.RESEND_API_KEY
-    resend.Emails.send({"from": _from_header(), "to": [to], "subject": subject, "html": html})
+    resend.Emails.send({"from": _from_header(from_name), "to": [to], "subject": subject, "html": html})
 
 
-async def send_email(to: str, subject: str, html: str) -> bool:
+async def send_email(to: str, subject: str, html: str, *, from_name: str | None = None) -> bool:
     """Returns True when the message was handed to Resend. Never raises."""
     if not settings.email_configured:
         logger.info("RESEND_API_KEY not configured; skipping email %r", subject)
         return False
     try:
-        await anyio.to_thread.run_sync(_send_sync, to, subject, html)
+        await anyio.to_thread.run_sync(_send_sync, to, subject, html, from_name)
         return True
     except Exception:
         logger.exception("Failed to send email %r", subject)
         return False
 
 
-async def send_verification_email(to: str, name: str, code: str, token: str, host: str | None = None) -> bool:
-    link = f"{link_origin(host)}/verify-email?token={token}"
-    html = verification_email_html(name, code, link)
-    return await send_email(to, "Verifica tu cuenta - Adventist.Club", html)
+async def _send_as(brand: EmailBrand | None, to: str, subject: str, html: str) -> bool:
+    """`send_email` under the club's name when the mail is a club's."""
+    if brand is None:
+        return await send_email(to, subject, html)
+    return await send_email(to, subject_for(subject, brand), html, from_name=brand.name)
 
 
-async def send_password_reset_email(to: str, name: str, code: str, token: str, host: str | None = None) -> bool:
+async def send_verification_email(
+    to: str, name: str, code: str, token: str, host: str | None = None, brand: EmailBrand | None = None
+) -> bool:
+    # A club's site wins over `host`.
+    link = f"{brand.origin if brand else link_origin(host)}/verify-email?token={token}"
+    html = verification_email_html(name, code, link, brand=brand)
+    return await _send_as(brand, to, "Verifica tu cuenta - Adventist.Club", html)
+
+
+async def send_password_reset_email(
+    to: str, name: str, code: str, token: str, host: str | None = None, brand: EmailBrand | None = None
+) -> bool:
     # The link carries only the token; the 6-digit code is never derivable from it.
-    link = f"{link_origin(host)}/reset-password?token={token}"
-    html = password_reset_email_html(name, code, link)
-    return await send_email(to, "Restablecer Contraseña - Adventist.Club", html)
+    link = f"{brand.origin if brand else link_origin(host)}/reset-password?token={token}"
+    html = password_reset_email_html(name, code, link, brand=brand)
+    return await _send_as(brand, to, "Restablecer Contraseña - Adventist.Club", html)
 
 
-async def send_welcome_email(to: str, name: str, role: str) -> bool:
-    return await send_email(to, "¡Bienvenido a Adventist.Club! 🎉", welcome_email_html(name, role))
+async def send_welcome_email(to: str, name: str, role: str, brand: EmailBrand | None = None) -> bool:
+    html = welcome_email_html(name, role, brand=brand)
+    return await _send_as(brand, to, "¡Bienvenido a Adventist.Club! 🎉", html)
 
 
 async def send_mfa_reset_email(to: str, name: str, reason: str) -> bool:
@@ -1393,12 +1575,13 @@ async def send_recovery_code_used_email(to: str, name: str) -> bool:
 
 
 async def send_club_invitation_email(
-    to: str, club_name: str, role: str, link: str, inviter_name: str
+    to: str, club_name: str, role: str, link: str, inviter_name: str, brand: EmailBrand | None = None
 ) -> bool:
-    return await send_email(
+    return await _send_as(
+        brand,
         to,
         f"Te invitaron a {club_name} - Adventist.Club",
-        club_invitation_email_html(club_name, role, link, inviter_name),
+        club_invitation_email_html(club_name, role, link, inviter_name, brand=brand),
     )
 
 

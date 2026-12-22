@@ -44,20 +44,28 @@ def _parse_ip(raw: str | None) -> str | None:
         return None
 
 
-def trusted_forwarded_ip(request: Request) -> str | None:
-    """The client address named by the web app's server, or None when it cannot be trusted
-    (no secret configured, header missing, wrong secret, or not an IP address)."""
+def proxy_authenticated(request: Request) -> bool:
+    """Whether the request comes from the web app's server: it carries the shared secret.
+    Never true while no usable secret is configured."""
     global _warned_bad_proxy_secret
     secret = settings.proxy_shared_secret
     if not secret:
-        return None
+        return False
     supplied = request.headers.get(PROXY_AUTH_HEADER)
     if not supplied:
-        return None
+        return False
     if not hmac.compare_digest(supplied.encode("utf-8"), secret.encode("utf-8")):
         if not _warned_bad_proxy_secret:
             _warned_bad_proxy_secret = True
             logger.warning("X-Proxy-Auth does not match PROXY_SHARED_SECRET; ignoring X-Proxy-Client-IP")
+        return False
+    return True
+
+
+def trusted_forwarded_ip(request: Request) -> str | None:
+    """The client address named by the web app's server, or None when it cannot be trusted
+    (no secret configured, header missing, wrong secret, or not an IP address)."""
+    if not proxy_authenticated(request):
         return None
     return _parse_ip(request.headers.get(CLIENT_IP_HEADER))
 
@@ -152,6 +160,14 @@ class KeyedLimit:
         return max(1, math.ceil(reset_time - time.time()))
 
 
+class AddressLimit(KeyedLimit):
+    """One limit per client address, counted by the route itself (so it can exempt a caller)."""
+
+    def hit(self, ip: str) -> None:
+        """Count one request; 429 (with Retry-After) once the window is used up."""
+        self._hit(ip)
+
+
 class AccountLimit(KeyedLimit):
     """One per-account limit, e.g. `AccountLimit("login", settings.RATE_LIMIT_LOGIN_ACCOUNT)`."""
 
@@ -200,6 +216,9 @@ class DeviceLimit(KeyedLimit):
     def count(self, ip: str) -> tuple[int, float]:
         return self._count(ip)
 
+
+# `GET /sites/resolve`, for callers that are not the web app's server.
+SITE_RESOLVE_LIMIT = AddressLimit("site-resolve", "30/minute")
 
 LOGIN_ACCOUNT_LIMIT = AccountLimit("login", settings.RATE_LIMIT_LOGIN_ACCOUNT)
 LOGIN_ACCOUNT_DEVICE_LIMIT = AccountDeviceLimit("login-device", settings.RATE_LIMIT_LOGIN_ACCOUNT_DEVICE)

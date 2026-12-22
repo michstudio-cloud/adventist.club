@@ -83,6 +83,44 @@ class OrganizationMinistry(Base):
     ministry_id: Mapped[uuid.UUID]=mapped_column(UUID(as_uuid=True),ForeignKey("ministries.id"),primary_key=True)
     created_at: Mapped[datetime]=mapped_column(DateTime(timezone=True),server_default=func.now())
 
+class ClubBrand(Base):
+    """035_club_sites.sql: a club's own brand (white label), at most one row per club."""
+    __tablename__="club_brands"
+    club_id: Mapped[uuid.UUID]=mapped_column(UUID(as_uuid=True),ForeignKey("organizations.id",ondelete="CASCADE"),primary_key=True)
+    slug: Mapped[str]=mapped_column(String(40),unique=True)
+    display_name: Mapped[str|None]=mapped_column(String(80))
+    short_name: Mapped[str|None]=mapped_column(String(12))
+    color: Mapped[str|None]=mapped_column(String(7))
+    accent: Mapped[str|None]=mapped_column(String(7))
+    font: Mapped[str]=mapped_column(String(20),server_default="geist")
+    scheme: Mapped[str]=mapped_column(String(5),server_default="auto")
+    wordmark_url: Mapped[str|None]=mapped_column(Text)
+    icon_url: Mapped[str|None]=mapped_column(Text)
+    cover_url: Mapped[str|None]=mapped_column(Text)
+    share_image_url: Mapped[str|None]=mapped_column(Text)
+    cover_alt: Mapped[str|None]=mapped_column(String(160))
+    tagline: Mapped[str|None]=mapped_column(String(160))
+    contact_email: Mapped[str|None]=mapped_column(String(254))
+    published: Mapped[bool]=mapped_column(Boolean,server_default="false")
+    created_at: Mapped[datetime]=mapped_column(DateTime(timezone=True),server_default=func.now())
+    updated_at: Mapped[datetime]=mapped_column(DateTime(timezone=True),server_default=func.now())
+    updated_by: Mapped[uuid.UUID|None]=mapped_column(UUID(as_uuid=True),ForeignKey("users.id",ondelete="SET NULL"))
+
+class ClubSite(Base):
+    """035_club_sites.sql: a domain that leads to a club."""
+    __tablename__="club_sites"
+    id: Mapped[uuid.UUID]=mapped_column(UUID(as_uuid=True),primary_key=True,server_default=func.gen_random_uuid())
+    club_id: Mapped[uuid.UUID]=mapped_column(UUID(as_uuid=True),ForeignKey("organizations.id",ondelete="CASCADE"))
+    host: Mapped[str]=mapped_column(String(253),unique=True)
+    kind: Mapped[str]=mapped_column(String(10))
+    status: Mapped[str]=mapped_column(String(10),server_default="pending")
+    is_primary: Mapped[bool]=mapped_column(Boolean,server_default="false")
+    created_at: Mapped[datetime]=mapped_column(DateTime(timezone=True),server_default=func.now())
+    created_by: Mapped[uuid.UUID|None]=mapped_column(UUID(as_uuid=True),ForeignKey("users.id",ondelete="SET NULL"))
+    activated_by: Mapped[uuid.UUID|None]=mapped_column(UUID(as_uuid=True),ForeignKey("users.id",ondelete="SET NULL"))
+    activated_at: Mapped[datetime|None]=mapped_column(DateTime(timezone=True))
+    disabled_at: Mapped[datetime|None]=mapped_column(DateTime(timezone=True))
+
 class Club(Base):
     __tablename__="clubs"
     id: Mapped[uuid.UUID]=mapped_column(UUID(as_uuid=True),primary_key=True)

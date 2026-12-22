@@ -111,6 +111,9 @@ class Settings(BaseSettings):
     # Extra hosts an invitation's `return_to` may point at (comma-separated), on top of the
     # app's own (FRONTEND_URL, PUBLIC_WEB_URL, ADMIN_WEB_URL, CORS_ORIGINS, EVENT_PASS_URL_BASE).
     RETURN_TO_HOSTS: str = ""
+    # Domains of the platform itself (comma-separated). A club may take `<label>.<one of them>`,
+    # and none of them nor anything under them as a domain of its own (035_club_sites.sql).
+    PLATFORM_DOMAINS: str = "adventist.club,conquistadores.app,aventureros.app"
 
     # --- Event node, automatic mode (030; CONTRATO_NODO_LOGIN.md). All optional. ---
     # Let's Encrypt certificate for the node's hostnames by DNS-01 on Cloudflare, obtained on
@@ -209,6 +212,7 @@ class Settings(BaseSettings):
         "EMAIL_FROM_NAME",
         "EVENT_PASS_URL_BASE",
         "NODO_HOSTNAMES",
+        "PLATFORM_DOMAINS",
         mode="before",
     )
     @classmethod
@@ -343,6 +347,11 @@ class Settings(BaseSettings):
         hosts = {urlsplit(url).hostname for url in urls if url}
         hosts |= {h.strip().lower() for h in self.RETURN_TO_HOSTS.split(",") if h.strip()}
         return {h.lower() for h in hosts if h}
+
+    @property
+    def platform_domains(self) -> tuple[str, ...]:
+        parts = (d.strip().lower().strip(".") for d in self.PLATFORM_DOMAINS.split(","))
+        return tuple(d for d in parts if d)
 
     @property
     def proxy_shared_secret(self) -> str | None:

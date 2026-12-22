@@ -59,6 +59,7 @@ vacío o ilegible usa el valor por omisión (con aviso), nunca apaga el límite.
 | `RATE_LIMIT_FORGOT_PASSWORD_ACCOUNT` | `3/hour` | Por correo: `/auth/forgot-password` |
 | `RATE_LIMIT_RESET_PASSWORD` | `30/minute` | Por IP: `/auth/reset-password` |
 | `RATE_LIMIT_INVITATION_PREVIEW` | `30/minute` | Por IP: vistas previas de invitaciones de membresía, de consentimiento y de organización |
+| (sin variable) | `30/minute` | Por IP: `GET /sites/resolve` sin `X-Proxy-Auth` válido (la app web no tiene límite) |
 | `PROXY_SHARED_SECRET` | sin valor | Secreto compartido con el servidor de Next (≥ 32 caracteres). Sin valor, `X-Proxy-Client-IP` nunca se cree |
 | `NODO_OPERADOR_TOKEN` | sin valor | Sólo en el nodo: token de coordinación (≥ 32 caracteres) para `/api/v1/nodo/operador/*`. Sin valor (o más corto), esas rutas responden 404 |
 
@@ -73,6 +74,12 @@ Dónde poner `PROXY_SHARED_SECRET` (el mismo valor en ambos lados, generado al a
 
 Orden de despliegue: cualquiera. Si sólo uno de los dos lados lo tiene, todo sigue como hoy
 (la API ignora la cabecera o la web no la manda).
+
+El mismo secreto es el que hace creíble `X-Site-Host` (marca blanca por club), la vista previa
+`GET /sites/resolve?slug=` y la exención de límite de esa ruta. Sin él (el mismo valor en los dos
+lados), los correos de verificación, recuperación de contraseña y bienvenida salen con la marca de la
+plataforma. La invitación a un club no depende del secreto (usa el dominio principal del club) y el
+correo de consentimiento es siempre de la plataforma.
 
 ## Nodo local del evento
 

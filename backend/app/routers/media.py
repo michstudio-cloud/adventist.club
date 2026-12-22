@@ -21,7 +21,8 @@ from app.security import (
     MASTER_GC,
     utcnow,
 )
-from app.services import club_logo, storage
+from app.schemas.club_site import ClubBrandOut
+from app.services import club_brand, club_logo, storage
 from app.services.audit import record_audit
 from app.services.profiles import guardianships_of
 
@@ -238,3 +239,60 @@ async def delete_club_logo(
     if previous:
         await storage.delete_quietly(previous)
     return ClubLogoOut(club_id=str(club.id), logo_url=None)
+
+
+# ----------------------------------------------------------------------------
+# The images of a club's brand (035_club_sites.sql)
+# ----------------------------------------------------------------------------
+@router.post(
+    "/clubs/{club_id}/brand/{kind}",
+    response_model=ClubBrandOut,
+    status_code=status.HTTP_201_CREATED,
+)
+async def upload_club_brand_image(
+    club_id: uuid.UUID,
+    kind: str,
+    request: Request,
+    file: UploadFile = File(...),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Upload one image of the club's brand (`icon`, `wordmark`, `cover`, `share`; 404
+    `club_brand_image_unknown_kind`) and point the brand at it, creating the brand if the club
+    had none. Same rights as the club logo. WebP, PNG or JPEG within the kind's limits (415
+    `club_brand_image_images_only` (also for an animated one) / `_unreadable`, 413
+    `_too_large`, 422 `_too_big`, and for the icon `_not_square` / `_too_small`). It is stored
+    without its metadata. The previous image of that kind is deleted."""
+    club = await club_logo.get_club(db, club_id)
+    await club_logo.require_logo_rights(db, current_user, club)
+    club_brand.image_rule(kind)
+    brand = await club_brand.ensure(db, club, current_user)
+    previous = await club_brand.store_image(db, current_user, club, brand, kind, file, request)
+    await db.commit()
+    if previous:
+        await storage.delete_quietly(previous)
+    return club_brand.as_out(club, brand)
+
+
+@router.delete("/clubs/{club_id}/brand/{kind}", response_model=ClubBrandOut)
+async def delete_club_brand_image(
+    club_id: uuid.UUID,
+    kind: str,
+    request: Request,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Remove one image of the club's brand. Same rights as the upload. 404
+    `club_brand_not_set` while the club has no brand. With no image there is nothing to
+    change: 200 and no audit row."""
+    club = await club_logo.get_club(db, club_id)
+    await club_logo.require_logo_rights(db, current_user, club)
+    club_brand.image_rule(kind)
+    brand = await club_brand.get(db, club.id)
+    if brand is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, club_brand.NOT_SET)
+    previous = club_brand.clear_image(db, current_user, club, brand, kind, request)
+    await db.commit()
+    if previous:
+        await storage.delete_quietly(previous)
+    return club_brand.as_out(club, brand)

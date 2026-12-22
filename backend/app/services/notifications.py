@@ -343,7 +343,9 @@ async def _email_allowed(db: AsyncSession, *, kind, entity_id, within: timedelta
 # Guardian consent (E3)
 # ----------------------------------------------------------------------------
 def consent_url(token: str) -> str:
-    """Single purpose link: it opens the consent screen and nothing else."""
+    """Single purpose link: it opens the consent screen and nothing else. Always on the
+    platform, also for a club with its own domain: whoever holds the token can become the
+    minor's guardian, and the club controls that domain."""
     return f"{settings.frontend_url}/consent?t={token}"
 
 
