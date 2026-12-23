@@ -792,6 +792,7 @@ async def _follow_up(
     requirements and the cached XP."""
     if not changes:
         return
+    flipped = set()
     for change in changes:
         membership = change.membership
         attended = change.new_status in ATTENDED
@@ -799,6 +800,7 @@ async def _follow_up(
         # a log that somebody rejected by hand.
         if attended != (change.old_status in ATTENDED):
             await _sync_log(db, club, meeting, membership.user_id, attended, actor, now)
+            flipped.add(membership.user_id)
         # One audit row per member: the trail of each minor has to be complete on its own.
         record_audit(
             db,
@@ -817,9 +819,10 @@ async def _follow_up(
     from app.services import portfolio_links
 
     for user_id in dict.fromkeys(change.membership.user_id for change in changes):
-        # The sum of attendance moved: a `HOURS` requirement may complete, or come back,
-        # and the XP cached for this person is stale.
-        await portfolio_links.sync(db, actor, user_id=user_id, request=request)
+        # The sum of attendance moved: a `HOURS` requirement may complete, or come back. It
+        # reads only the logs, so other marks or points move nothing there.
+        if user_id in flipped:
+            await portfolio_links.sync(db, actor, user_id=user_id, request=request)
         xp.invalidate(user_id)
 
 

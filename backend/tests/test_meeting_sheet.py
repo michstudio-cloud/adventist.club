@@ -16,7 +16,7 @@ from sqlalchemy import event, text
 
 from app.config import settings
 from app.db import SessionLocal, engine
-from app.services import xp
+from app.services import portfolio_links, xp
 from app.services.meeting_sheet import LEGACY_SHEET, default_settings, freeze
 from tests.conftest import fetch_all, fetch_one, module_factory, requires_db
 
@@ -1185,6 +1185,42 @@ async def test_a_marks_only_change_does_not_touch_a_rejected_log(client, world):
         row = _attendees(saved)[world["student"]["membership_id"]]
         assert (row["status"], row["marks"]) == (status, ["biblia"])
         assert await fetch_all(query, m=uuid.UUID(meeting["id"])) == rejected
+
+
+async def test_requirements_are_synced_only_when_attendance_flips(
+    client, world, monkeypatch
+):
+    synced = []
+    sync = portfolio_links.sync
+
+    async def spy(db, actor, *, user_id, request=None):
+        synced.append(str(user_id))
+        return await sync(db, actor, user_id=user_id, request=request)
+
+    monkeypatch.setattr(portfolio_links, "sync", spy)
+    meeting = (await _meeting(client, world, held_on=_own_week())).json()
+    student = world["student"]["id"]
+    for status, marks, expected in (
+        ("PRESENT", [], [student]),
+        ("PRESENT", ["biblia"], []),  # other marks
+        ("LATE", ["biblia"], []),  # the other way of attending
+        ("ABSENT", [], [student]),
+        ("JUSTIFIED", [], []),
+    ):
+        synced.clear()
+        await _saved(client, world, meeting["id"], "director",
+                     _entry(world, "student", status, *marks))
+        assert synced == expected, (status, marks)
+
+    # The previous save, also when it takes a row off the list.
+    for entries, expected in (
+        ({"student": "LATE"}, [student]), ({"student": "PRESENT"}, []),
+        ({"mate": "ABSENT"}, [student]),
+    ):
+        synced.clear()
+        saved = await _attendance(client, world, meeting["id"], "director", entries)
+        assert saved.status_code == 200, saved.text
+        assert synced == expected, entries
 
 
 async def test_an_empty_save_does_not_freeze(client, world):
