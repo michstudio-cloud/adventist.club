@@ -4,13 +4,16 @@
 weekly meetings; 7 days, as before, for any account that administers the platform.
 """
 import uuid
+from datetime import timedelta
 
+import jwt
 import pyotp
 import pytest_asyncio
 from sqlalchemy import text
 
+from app.config import settings
 from app.db import SessionLocal
-from app.security import TOKEN_REFRESH, decode_claims, utcnow
+from app.security import TOKEN_REFRESH, create_refresh_token, decode_claims, utcnow
 from tests.conftest import DEFAULT_PASSWORD, module_factory, requires_db
 
 pytestmark = requires_db
@@ -145,3 +148,55 @@ async def test_refreshing_does_not_extend_the_session(client, factory, orgs):
     body = response.json()
     assert "access_token" in body
     assert "refresh_token" not in body
+
+
+def _issued_days_ago(user: dict, days: int, lifetime: int) -> str:
+    """A live refresh token of `lifetime` days whose login was `days` days ago."""
+    issued = int(utcnow().timestamp()) - days * 86400
+    return create_refresh_token(user["id"], auth_time=issued, days=lifetime)
+
+
+async def _refresh(client, token: str):
+    return await client.post(f"{AUTH}/refresh", json={"refresh_token": token})
+
+
+async def test_a_promoted_account_cannot_keep_a_long_session(client, factory, orgs):
+    club, association = orgs["club"], orgs["association"]
+    member = await factory.user("stays", "STUDENT", club["id"])
+    principal = await factory.user("promoted", "STUDENT", club["id"])
+    scoped = await factory.user("assigned", "STUDENT", club["id"])
+    tokens = {u["id"]: _issued_days_ago(u, 8, 30) for u in (member, principal, scoped)}
+    for user in (member, principal, scoped):
+        assert (await _refresh(client, tokens[user["id"]])).status_code == 200
+
+    async with SessionLocal() as db:
+        await db.execute(
+            text("UPDATE users SET role = 'ADMIN_ASSOCIATION', organization_id = :o WHERE id = :u"),
+            {"u": uuid.UUID(principal["id"]), "o": uuid.UUID(association["id"])},
+        )
+        await db.commit()
+    await _assign(scoped, "ADMIN_ASSOCIATION", association)
+
+    for user in (principal, scoped):
+        refused = await _refresh(client, tokens[user["id"]])
+        assert refused.status_code == 401, refused.text
+        assert refused.json()["detail"] == "Invalid or expired refresh token"
+    assert (await _refresh(client, tokens[member["id"]])).status_code == 200
+
+
+async def test_an_admin_refreshes_within_7_days(client, factory, orgs):
+    admin = await factory.user("week-admin", "ADMIN_ASSOCIATION", orgs["association"]["id"])
+    response = await _refresh(client, _issued_days_ago(admin, 6, 7))
+    assert response.status_code == 200, response.text
+    assert set(response.json()) == {"access_token", "token_type"}
+
+
+async def test_a_token_without_a_login_time_still_refreshes(client, factory, orgs):
+    """Tokens minted before `auth_time` existed lasted 7 days: `exp` alone ends them."""
+    admin = await factory.user("old-admin", "ADMIN_ASSOCIATION", orgs["association"]["id"])
+    token = jwt.encode(
+        {"sub": admin["id"], "type": TOKEN_REFRESH, "exp": utcnow() + timedelta(days=1)},
+        settings.JWT_SECRET, algorithm=settings.JWT_ALGORITHM,
+    )
+    response = await _refresh(client, token)
+    assert response.status_code == 200, response.text
