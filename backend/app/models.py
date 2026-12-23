@@ -1183,7 +1183,8 @@ class ClubMeeting(Base):
     )
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     # 036_meeting_sheet.sql: the frozen copy of the sheet settings (NULL until frozen).
-    sheet: Mapped[dict | None] = mapped_column(JSONB)
+    # none_as_null: None is SQL NULL, not the JSON `null` that `sheet IS NULL` would miss.
+    sheet: Mapped[dict | None] = mapped_column(JSONB(none_as_null=True))
     programme: Mapped[list] = mapped_column(JSONB, server_default="[]")
 
 

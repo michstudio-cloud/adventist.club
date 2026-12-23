@@ -7,6 +7,7 @@ import pytest_asyncio
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 
+from app.models import ClubMeeting
 from tests.conftest import SessionLocal, fetch_one, module_factory, requires_db
 
 pytestmark = requires_db
@@ -88,6 +89,23 @@ async def test_new_columns_and_defaults(world, clean_attendance):
         "SELECT sheet, programme FROM club_meetings WHERE id = :m", m=world["meeting"]
     )
     assert dict(meeting) == {"sheet": None, "programme": []}
+
+
+async def test_sheet_cleared_through_the_orm_is_sql_null(world):
+    """None means "not frozen yet", and SQL asks for it with `sheet IS NULL`."""
+
+    async def save(sheet: dict | None) -> bool:
+        async with SessionLocal() as db:
+            meeting = await db.get(ClubMeeting, world["meeting"])
+            meeting.sheet = sheet
+            await db.commit()
+        row = await fetch_one(
+            "SELECT sheet IS NULL AS empty FROM club_meetings WHERE id = :m", m=world["meeting"]
+        )
+        return row["empty"]
+
+    assert await save({"v": 1}) is False
+    assert await save(None) is True
 
 
 async def test_points_are_bounded(world, clean_attendance):
