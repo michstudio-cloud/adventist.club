@@ -20,6 +20,7 @@ OTHER_TITLE = "OTRO"
 MeetingKind = Literal["REUNION", "CAMPAMENTO", "SERVICIO", "OTRO"]
 AttendanceStatus = Literal["PRESENT", "LATE", "ABSENT", "JUSTIFIED"]
 MAX_ENTRIES = 500
+MAX_MARKS = 6
 
 CUSTOM_TITLE_RULE = "custom_title sólo se usa con el cargo OTRO, que siempre lo necesita"
 
@@ -179,6 +180,12 @@ class MeetingDetail(MeetingOut):
     plans: list[UnitPlanOut] = []
 
 
+def _one_entry_per_member(entries: list) -> None:
+    ids = [entry.membership_id for entry in entries]
+    if len(ids) != len(set(ids)):
+        raise ValueError("Cada miembro aparece una sola vez en la lista")
+
+
 class AttendanceEntry(BaseModel):
     membership_id: uuid_module.UUID
     status: AttendanceStatus
@@ -194,11 +201,73 @@ class AttendanceUpdate(BaseModel):
     model_config = {"extra": "forbid"}
 
     @model_validator(mode="after")
-    def _one_entry_per_member(self):
-        ids = [entry.membership_id for entry in self.entries]
-        if len(ids) != len(set(ids)):
-            raise ValueError("Cada miembro aparece una sola vez en la lista")
+    def _unique_members(self):
+        _one_entry_per_member(self.entries)
         return self
+
+
+class SheetBase(BaseModel):
+    """What one row of the sheet says: what the client was looking at, or what there is now."""
+
+    status: AttendanceStatus
+    marks: list[str] = Field(max_length=MAX_MARKS)
+
+    model_config = {"extra": "forbid"}
+
+
+class SheetEntry(BaseModel):
+    """`base` null says «I saw no row»; without the key at all, the entry is written over
+    whatever there is. Tell them apart with `"base" in entry.model_fields_set`."""
+
+    membership_id: uuid_module.UUID
+    status: AttendanceStatus
+    marks: list[str] = Field(max_length=MAX_MARKS)
+    base: SheetBase | None = None
+
+    model_config = {"extra": "forbid"}
+
+    @field_validator("marks")
+    @classmethod
+    def _unique_marks(cls, value: list[str]) -> list[str]:
+        if len(value) != len(set(value)):
+            raise ValueError("Cada marca aparece una sola vez en la entrada")
+        return value
+
+
+class SheetUpdate(BaseModel):
+    """Only the members that come are written; nobody leaves the sheet for not coming."""
+
+    entries: list[SheetEntry] = Field(max_length=MAX_ENTRIES)
+
+    model_config = {"extra": "forbid"}
+
+    @model_validator(mode="after")
+    def _unique_members(self):
+        _one_entry_per_member(self.entries)
+        return self
+
+
+class SheetConflict(BaseModel):
+    """An entry not written: the row is neither what the client saw nor what it asks for.
+    `current` is null when there is no row any more."""
+
+    membership_id: str
+    current: SheetBase | None = None
+    recorded_by_name: str | None = None
+    recorded_at: datetime | None = None
+
+
+class SheetRejected(BaseModel):
+    membership_id: str
+    reason: Literal[
+        "not_found", "own_entry", "not_active", "outside_unit", "minor_without_letter",
+        "unknown_mark",
+    ]
+
+
+class SheetSaveOut(MeetingDetail):
+    conflicts: list[SheetConflict]
+    rejected: list[SheetRejected]
 
 
 class AttendanceSummaryMember(BaseModel):

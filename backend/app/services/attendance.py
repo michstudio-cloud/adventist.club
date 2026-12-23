@@ -6,15 +6,19 @@ requirement is still `activity_logs`, so every entry that attended (PRESENT or L
 exactly one `ATTENDANCE` `APPROVED` log (quantity 1, `performed_on = held_on`, `meeting_id`)
 and every other status keeps none. Writing the list again with the same content changes nothing.
 
+Two saves: `save_sheet` merges member by member and scores the marks; `record`, the one of the
+previous app, replaces the list and knows no marks. Both write rows through `_write_rows`.
+
 Who records: the director and the secretary for the whole club, a counselor for their own
 unit (`rbac.can_record_attendance`). Nobody records themselves — the log is an approval,
 and nobody approves their own attendance (`rbac.can_approve_activity`).
 """
 import uuid
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
+from typing import NamedTuple
 
 from fastapi import HTTPException, Request, status
-from sqlalchemy import and_, delete, func, or_, select
+from sqlalchemy import and_, delete, func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -40,13 +44,24 @@ from app.schemas.secretaria import (
     MeetingDetail,
     MeetingOut,
     MeetingSheet,
+    SheetBase,
+    SheetConflict,
+    SheetEntry,
+    SheetRejected,
     UnitPoints,
 )
 from app.security import COUNSELOR, utcnow
 from app.services import units as unit_service
 from app.services import xp
 from app.services.audit import record_audit
-from app.services.meeting_sheet import ATTENDED, freeze, row_points, settings_of
+from app.services.meeting_sheet import (
+    ATTENDED,
+    WEEKLY_SHEET_CAP,
+    decide,
+    freeze,
+    row_points,
+    settings_of,
+)
 
 MEETING = "CLUB_MEETING"
 ATTENDANCE, APPROVED = "ATTENDANCE", "APPROVED"
@@ -380,6 +395,16 @@ async def meeting_detail(
 # ----------------------------------------------------------------------------
 # «Pasar lista»
 # ----------------------------------------------------------------------------
+class _Change(NamedTuple):
+    """One member's row before and after a save (None = no row)."""
+
+    membership: ClubMembership
+    old_status: str | None
+    new_status: str | None
+    old_marks: list[str]
+    new_marks: list[str]
+
+
 async def record(
     db: AsyncSession,
     *,
@@ -392,30 +417,18 @@ async def record(
     """REPLACE the list of `meeting` within what `actor` may record (the whole club, or
     their units; never their own entry) and keep `activity_logs` in step. Idempotent.
 
-    This is the save of the previous app: it sets no marks and freezes no sheet. A row the
-    sheet had already scored is scored again for its new status."""
+    This is the save of the previous app: it sets no marks and freezes no sheet. On a meeting
+    whose sheet is already frozen, the rows it writes are scored as `save_sheet` would, with
+    the marks they had."""
     scope = await recording_scope(db, actor, club)
     if is_future(meeting):
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, FUTURE_MEETING)
+    await _lock(db, meeting)
 
-    # Serializes two people passing the list of the same meeting at once.
-    # The frozen sheet is read under the lock: `meeting` may be older than it.
-    sheet = (
-        await db.execute(
-            select(ClubMeeting.sheet).where(ClubMeeting.id == meeting.id).with_for_update()
-        )
-    ).scalar_one()
-
-    requested = (
-        await db.execute(
-            select(ClubMembership, User)
-            .join(User, User.id == ClubMembership.user_id)
-            .where(ClubMembership.id.in_(list(entries)), ClubMembership.club_id == club.id)
-        )
-    ).all() if entries else []
+    requested = await _members(db, club, list(entries))
     if len(requested) != len(entries):
         raise HTTPException(status.HTTP_404_NOT_FOUND, MEMBERSHIP_NOT_FOUND)
-    for membership, member in requested:
+    for membership, member in requested.values():
         refusal = entry_refusal(actor, scope, membership, member)
         if refusal is not None:
             raise HTTPException(*_REFUSALS[refusal])
@@ -435,54 +448,252 @@ async def record(
     # Not in the payload although the caller could have sent it: off the list. A row they
     # could not send (someone who left the club, a minor hidden from them) stays.
     removed = [
-        (entry, membership)
+        _Change(membership, entry.status, None, entry.marks, [])
         for membership_id, (entry, membership, member) in existing.items()
         if membership_id not in entries
         and entry_refusal(actor, scope, membership, member) is None
     ]
 
+    rows = []
+    for membership_id, (membership, _) in requested.items():
+        previous = existing[membership_id][0] if membership_id in existing else None
+        old_status = previous.status if previous else None
+        if old_status != entries[membership_id]:
+            marks = previous.marks if previous else []
+            rows.append(_Change(membership, old_status, entries[membership_id], marks, marks))
     now = utcnow()
-    # (membership, status before, status after, marks before, marks after)
-    changes: list[tuple[ClubMembership, str | None, str | None, list, list]] = []
-    for membership, _ in requested:
-        new_status = entries[membership.id]
-        previous = existing.get(membership.id)
-        old_status = previous[0].status if previous else None
-        if old_status == new_status:
-            continue
-        row = {"status": new_status, "recorded_by_id": actor.id, "recorded_at": now,
-               "unit_id": membership.unit_id}
-        old_marks = previous[0].marks if previous else []
-        new_marks = old_marks
-        # Only a row the sheet had scored: this save never gives points to one that had none.
-        if previous and (old_marks or previous[0].points or previous[0].conduct_points):
-            new_marks, points, conduct = (
-                row_points(sheet, new_status, old_marks) if sheet is not None else ([], 0, 0)
-            )
-            row.update(marks=new_marks, points=points, conduct_points=conduct)
-        stmt = pg_insert(ClubAttendance).values(
-            meeting_id=meeting.id, membership_id=membership.id, **row
-        )
-        await db.execute(
-            stmt.on_conflict_do_update(
-                index_elements=[ClubAttendance.meeting_id, ClubAttendance.membership_id],
-                set_=row,
-            )
-        )
-        changes.append((membership, old_status, new_status, old_marks, new_marks))
-    for entry, membership in removed:
+    changes = await _write_rows(db, meeting, actor, rows, now)
+    if removed:
         await db.execute(
             delete(ClubAttendance).where(
                 ClubAttendance.meeting_id == meeting.id,
-                ClubAttendance.membership_id == membership.id,
+                ClubAttendance.membership_id.in_([change.membership.id for change in removed]),
             )
         )
-        changes.append((membership, entry.status, None, entry.marks, []))
+    await _follow_up(db, club, meeting, actor, [*changes, *removed], now, request)
 
+
+async def save_sheet(
+    db: AsyncSession,
+    *,
+    club: Organization,
+    meeting: ClubMeeting,
+    actor: User,
+    entries: list[SheetEntry],
+    request: Request | None = None,
+) -> tuple[list[SheetConflict], list[SheetRejected]]:
+    """Write ONLY the members that come, each one compared with what the client was looking at
+    (`base`). An entry that cannot be written never stops the others: it comes back as a
+    conflict (someone else changed that row) or rejected (with its reason). The first save
+    freezes the club's settings into the meeting. Idempotent."""
+    scope = await recording_scope(db, actor, club)
+    if is_future(meeting):
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, FUTURE_MEETING)
+    await _lock(db, meeting)
+    if meeting.sheet is None:
+        await _freeze_sheet(db, club, meeting)
+
+    ids = [entry.membership_id for entry in entries]
+    members = await _members(db, club, ids)
+    current = {
+        row.membership_id: row
+        for row in (
+            await db.execute(
+                select(
+                    ClubAttendance.membership_id,
+                    ClubAttendance.status,
+                    ClubAttendance.marks,
+                    ClubAttendance.recorded_at,
+                    User.name.label("recorded_by_name"),
+                )
+                .outerjoin(User, User.id == ClubAttendance.recorded_by_id)
+                .where(
+                    ClubAttendance.meeting_id == meeting.id,
+                    ClubAttendance.membership_id.in_(ids),
+                )
+            )
+        ).all()
+    }
+
+    conflicts: list[SheetConflict] = []
+    rejected: list[SheetRejected] = []
+    rows: list[_Change] = []
+    for entry in entries:
+        membership_id = str(entry.membership_id)
+        if entry.membership_id not in members:
+            rejected.append(SheetRejected(membership_id=membership_id, reason="not_found"))
+            continue
+        membership, member = members[entry.membership_id]
+        refusal = entry_refusal(actor, scope, membership, member)
+        if refusal is not None:
+            rejected.append(SheetRejected(membership_id=membership_id, reason=refusal))
+            continue
+        try:
+            marks, _, _ = row_points(meeting.sheet, entry.status, entry.marks)
+        except KeyError:
+            rejected.append(SheetRejected(membership_id=membership_id, reason="unknown_mark"))
+            continue
+        row = current.get(entry.membership_id)
+        decision = decide(
+            (row.status, frozenset(row.marks)) if row else None,
+            (entry.status, frozenset(marks)),
+            (entry.base.status, frozenset(entry.base.marks)) if entry.base else None,
+            "base" in entry.model_fields_set,
+        )
+        if decision == "conflict":
+            conflicts.append(
+                SheetConflict(
+                    membership_id=membership_id,
+                    current=SheetBase(status=row.status, marks=row.marks) if row else None,
+                    recorded_by_name=row.recorded_by_name if row else None,
+                    recorded_at=row.recorded_at if row else None,
+                )
+            )
+        elif decision == "apply":
+            rows.append(
+                _Change(membership, row.status if row else None, entry.status,
+                        row.marks if row else [], marks)
+            )
+
+    now = utcnow()
+    changes = await _write_rows(db, meeting, actor, rows, now)
+    await _follow_up(db, club, meeting, actor, changes, now, request)
+    return conflicts, rejected
+
+
+async def _lock(db: AsyncSession, meeting: ClubMeeting) -> None:
+    """Serializes the saves of one meeting: the second one reads the rows of the first, and
+    its frozen sheet (`meeting` may have been loaded before it)."""
+    await db.refresh(meeting, attribute_names=["sheet"], with_for_update=True)
+
+
+async def _members(
+    db: AsyncSession, club: Organization, membership_ids: list[uuid.UUID]
+) -> dict[uuid.UUID, tuple[ClubMembership, User]]:
+    """The memberships of this club among `membership_ids`, with their person."""
+    if not membership_ids:
+        return {}
+    stmt = (
+        select(ClubMembership, User)
+        .join(User, User.id == ClubMembership.user_id)
+        .where(ClubMembership.id.in_(membership_ids), ClubMembership.club_id == club.id)
+    )
+    return {membership.id: (membership, member) for membership, member in await db.execute(stmt)}
+
+
+async def _freeze_sheet(db: AsyncSession, club: Organization, meeting: ClubMeeting) -> None:
+    """The settings in force become the meeting's own. The rows the previous save left without
+    points get them now; nobody changed their status, so who recorded them and when stays."""
+    meeting.sheet, _ = await sheet_of(db, club, meeting)
+    stmt = (
+        select(
+            ClubAttendance.membership_id,
+            ClubAttendance.status,
+            ClubAttendance.marks,
+            ClubMembership.user_id,
+        )
+        .join(ClubMembership, ClubMembership.id == ClubAttendance.membership_id)
+        .where(ClubAttendance.meeting_id == meeting.id)
+    )
+    rows = (await db.execute(stmt)).all()
+    scores = await _score(
+        db, meeting, {row.membership_id: (row.status, row.marks) for row in rows}
+    )
+    for row in rows:
+        marks, points, conduct = scores[row.membership_id]
+        await db.execute(
+            update(ClubAttendance)
+            .where(
+                ClubAttendance.meeting_id == meeting.id,
+                ClubAttendance.membership_id == row.membership_id,
+            )
+            .values(marks=marks, points=points, conduct_points=conduct)
+        )
+        xp.invalidate(row.user_id)
+
+
+async def _score(
+    db: AsyncSession, meeting: ClubMeeting, rows: dict[uuid.UUID, tuple[str, list[str]]]
+) -> dict[uuid.UUID, tuple[list[str], int, int]]:
+    """{membership_id: (status, marks)} -> {membership_id: (marks, points, conduct_points)} as
+    they are stored: by the meeting's frozen sheet and within the weekly cap, which counts the
+    member's other meetings of this club from Monday to Sunday. Nothing without a frozen sheet."""
+    if meeting.sheet is None:
+        return {membership_id: ([], 0, 0) for membership_id in rows}
+    scores = {
+        membership_id: row_points(meeting.sheet, entry_status, marks)
+        for membership_id, (entry_status, marks) in rows.items()
+    }
+    scoring = [membership_id for membership_id, (_, points, _) in scores.items() if points]
+    if not scoring:
+        return scores
+
+    monday = meeting.held_on - timedelta(days=meeting.held_on.weekday())
+    # The meeting's lock does not cover the others of the week: without this one, two of them
+    # saved at once would not see each other's points and could go over the cap together.
+    week = f"club_sheet_week:{meeting.club_id}:{monday.isoformat()}"
+    await db.execute(select(func.pg_advisory_xact_lock(func.hashtextextended(week, 0))))
+    stmt = (
+        select(ClubAttendance.membership_id, func.sum(ClubAttendance.points))
+        .join(ClubMeeting, ClubMeeting.id == ClubAttendance.meeting_id)
+        .where(
+            ClubMeeting.club_id == meeting.club_id,
+            ClubMeeting.id != meeting.id,
+            ClubMeeting.held_on.between(monday, monday + timedelta(days=6)),
+            ClubAttendance.membership_id.in_(scoring),
+        )
+        .group_by(ClubAttendance.membership_id)
+    )
+    taken = {membership_id: int(points) for membership_id, points in await db.execute(stmt)}
+    capped = {}
+    for membership_id, (marks, points, conduct) in scores.items():
+        points = min(points, max(0, WEEKLY_SHEET_CAP - taken.get(membership_id, 0)))
+        capped[membership_id] = (marks, points, min(conduct, points))
+    return capped
+
+
+async def _write_rows(
+    db: AsyncSession, meeting: ClubMeeting, actor: User, rows: list[_Change], now: datetime
+) -> list[_Change]:
+    """Score and store the new side of each row. -> the same rows with the marks that stayed."""
+    scores = await _score(
+        db, meeting, {row.membership.id: (row.new_status, row.new_marks) for row in rows}
+    )
+    written = []
+    for row in rows:
+        marks, points, conduct = scores[row.membership.id]
+        values = {"status": row.new_status, "marks": marks, "points": points,
+                  "conduct_points": conduct, "unit_id": row.membership.unit_id,
+                  "recorded_by_id": actor.id, "recorded_at": now}
+        await db.execute(
+            pg_insert(ClubAttendance)
+            .values(meeting_id=meeting.id, membership_id=row.membership.id, **values)
+            .on_conflict_do_update(
+                index_elements=[ClubAttendance.meeting_id, ClubAttendance.membership_id],
+                set_=values,
+            )
+        )
+        written.append(row._replace(new_marks=marks))
+    return written
+
+
+async def _follow_up(
+    db: AsyncSession,
+    club: Organization,
+    meeting: ClubMeeting,
+    actor: User,
+    changes: list[_Change],
+    now: datetime,
+    request: Request | None,
+) -> None:
+    """What hangs from the rows that changed: the attendance log, the audit trail, the
+    requirements and the cached XP."""
     if not changes:
         return
-    for membership, old_status, new_status, old_marks, new_marks in changes:
-        await _sync_log(db, club, meeting, membership.user_id, new_status in ATTENDED, actor, now)
+    for change in changes:
+        membership = change.membership
+        attended = change.new_status in ATTENDED
+        await _sync_log(db, club, meeting, membership.user_id, attended, actor, now)
         # One audit row per member: the trail of each minor has to be complete on its own.
         record_audit(
             db,
@@ -491,15 +702,16 @@ async def record(
             entity_id=meeting.id,
             actor=actor,
             metadata={"club_id": str(club.id), "membership_id": str(membership.id),
-                      "user_id": str(membership.user_id), "from": old_status, "to": new_status,
-                      "marks_from": old_marks, "marks_to": new_marks,
+                      "user_id": str(membership.user_id),
+                      "from": change.old_status, "to": change.new_status,
+                      "marks_from": change.old_marks, "marks_to": change.new_marks,
                       "held_on": meeting.held_on.isoformat()},
             request=request,
         )
     await db.flush()
     from app.services import portfolio_links
 
-    for user_id in dict.fromkeys(membership.user_id for membership, *_ in changes):
+    for user_id in dict.fromkeys(change.membership.user_id for change in changes):
         # The sum of attendance moved: a `HOURS` requirement may complete, or come back,
         # and the XP cached for this person is stale.
         await portfolio_links.sync(db, actor, user_id=user_id, request=request)

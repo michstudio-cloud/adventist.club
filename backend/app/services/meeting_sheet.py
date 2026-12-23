@@ -15,7 +15,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import ClubSheetSettings, Organization, User
-from app.schemas.secretaria import SheetSettingsOut, SheetSettingsUpdate
+from app.schemas.secretaria import MAX_MARKS, SheetSettingsOut, SheetSettingsUpdate
 from app.security import utcnow
 from app.services import ministries as ministry_service
 from app.services import xp
@@ -32,7 +32,6 @@ _RESERVED = (
 RESERVED_KEYS = tuple(key for key, *_ in _RESERVED)
 _RESERVED_REQUIRES = {key: requires for key, _, _, requires in _RESERVED}
 
-MAX_MARKS = 6
 MAX_MARK_POINTS = 10
 MAX_MEETING_POINTS = 20
 WEEKLY_SHEET_CAP = 50
@@ -145,6 +144,20 @@ def row_points(sheet: dict, status: str, marks: Iterable[str]) -> tuple[list[str
     points = punctuality + sum(mark["points"] for mark in kept)
     conduct = punctuality + sum(mark["points"] for mark in kept if mark["key"] == UNIFORM)
     return keys, points, conduct
+
+
+# What one row says: its status and its marks.
+Entry = tuple[str, frozenset[str]]
+
+
+def decide(current: Entry | None, wanted: Entry, base: Entry | None, has_base: bool) -> str:
+    """What to do with one entry: "unchanged", "apply" or "conflict". `base` is what the client
+    was looking at (None = no row); `wanted` comes without the marks its status drops."""
+    if current == wanted:
+        return "unchanged"
+    if not has_base or current == base:
+        return "apply"
+    return "conflict"
 
 
 def covered_categories(settings: dict) -> list[str]:

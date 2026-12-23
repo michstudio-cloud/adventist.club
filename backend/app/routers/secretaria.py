@@ -37,8 +37,10 @@ from app.schemas.secretaria import (
     OfficerUpdate,
     PublicOfficer,
     ServiceHoursSummary,
+    SheetSaveOut,
     SheetSettingsOut,
     SheetSettingsUpdate,
+    SheetUpdate,
 )
 from app.security import utcnow
 from app.services import attendance as attendance_service
@@ -242,6 +244,33 @@ async def record_attendance(
     )
     await db.commit()
     return await attendance_service.meeting_detail(db, current_user, club, meeting)
+
+
+@router.put("/{club_id}/meetings/{meeting_id}/sheet", response_model=SheetSaveOut)
+async def save_meeting_sheet(
+    club_id: uuid.UUID,
+    meeting_id: uuid.UUID,
+    payload: SheetUpdate,
+    request: Request,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Writes only the members that come. 200 even when some do not enter: they are listed in
+    `conflicts` and `rejected`. Sending the same body twice changes nothing."""
+    club = await membership_service.get_club(db, club_id)
+    await attendance_service.recording_scope(db, current_user, club)
+    meeting = await attendance_service.get_meeting(db, club, meeting_id)
+    conflicts, rejected = await attendance_service.save_sheet(
+        db,
+        club=club,
+        meeting=meeting,
+        actor=current_user,
+        entries=payload.entries,
+        request=request,
+    )
+    await db.commit()
+    detail = await attendance_service.meeting_detail(db, current_user, club, meeting)
+    return SheetSaveOut(**detail.model_dump(), conflicts=conflicts, rejected=rejected)
 
 
 @router.get("/{club_id}/attendance/summary", response_model=AttendanceSummary)

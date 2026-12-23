@@ -130,3 +130,43 @@ def test_covered_categories():
     assert meeting_sheet.covered_categories(settings) == ["uniforme"]
 
     assert meeting_sheet.covered_categories(meeting_sheet.default_settings(True)) == []
+
+
+A, B, C = ("PRESENT", ["uniforme"]), ("LATE", []), ("ABSENT", ["cuota"])
+
+
+@pytest.mark.parametrize(
+    "current, wanted, base, has_base, expected",
+    [
+        (None, A, None, True, "apply"),
+        # Already as asked: whatever the client was looking at.
+        (A, A, A, True, "unchanged"),
+        (A, A, B, True, "unchanged"),
+        (A, A, None, True, "unchanged"),
+        (A, A, None, False, "unchanged"),
+        # Nobody touched the row since the client saw it.
+        (B, A, B, True, "apply"),
+        # Somebody did.
+        (C, A, B, True, "conflict"),
+        (B, A, None, True, "conflict"),
+        (None, A, B, True, "conflict"),
+        # The same status with other marks is another row.
+        (("PRESENT", []), A, B, True, "conflict"),
+        (("PRESENT", []), A, ("PRESENT", []), True, "apply"),
+        # A client that keeps no base writes over whatever there is.
+        (None, A, None, False, "apply"),
+        (B, A, None, False, "apply"),
+    ],
+)
+def test_decide(current, wanted, base, has_base, expected):
+    def pair(entry):
+        return None if entry is None else (entry[0], frozenset(entry[1]))
+
+    assert meeting_sheet.decide(pair(current), pair(wanted), pair(base), has_base) == expected
+
+
+def test_decide_ignores_the_order_of_the_marks():
+    one = ("PRESENT", frozenset(["uniforme", "biblia"]))
+    other = ("PRESENT", frozenset(["biblia", "uniforme"]))
+    assert meeting_sheet.decide(one, other, None, True) == "unchanged"
+    assert meeting_sheet.decide(one, ("LATE", frozenset()), other, True) == "apply"

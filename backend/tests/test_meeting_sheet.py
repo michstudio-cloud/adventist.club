@@ -1,10 +1,11 @@
-"""The meeting sheet through the API: each club's settings for it, the «late» status and
-the previous save.
+"""The meeting sheet through the API: each club's settings for it, the «late» status, the
+previous save and the save that merges member by member.
 
 The pure rules are in `test_meeting_sheet_rules.py`. The world is one club with its staff, two
 students in different units, a minor with a guardian, and people of another club. A test that
 changes the sheet settings of a club asks for `default_sheet`: the others count on the defaults.
 """
+import asyncio
 import json
 import uuid
 from datetime import date, timedelta
@@ -647,3 +648,442 @@ async def test_detail_adds_no_query_per_row(client, factory):
     detail = await _detail(client, local, meeting["id"])
     assert len(detail["unit_points"]) == 30 and len(detail["attendees"]) == 31
     assert await statements() == few
+
+
+# ----------------------------------------------------------------------------
+# Saving the sheet (`PUT /meetings/{id}/sheet`)
+# ----------------------------------------------------------------------------
+# A week of its own per test that looks at points: the weekly cap adds up a member's meetings.
+_own_weeks = iter(range(20, 1_000))
+
+
+def _own_week() -> date:
+    return TODAY - timedelta(weeks=next(_own_weeks))
+
+
+def _entry(world, label: str, status: str, *marks: str, **extra) -> dict:
+    """`extra`: `base`, only when the client sends one."""
+    return {"membership_id": world[label]["membership_id"], "status": status,
+            "marks": list(marks), **extra}
+
+
+async def _saved(client, world, meeting_id: str, actor: str, *entries: dict) -> dict:
+    """A save in which every entry is accepted."""
+    saved = await _sheet(client, world, meeting_id, actor, list(entries))
+    assert saved.status_code == 200, saved.text
+    body = saved.json()
+    assert (body["conflicts"], body["rejected"]) == ([], [])
+    return body
+
+
+async def _stamps(meeting_id: str) -> dict[str, tuple]:
+    """Who recorded each row and when, by membership id."""
+    rows = await fetch_all(
+        "SELECT membership_id, recorded_by_id, recorded_at FROM club_attendance"
+        " WHERE meeting_id = :m", m=uuid.UUID(meeting_id),
+    )
+    return {str(row["membership_id"]): (str(row["recorded_by_id"]), row["recorded_at"])
+            for row in rows}
+
+
+async def _audits(meeting_id: str) -> list[dict]:
+    rows = await fetch_all(
+        "SELECT metadata_json FROM audit_log WHERE action = 'ATTENDANCE_RECORD'"
+        " AND entity_id = :id ORDER BY created_at", id=meeting_id,
+    )
+    return [row["metadata_json"] for row in rows]
+
+
+async def _logs(meeting_id: str) -> int:
+    row = await fetch_one(
+        "SELECT count(*) AS n FROM activity_logs WHERE meeting_id = :m", m=uuid.UUID(meeting_id)
+    )
+    return row["n"]
+
+
+def _scores(row: dict) -> tuple:
+    return row["marks"], row["points"], row["conduct_points"]
+
+
+async def _name(user: dict) -> str:
+    row = await fetch_one("SELECT name FROM users WHERE id = :id", id=uuid.UUID(user["id"]))
+    return row["name"]
+
+
+async def test_saving_writes_only_who_is_sent(client, world):
+    meeting = (await _meeting(client, world, held_on=_own_week())).json()
+    await _saved(client, world, meeting["id"], "director",
+                 _entry(world, "student", "PRESENT"), _entry(world, "mate", "LATE", "biblia"))
+    before, stamps = await _rows(meeting["id"]), await _stamps(meeting["id"])
+
+    await _saved(client, world, meeting["id"], "secretary", _entry(world, "student", "ABSENT"))
+    after = await _rows(meeting["id"])
+    mate = world["mate"]["membership_id"]
+    assert after[mate] == before[mate]
+    assert (await _stamps(meeting["id"]))[mate] == stamps[mate]
+    assert after[world["student"]["membership_id"]]["status"] == "ABSENT"
+
+
+async def test_first_save_freezes_the_settings(client, world, default_sheet):
+    held_on = _own_week()
+    meeting = (await _meeting(client, world, held_on=held_on)).json()
+    member = world["student"]["membership_id"]
+    first = await _saved(client, world, meeting["id"], "director",
+                         _entry(world, "student", "PRESENT", base=None))
+    assert first["sheet"]["frozen"] is True
+    assert _attendees(first)[member]["points"] == 2
+    stored = await fetch_one(
+        "SELECT sheet FROM club_meetings WHERE id = :id", id=uuid.UUID(meeting["id"])
+    )
+    assert stored["sheet"] == freeze(default_settings(False))
+
+    changed = await _put_settings(client, world, "director", _body(punctuality=5))
+    assert changed.status_code == 200, changed.text
+    again = await _saved(client, world, meeting["id"], "director",
+                         _entry(world, "student", "PRESENT"))
+    assert again["sheet"]["punctuality_points"] == 2
+    assert _attendees(again)[member]["points"] == 2
+    # Not even when the row is written again.
+    for status, points in (("LATE", 0), ("PRESENT", 2)):
+        again = await _saved(client, world, meeting["id"], "director",
+                             _entry(world, "student", status))
+        assert _attendees(again)[member]["points"] == points
+
+    other = (await _meeting(client, world, held_on=held_on)).json()
+    fresh = await _saved(client, world, other["id"], "director",
+                         _entry(world, "student", "PRESENT"))
+    assert _attendees(fresh)[member]["points"] == 5
+
+
+async def test_points_come_from_the_frozen_sheet(client, world):
+    meeting = (await _meeting(client, world, held_on=_own_week())).json()
+    await _saved(
+        client, world, meeting["id"], "director",
+        _entry(world, "student", "PRESENT", "biblia", "uniforme"),
+        _entry(world, "mate", "LATE", "uniforme"),
+        _entry(world, "minor", "ABSENT", "uniforme", "cuota"),
+    )
+    rows = await _rows(meeting["id"])
+    for label, unit, expected in (
+        ("student", "u1", (["uniforme", "biblia"], 6, 4)),
+        ("mate", "u2", (["uniforme"], 2, 2)),
+        ("minor", "u1", (["cuota"], 0, 0)),
+    ):
+        row = rows[world[label]["membership_id"]]
+        assert _scores(row) == expected, label
+        assert str(row["unit_id"]) == world[unit], label
+
+
+async def test_saving_twice_changes_nothing(client, world):
+    meeting = (await _meeting(client, world, held_on=_own_week())).json()
+    entries = [
+        _entry(world, "student", "PRESENT", "uniforme", "biblia", base=None),
+        # The uniform is dropped: asking for it again is still the same row.
+        _entry(world, "mate", "ABSENT", "uniforme", "cuota", base=None),
+    ]
+    await _saved(client, world, meeting["id"], "director", *entries)
+    rows, stamps = await _rows(meeting["id"]), await _stamps(meeting["id"])
+    audits, logs = await _audits(meeting["id"]), await _logs(meeting["id"])
+    assert (len(rows), len(audits), logs) == (2, 2, 1)
+
+    for actor in ("director", "secretary"):
+        await _saved(client, world, meeting["id"], actor, *entries)
+        assert await _rows(meeting["id"]) == rows
+        assert await _stamps(meeting["id"]) == stamps
+        assert await _audits(meeting["id"]) == audits
+        assert await _logs(meeting["id"]) == logs
+
+
+async def test_a_stale_base_is_a_conflict_not_an_overwrite(client, world):
+    meeting = (await _meeting(client, world, held_on=_own_week())).json()
+    member = world["student"]["membership_id"]
+    await _saved(client, world, meeting["id"], "director", _entry(world, "student", "LATE"))
+    stamps = await _stamps(meeting["id"])
+
+    stale = await _sheet(client, world, meeting["id"], "counselor",
+                         [_entry(world, "student", "PRESENT", base=None)])
+    assert stale.status_code == 200, stale.text
+    (conflict,) = stale.json()["conflicts"]
+    assert stale.json()["rejected"] == []
+    assert conflict["membership_id"] == member
+    assert conflict["current"] == {"status": "LATE", "marks": []}
+    assert conflict["recorded_by_name"] == await _name(world["director"])
+    assert conflict["recorded_at"] is not None
+    assert (await _rows(meeting["id"]))[member]["status"] == "LATE"
+    assert await _stamps(meeting["id"]) == stamps
+
+    await _saved(client, world, meeting["id"], "counselor",
+                 _entry(world, "student", "PRESENT", base=conflict["current"]))
+    assert (await _rows(meeting["id"]))[member]["status"] == "PRESENT"
+
+
+async def test_a_row_that_is_gone_is_a_conflict_without_current(client, world):
+    meeting = (await _meeting(client, world, held_on=_own_week())).json()
+    base = {"status": "PRESENT", "marks": []}
+    saved = await _sheet(client, world, meeting["id"], "director",
+                         [_entry(world, "student", "LATE", base=base)])
+    assert saved.status_code == 200, saved.text
+    assert saved.json()["conflicts"] == [{
+        "membership_id": world["student"]["membership_id"], "current": None,
+        "recorded_by_name": None, "recorded_at": None,
+    }]
+    assert await _rows(meeting["id"]) == {}
+
+
+async def test_two_saves_at_once_do_not_overwrite_each_other(client, world):
+    meeting = (await _meeting(client, world, held_on=_own_week())).json()
+    # Frozen beforehand: the first save writes the meeting, which would serialize them anyway.
+    await _saved(client, world, meeting["id"], "director", _entry(world, "mate", "PRESENT"))
+    member = world["student"]["membership_id"]
+    ids = {"m": uuid.UUID(meeting["id"]), "member": uuid.UUID(member)}
+    # Another save, halfway: it holds the meeting and its row is not committed yet.
+    async with SessionLocal() as other:
+        await other.execute(text("SELECT 1 FROM club_meetings WHERE id = :m FOR UPDATE"), ids)
+        await other.execute(
+            text("INSERT INTO club_attendance (meeting_id, membership_id, status)"
+                 " VALUES (:m, :member, 'LATE')"), ids,
+        )
+        second = asyncio.create_task(_sheet(
+            client, world, meeting["id"], "counselor",
+            [_entry(world, "student", "PRESENT", base=None)],
+        ))
+        await asyncio.sleep(0.5)
+        assert not second.done()
+        await other.commit()
+    saved = await second
+    assert saved.status_code == 200, saved.text
+    (conflict,) = saved.json()["conflicts"]
+    assert conflict["current"] == {"status": "LATE", "marks": []}
+    assert (await _rows(meeting["id"]))[member]["status"] == "LATE"
+
+
+async def test_an_entry_without_base_applies(client, world):
+    meeting = (await _meeting(client, world, held_on=_own_week())).json()
+    await _saved(client, world, meeting["id"], "director", _entry(world, "student", "LATE"))
+    await _saved(client, world, meeting["id"], "counselor",
+                 _entry(world, "student", "PRESENT", "uniforme"))
+    row = (await _rows(meeting["id"]))[world["student"]["membership_id"]]
+    assert (row["status"], *_scores(row)) == ("PRESENT", ["uniforme"], 4, 4)
+
+
+async def test_bad_entries_are_refused_one_by_one(client, world, factory):
+    gone = await factory.user("gone", "STUDENT", world["club"]["id"])
+    await _membership(gone, world["club"], unit_id=world["u1"], status="ENDED")
+    people = {**world, "gone": gone}
+    meeting = (await _meeting(client, world, held_on=_own_week())).json()
+    saved = await _sheet(client, world, meeting["id"], "counselor", [
+        _entry(people, "student", "PRESENT", "uniforme"),
+        _entry(people, "mate", "PRESENT"),
+        _entry(people, "counselor", "PRESENT"),
+        _entry(people, "gone", "PRESENT"),
+        _entry(people, "outsider", "PRESENT"),
+        _entry(people, "minor", "PRESENT", "inventada"),
+    ])
+    assert saved.status_code == 200, saved.text
+    assert saved.json()["conflicts"] == []
+    assert saved.json()["rejected"] == [
+        {"membership_id": people[label]["membership_id"], "reason": reason}
+        for label, reason in (
+            ("mate", "outside_unit"), ("counselor", "own_entry"), ("gone", "not_active"),
+            ("outsider", "not_found"), ("minor", "unknown_mark"),
+        )
+    ]
+    assert set(await _rows(meeting["id"])) == {world["student"]["membership_id"]}
+
+
+async def test_a_minor_without_letter_is_refused_alone(client, world, enforced):
+    meeting = (await _meeting(client, world, held_on=_own_week())).json()
+    saved = await _sheet(client, world, meeting["id"], "counselor", [
+        _entry(world, "minor", "PRESENT"), _entry(world, "student", "PRESENT"),
+    ])
+    assert saved.status_code == 200, saved.text
+    assert saved.json()["rejected"] == [
+        {"membership_id": world["minor"]["membership_id"], "reason": "minor_without_letter"}
+    ]
+    assert set(await _rows(meeting["id"])) == {world["student"]["membership_id"]}
+
+
+async def test_whole_request_failures(client, world):
+    meeting = (await _meeting(client, world, held_on=_own_week())).json()
+    entry = _entry(world, "student", "PRESENT")
+
+    denied = await _sheet(client, world, meeting["id"], "instructor", [entry])
+    assert denied.status_code == 403, denied.text
+    assert denied.json()["detail"] == "No tienes permiso para pasar lista en este club"
+
+    other = await client.post(
+        f"{CLUBS}/{world['other_club']['id']}/meetings",
+        json={"held_on": TODAY.isoformat()}, headers=world["director_b"]["headers"],
+    )
+    assert other.status_code == 201, other.text
+    missing = await _sheet(client, world, other.json()["id"], "director", [entry])
+    assert missing.status_code == 404, missing.text
+
+    future = (await _meeting(client, world, held_on=TODAY + timedelta(days=2))).json()
+    early = await _sheet(client, world, future["id"], "director", [entry])
+    assert early.status_code == 422, early.text
+    assert early.json()["detail"] == "No se pasa lista de una reunión futura"
+
+    for entries in (
+        [entry, _entry(world, "student", "LATE")],
+        [_entry(world, "student", "PRESENT", "uniforme", "uniforme")],
+        [_entry(world, "student", "PRESENT", *(f"m{i}" for i in range(7)))],
+        [_entry(world, "student", "SLEEPING")],
+        [{**entry, "points": 20}],
+    ):
+        invalid = await _sheet(client, world, meeting["id"], "director", entries)
+        assert invalid.status_code == 422, (entries, invalid.text)
+
+    for untouched in (meeting["id"], future["id"], other.json()["id"]):
+        assert await _rows(untouched) == {}
+        row = await fetch_one(
+            "SELECT sheet IS NULL AS unfrozen FROM club_meetings WHERE id = :id",
+            id=uuid.UUID(untouched),
+        )
+        assert row["unfrozen"] is True
+
+
+async def test_freezing_recomputes_rows_saved_by_the_old_endpoint(client, world):
+    meeting = (await _meeting(client, world, held_on=_own_week())).json()
+    old = await _attendance(
+        client, world, meeting["id"], "secretary", {"student": "PRESENT", "mate": "PRESENT"}
+    )
+    assert old.status_code == 200, old.text
+    assert {row["points"] for row in (await _rows(meeting["id"])).values()} == {0}
+    mate = world["mate"]["membership_id"]
+    stamp = (await _stamps(meeting["id"]))[mate]
+
+    await _saved(client, world, meeting["id"], "director",
+                 _entry(world, "student", "PRESENT", "uniforme"))
+    rows = await _rows(meeting["id"])
+    assert _scores(rows[world["student"]["membership_id"]]) == (["uniforme"], 4, 4)
+    assert _scores(rows[mate]) == ([], 2, 2)
+    assert (await _stamps(meeting["id"]))[mate] == stamp
+    assert stamp[0] == world["secretary"]["id"]
+    about_mate = [row for row in await _audits(meeting["id"]) if row["membership_id"] == mate]
+    assert len(about_mate) == 1
+
+
+async def _twenty_per_meeting(client, world) -> None:
+    body = _body(punctuality=10, uniforme={"points": 10}, biblia={"enabled": False})
+    changed = await _put_settings(client, world, "director", body)
+    assert changed.status_code == 200, changed.text
+
+
+async def test_the_weekly_cap_holds_across_meetings(client, world, default_sheet):
+    await _twenty_per_meeting(client, world)
+    held_on, member = _own_week(), world["student"]["membership_id"]
+    meetings, seen = [], []
+    for _ in range(3):
+        meeting = (await _meeting(client, world, held_on=held_on)).json()
+        await _saved(client, world, meeting["id"], "director",
+                     _entry(world, "student", "PRESENT", "uniforme"))
+        row = (await _rows(meeting["id"]))[member]
+        assert row["conduct_points"] <= row["points"]
+        assert await _logs(meeting["id"]) == 1
+        meetings.append(meeting["id"])
+        seen.append(row["points"])
+    assert seen == [20, 20, 10]
+
+    # Its own points are not counted against a row that is written again.
+    for status in ("LATE", "PRESENT"):
+        await _saved(client, world, meetings[0], "director",
+                     _entry(world, "student", status, "uniforme"))
+    assert (await _rows(meetings[0]))[member]["points"] == 20
+
+
+async def test_the_week_goes_from_monday_to_sunday(client, world, default_sheet):
+    await _twenty_per_meeting(client, world)
+    # The middle one of three: the weeks on both sides are this test's too.
+    _, monday, _ = _own_week(), _own_week(), _own_week()
+    monday -= timedelta(days=monday.weekday())
+    points = []
+    # Sunday before, then Monday, Wednesday and Sunday of one week, then the next Monday.
+    for days in (-1, 0, 2, 6, 7):
+        meeting = (await _meeting(client, world, held_on=monday + timedelta(days=days))).json()
+        await _saved(client, world, meeting["id"], "director",
+                     _entry(world, "mate", "PRESENT", "uniforme"))
+        points.append((await _rows(meeting["id"]))[world["mate"]["membership_id"]]["points"])
+    assert points == [20, 20, 20, 10, 20]
+
+
+async def test_the_weekly_cap_holds_with_saves_at_once(client, world, default_sheet):
+    await _twenty_per_meeting(client, world)
+    held_on = _own_week()
+    meetings = [(await _meeting(client, world, held_on=held_on)).json()["id"] for _ in range(4)]
+    saves = await asyncio.gather(*(
+        _sheet(client, world, meeting_id, "director",
+               [_entry(world, "student", "PRESENT", "uniforme")])
+        for meeting_id in meetings
+    ))
+    assert [saved.status_code for saved in saves] == [200] * 4
+    points = [
+        (await _rows(meeting_id))[world["student"]["membership_id"]]["points"]
+        for meeting_id in meetings
+    ]
+    assert sorted(points) == [0, 10, 20, 20]
+
+
+async def test_a_legacy_meeting_gives_no_sheet_points(client, world):
+    meeting = (await _meeting(client, world, held_on=_own_week())).json()
+    await _freeze(meeting["id"], LEGACY_SHEET)
+    saved = await _sheet(client, world, meeting["id"], "director", [
+        _entry(world, "student", "PRESENT"), _entry(world, "mate", "PRESENT", "uniforme"),
+    ])
+    assert saved.status_code == 200, saved.text
+    assert saved.json()["sheet"]["legacy"] is True
+    assert saved.json()["rejected"] == [
+        {"membership_id": world["mate"]["membership_id"], "reason": "unknown_mark"}
+    ]
+    rows = await _rows(meeting["id"])
+    assert set(rows) == {world["student"]["membership_id"]}
+    assert _scores(rows[world["student"]["membership_id"]]) == ([], 0, 0)
+
+
+async def test_audit_carries_the_marks(client, world):
+    meeting = (await _meeting(client, world, held_on=_own_week())).json()
+    await _saved(client, world, meeting["id"], "director",
+                 _entry(world, "student", "PRESENT", "uniforme", "cuota"))
+    await _saved(client, world, meeting["id"], "director",
+                 _entry(world, "student", "ABSENT", "uniforme", "cuota"))
+    keys = ("from", "to", "marks_from", "marks_to")
+    assert [tuple(row[key] for key in keys) for row in await _audits(meeting["id"])] == [
+        (None, "PRESENT", [], ["uniforme", "cuota"]),
+        ("PRESENT", "ABSENT", ["uniforme", "cuota"], ["cuota"]),
+    ]
+
+
+async def test_saving_keeps_the_logs_in_step(client, world):
+    meeting = (await _meeting(client, world, held_on=_own_week())).json()
+    await _saved(client, world, meeting["id"], "director",
+                 _entry(world, "student", "PRESENT"), _entry(world, "mate", "LATE"))
+    assert await _logs(meeting["id"]) == 2
+    await _saved(client, world, meeting["id"], "director",
+                 _entry(world, "student", "JUSTIFIED"), _entry(world, "mate", "JUSTIFIED"))
+    assert await _logs(meeting["id"]) == 0
+
+
+# The previous save on a meeting whose sheet is frozen scores as the new one does.
+async def test_the_old_save_respects_the_weekly_cap(client, world):
+    held_on, member = _own_week(), world["student"]["membership_id"]
+    for points in (20, 20, 10):
+        other = (await _meeting(client, world, held_on=held_on)).json()
+        await _row(other["id"], member, points=points)
+    meeting = (await _meeting(client, world, held_on=held_on)).json()
+    await _freeze(meeting["id"], freeze(default_settings(False)))
+    await _row(meeting["id"], member, marks=["uniforme", "biblia"], points=0)
+
+    saved = await _attendance(client, world, meeting["id"], "director", {"student": "LATE"})
+    assert saved.status_code == 200, saved.text
+    row = (await _rows(meeting["id"]))[member]
+    assert (row["status"], *_scores(row)) == ("LATE", ["uniforme", "biblia"], 0, 0)
+
+
+async def test_the_old_save_on_a_frozen_sheet_gives_punctuality(client, world):
+    member = world["student"]["membership_id"]
+    meeting = (await _meeting(client, world, held_on=_own_week())).json()
+    await _freeze(meeting["id"], freeze(default_settings(False)))
+    await _row(meeting["id"], member, status="ABSENT")
+    saved = await _attendance(client, world, meeting["id"], "director", {"student": "PRESENT"})
+    assert saved.status_code == 200, saved.text
+    assert _scores((await _rows(meeting["id"]))[member]) == ([], 2, 2)
