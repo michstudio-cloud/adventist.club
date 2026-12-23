@@ -1024,6 +1024,19 @@ async def test_freezing_recomputes_rows_saved_by_the_old_endpoint(client, world)
     about_mate = [row for row in await _audits(meeting["id"]) if row["membership_id"] == mate]
     assert len(about_mate) == 1
 
+    # Those points moved for people who were not sent: the freeze itself leaves one row.
+    query = ("SELECT entity_type, user_id, metadata_json FROM audit_log"
+             " WHERE action = 'MEETING_SHEET_FREEZE' AND entity_id = :id")
+    (freezing,) = await fetch_all(query, id=meeting["id"])
+    assert freezing["entity_type"] == "CLUB_MEETING"
+    assert str(freezing["user_id"]) == world["director"]["id"]
+    assert freezing["metadata_json"] == {
+        "club_id": world["club"]["id"], "held_on": meeting["held_on"], "points_enabled": True,
+        "punctuality_points": 2, "marks": ["uniforme", "biblia", "cuota"], "rescored": 2,
+    }
+    await _saved(client, world, meeting["id"], "director", _entry(world, "student", "LATE"))
+    assert len(await fetch_all(query, id=meeting["id"])) == 1
+
 
 async def _twenty_per_meeting(client, world) -> None:
     body = _body(punctuality=10, uniforme={"points": 10}, biblia={"enabled": False})

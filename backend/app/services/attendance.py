@@ -564,7 +564,9 @@ async def save_sheet(
     if not entries:
         return [], []
     await _lock(db, meeting)
-    rescored = await _freeze_sheet(db, club, meeting) if meeting.sheet is None else set()
+    rescored = set()
+    if meeting.sheet is None:
+        rescored = await _freeze_sheet(db, club, meeting, actor, request)
 
     ids = [entry.membership_id for entry in entries]
     members = await _members(db, club, ids)
@@ -657,10 +659,15 @@ async def _members(
 
 
 async def _freeze_sheet(
-    db: AsyncSession, club: Organization, meeting: ClubMeeting
+    db: AsyncSession,
+    club: Organization,
+    meeting: ClubMeeting,
+    actor: User,
+    request: Request | None,
 ) -> set[uuid.UUID]:
     """The settings in force become the meeting's own. The rows the previous save left without
-    points get them now; nobody changed their status, so who recorded them and when stays.
+    points get them now; nobody changed their status, so who recorded them and when stays, and
+    one audit row tells of them all.
     -> the people of those rows, whose cached XP is stale."""
     meeting.sheet, _ = await sheet_of(db, club, meeting)
     stmt = (
@@ -687,6 +694,19 @@ async def _freeze_sheet(
             )
             .values(marks=marks, points=points, conduct_points=conduct)
         )
+    record_audit(
+        db,
+        action="MEETING_SHEET_FREEZE",
+        entity_type=MEETING,
+        entity_id=meeting.id,
+        actor=actor,
+        metadata={"club_id": str(club.id), "held_on": meeting.held_on.isoformat(),
+                  "points_enabled": meeting.sheet["points_enabled"],
+                  "punctuality_points": meeting.sheet["punctuality_points"],
+                  "marks": [mark["key"] for mark in meeting.sheet["marks"]],
+                  "rescored": len(rows)},
+        request=request,
+    )
     return {row.user_id for row in rows}
 
 
