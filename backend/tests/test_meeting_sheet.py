@@ -11,11 +11,11 @@ from datetime import date, timedelta
 
 import pytest
 import pytest_asyncio
-from sqlalchemy import text
+from sqlalchemy import event, text
 
 from app.config import settings
-from app.db import SessionLocal
-from app.services.meeting_sheet import default_settings, freeze
+from app.db import SessionLocal, engine
+from app.services.meeting_sheet import LEGACY_SHEET, default_settings, freeze
 from tests.conftest import fetch_all, fetch_one, module_factory, requires_db
 
 CLUBS = "/api/v1/clubs"
@@ -437,3 +437,205 @@ async def test_the_old_save_recomputes_a_row_that_had_marks(client, world):
     )
     assert audit["metadata_json"]["marks_from"] == ["uniforme", "cuota"]
     assert audit["metadata_json"]["marks_to"] == ["cuota"]
+
+
+# ----------------------------------------------------------------------------
+# The meeting's detail (`GET /meetings/{id}`)
+# ----------------------------------------------------------------------------
+# The default sheet as a meeting shows it: enabled marks only, without `enabled`/`reserved`.
+MEETING_MARKS = [
+    {name: mark[name] for name in ("key", "label", "points", "requires_attendance")}
+    for mark in DEFAULT_MARKS
+]
+
+
+async def _freeze(meeting_id: str, sheet: dict) -> None:
+    await _exec(
+        "UPDATE club_meetings SET sheet = CAST(:sheet AS jsonb) WHERE id = :id",
+        sheet=json.dumps(sheet), id=uuid.UUID(meeting_id),
+    )
+
+
+async def _row(meeting_id: str, membership_id: str, *, status="PRESENT", marks=(), points=0,
+               unit_id: str | None = None, by: dict | None = None) -> None:
+    """A sheet row written directly, as the new save will leave it."""
+    await _exec(
+        "INSERT INTO club_attendance (meeting_id, membership_id, status, marks, points,"
+        " unit_id, recorded_by_id) VALUES (:m, :member, :status, CAST(:marks AS jsonb), :points,"
+        " :unit, :by)",
+        m=uuid.UUID(meeting_id), member=uuid.UUID(membership_id), status=status,
+        marks=json.dumps(list(marks)), points=points,
+        unit=uuid.UUID(unit_id) if unit_id else None,
+        by=uuid.UUID(by["id"]) if by else None,
+    )
+
+
+async def _detail(client, world, meeting_id: str, actor: str = "director") -> dict:
+    read = await client.get(
+        _url(world, f"/meetings/{meeting_id}"), headers=world[actor]["headers"]
+    )
+    assert read.status_code == 200, (actor, read.text)
+    return read.json()
+
+
+def _attendees(detail: dict) -> dict[str, dict]:
+    return {row["membership_id"]: row for row in detail["attendees"]}
+
+
+async def test_detail_carries_the_sheet(client, world, default_sheet):
+    meeting = (await _meeting(client, world)).json()
+    assert meeting["programme"] == []
+    detail = await _detail(client, world, meeting["id"])
+    assert detail["sheet"] == {
+        "points_enabled": True, "punctuality_points": 2, "attendance_points": 5,
+        "marks": MEETING_MARKS, "frozen": False, "legacy": False,
+    }
+    assert detail["programme"] == [] and detail["plans"] == [] and detail["unit_points"] == []
+
+    await _freeze(meeting["id"], LEGACY_SHEET)
+    sheet = (await _detail(client, world, meeting["id"]))["sheet"]
+    assert (sheet["frozen"], sheet["legacy"], sheet["marks"]) == (True, True, [])
+
+    await _freeze(meeting["id"], freeze({**default_settings(False), "punctuality_points": 3}))
+    saved = await _put_settings(client, world, "director", _body(punctuality=2))
+    assert saved.status_code == 200, saved.text
+    sheet = (await _detail(client, world, meeting["id"]))["sheet"]
+    assert sheet["punctuality_points"] == 3
+    assert (sheet["frozen"], sheet["legacy"]) == (True, False)
+
+
+async def test_detail_rows_carry_marks_points_and_who(client, world):
+    meeting = (await _meeting(client, world)).json()
+    await _row(
+        meeting["id"], world["student"]["membership_id"], marks=["uniforme", "biblia"], points=6,
+        unit_id=world["u1"], by=world["secretary"],
+    )
+    rows = _attendees(await _detail(client, world, meeting["id"]))
+
+    scored = rows[world["student"]["membership_id"]]
+    assert (scored["status"], scored["marks"], scored["points"]) == (
+        "PRESENT", ["uniforme", "biblia"], 6
+    )
+    secretary = await fetch_one(
+        "SELECT name FROM users WHERE id = :id", id=uuid.UUID(world["secretary"]["id"])
+    )
+    assert scored["recorded_by_name"] == secretary["name"]
+    assert scored["recorded_at"] is not None
+
+    blank = rows[world["mate"]["membership_id"]]
+    assert (blank["status"], blank["marks"], blank["points"]) == (None, [], 0)
+    assert blank["recorded_by_name"] is None and blank["recorded_at"] is None
+    assert blank["unit"]["id"] == world["u2"]
+
+
+async def test_a_past_meeting_keeps_the_unit_of_the_day(client, world):
+    meeting = (await _meeting(client, world)).json()
+    member = world["student"]["membership_id"]
+    await _row(meeting["id"], member, points=6, unit_id=world["u1"])
+    move = "UPDATE club_memberships SET unit_id = :unit WHERE id = :id"
+    await _exec(move, unit=uuid.UUID(world["u2"]), id=uuid.UUID(member))
+    try:
+        detail = await _detail(client, world, meeting["id"])
+        assert _attendees(detail)[member]["unit"]["id"] == world["u1"]
+        (unit,) = detail["unit_points"]
+        assert (unit["unit_id"], unit["points"]) == (world["u1"], 11)
+        assert unit["name"] == _attendees(detail)[member]["unit"]["name"]
+    finally:
+        await _exec(move, unit=uuid.UUID(world["u1"]), id=uuid.UUID(member))
+
+    # Every row counts, whoever reads; rows without a unit are grouped under null.
+    await _row(meeting["id"], world["mate"]["membership_id"], status="LATE", points=2,
+               unit_id=world["u2"])
+    await _row(meeting["id"], world["secretary"]["membership_id"], status="ABSENT")
+    detail = await _detail(client, world, meeting["id"], "counselor")
+    assert {row["unit_id"]: row["points"] for row in detail["unit_points"]} == {
+        world["u1"]: 11, world["u2"]: 7, None: 0
+    }
+    last = detail["unit_points"][-1]
+    assert (last["unit_id"], last["name"]) == (None, None)
+
+
+async def test_unit_points_hidden_without_points(client, world):
+    meeting = (await _meeting(client, world)).json()
+    await _freeze(meeting["id"], freeze({**default_settings(False), "points_enabled": False}))
+    await _row(meeting["id"], world["student"]["membership_id"], unit_id=world["u1"])
+    detail = await _detail(client, world, meeting["id"])
+    assert detail["sheet"]["points_enabled"] is False
+    assert detail["unit_points"] == []
+
+
+async def test_inactive_rows_are_read_only_and_only_for_managers(client, world):
+    meeting = (await _meeting(client, world)).json()
+    member = world["student"]["membership_id"]
+    await _row(meeting["id"], member, unit_id=world["u1"])
+    status = "UPDATE club_memberships SET status = :status WHERE id = :id"
+    await _exec(status, status="ENDED", id=uuid.UUID(member))
+    try:
+        for actor in ("director", "secretary"):
+            row = _attendees(await _detail(client, world, meeting["id"], actor))[member]
+            assert (row["status"], row["editable"]) == ("PRESENT", False), actor
+        for actor in ("counselor", "instructor"):
+            assert member not in _attendees(await _detail(client, world, meeting["id"], actor))
+        # Without a row, someone who left is on nobody's list.
+        other = (await _meeting(client, world)).json()
+        assert member not in _attendees(await _detail(client, world, other["id"]))
+    finally:
+        await _exec(status, status="ACTIVE", id=uuid.UUID(member))
+
+
+async def test_editable_follows_the_saving_rules(client, world):
+    meeting = (await _meeting(client, world)).json()
+
+    async def editable(actor: str) -> dict[str, bool]:
+        detail = await _detail(client, world, meeting["id"], actor)
+        return {key: row["editable"] for key, row in _attendees(detail).items()}
+
+    director = await editable("director")
+    own = world["director"]["membership_id"]
+    assert director.pop(own) is False
+    assert director and all(director.values())
+
+    counselor = await editable("counselor")
+    assert counselor[world["student"]["membership_id"]] is True
+    assert counselor[world["minor"]["membership_id"]] is True
+    assert all(counselor.values())
+
+    for actor in ("instructor", "admin"):
+        seen = await editable(actor)
+        assert seen and not any(seen.values()), actor
+
+
+async def test_detail_adds_no_query_per_row(client, factory):
+    # A club of its own: thirty more members must not show up in the other tests.
+    club = await factory.org("club-np", "club", await factory.org("assoc-np", "association"))
+    director = await factory.user("np-director", "CLUB_DIRECTOR", club["id"])
+    await _membership(director, club, role="CLUB_DIRECTOR")
+    local = {"club": club, "director": director}
+    meeting = (await _meeting(client, local)).json()
+
+    async def add(first: int, last: int) -> None:
+        for index in range(first, last):
+            member = await factory.user(f"np-{index}", "STUDENT", club["id"])
+            unit = await _unit(club, factory.name(f"np-unit-{index}"))
+            await _membership(member, club, unit_id=unit)
+            await _row(meeting["id"], member["membership_id"], points=2, unit_id=unit, by=member)
+
+    async def statements() -> int:
+        seen = []
+
+        def count(conn, cursor, statement, parameters, context, executemany):
+            seen.append(statement)
+
+        event.listen(engine.sync_engine, "before_cursor_execute", count)
+        try:
+            await _detail(client, local, meeting["id"])
+        finally:
+            event.remove(engine.sync_engine, "before_cursor_execute", count)
+        return len(seen)
+
+    await add(0, 3)
+    few = await statements()
+    await add(3, 30)
+    detail = await _detail(client, local, meeting["id"])
+    assert len(detail["unit_points"]) == 30 and len(detail["attendees"]) == 31
+    assert await statements() == few

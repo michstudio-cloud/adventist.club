@@ -102,6 +102,11 @@ class MeetingCounts(BaseModel):
     justified: int = 0
 
 
+class ProgrammeLine(BaseModel):
+    time: str | None = None
+    title: str
+
+
 class MeetingOut(BaseModel):
     id: str
     club_id: str
@@ -111,6 +116,45 @@ class MeetingOut(BaseModel):
     notes: str | None = None
     created_at: datetime
     counts: MeetingCounts
+    programme: list[ProgrammeLine] = []
+
+
+class MeetingSheetMark(BaseModel):
+    key: str
+    label: str
+    points: int
+    requires_attendance: bool
+
+
+class MeetingSheet(BaseModel):
+    """The sheet of one meeting: its frozen copy, or the club's settings in force until the
+    first save freezes them."""
+
+    points_enabled: bool
+    punctuality_points: int
+    attendance_points: int
+    marks: list[MeetingSheetMark]
+    frozen: bool
+    legacy: bool
+
+
+class UnitPoints(BaseModel):
+    """`unit_id` and `name` are null for the rows without a unit."""
+
+    unit_id: str | None = None
+    name: str | None = None
+    points: int
+
+
+class UnitPlanOut(BaseModel):
+    unit_id: str
+    program_id: str
+    program_name: str
+    requirement_id: str | None = None
+    requirement_label: str | None = None
+    note: str | None = None
+    signed: int
+    members: int
 
 
 class MeetingAttendee(BaseModel):
@@ -119,10 +163,20 @@ class MeetingAttendee(BaseModel):
     name: str
     unit: UnitRef | None = None
     status: AttendanceStatus | None = None
+    marks: list[str] = []
+    # On top of the points for attending.
+    points: int = 0
+    recorded_by_name: str | None = None
+    recorded_at: datetime | None = None
+    # Whether whoever asks may save this member's entry.
+    editable: bool
 
 
 class MeetingDetail(MeetingOut):
     attendees: list[MeetingAttendee]
+    sheet: MeetingSheet
+    unit_points: list[UnitPoints]
+    plans: list[UnitPlanOut] = []
 
 
 class AttendanceEntry(BaseModel):
@@ -206,11 +260,7 @@ class ServiceHoursSummary(BaseModel):
 # ----------------------------------------------------------------------------
 # Meeting sheet settings (the limits live in app/services/meeting_sheet.py)
 # ----------------------------------------------------------------------------
-class SheetMark(BaseModel):
-    key: str
-    label: str
-    points: int
-    requires_attendance: bool
+class SheetMark(MeetingSheetMark):
     enabled: bool
     reserved: bool
 

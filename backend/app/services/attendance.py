@@ -14,12 +14,21 @@ import uuid
 from datetime import date, timedelta
 
 from fastapi import HTTPException, Request, status
-from sqlalchemy import delete, func, select
+from sqlalchemy import and_, delete, func, or_, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
-from app.models import ActivityLog, ClubAttendance, ClubMeeting, ClubMembership, Organization, User
+from app.models import (
+    ActivityLog,
+    ClubAttendance,
+    ClubMeeting,
+    ClubMembership,
+    ClubUnit,
+    Organization,
+    User,
+)
 from app.people import is_minor_user
 from app.rbac import can_manage_members, can_record_attendance, may_handle_minors
 from app.schemas.secretaria import (
@@ -30,12 +39,14 @@ from app.schemas.secretaria import (
     MeetingCounts,
     MeetingDetail,
     MeetingOut,
+    MeetingSheet,
+    UnitPoints,
 )
 from app.security import COUNSELOR, utcnow
 from app.services import units as unit_service
 from app.services import xp
 from app.services.audit import record_audit
-from app.services.meeting_sheet import ATTENDED, row_points
+from app.services.meeting_sheet import ATTENDED, freeze, row_points, settings_of
 
 MEETING = "CLUB_MEETING"
 ATTENDANCE, APPROVED = "ATTENDANCE", "APPROVED"
@@ -158,6 +169,7 @@ def as_out(meeting: ClubMeeting, counts: MeetingCounts) -> MeetingOut:
         notes=meeting.notes,
         created_at=meeting.created_at,
         counts=counts,
+        programme=meeting.programme,
     )
 
 
@@ -188,6 +200,8 @@ async def create_meeting(
         kind=kind,
         title=title,
         notes=notes,
+        # Set here: a server default would need a reload before `as_out` could read it.
+        programme=[],
         created_by_id=actor.id,
         created_at=utcnow(),
     )
@@ -243,35 +257,121 @@ async def _active_members(
     return [(m, u) for m, u in rows if not (hide_minors and is_minor_user(u))]
 
 
+async def sheet_of(
+    db: AsyncSession, club: Organization, meeting: ClubMeeting
+) -> tuple[dict, bool]:
+    """-> (the meeting's frozen sheet, True), or (what would be frozen today, False)."""
+    if meeting.sheet is not None:
+        return meeting.sheet, True
+    club_settings, _ = await settings_of(db, club)
+    return freeze(club_settings), False
+
+
+async def _unit_points(
+    db: AsyncSession, meeting: ClubMeeting, unit_rows: dict[uuid.UUID, ClubUnit]
+) -> list[UnitPoints]:
+    """Over every row of the meeting, whoever reads, by the unit of the day."""
+    attended = func.count().filter(ClubAttendance.status.in_(ATTENDED))
+    stmt = (
+        select(
+            ClubAttendance.unit_id,
+            xp.XP_ATTENDANCE * attended + func.sum(ClubAttendance.points),
+        )
+        .where(ClubAttendance.meeting_id == meeting.id)
+        .group_by(ClubAttendance.unit_id)
+    )
+    totals = [
+        UnitPoints(
+            unit_id=str(unit_id) if unit_id else None,
+            name=unit_rows[unit_id].name if unit_id else None,
+            points=int(points),
+        )
+        for unit_id, points in (await db.execute(stmt)).all()
+    ]
+    # By name, the rows without a unit last.
+    return sorted(totals, key=lambda row: (row.name is None, row.name or ""))
+
+
 async def meeting_detail(
     db: AsyncSession, actor: User, club: Organization, meeting: ClubMeeting
 ) -> MeetingDetail:
-    """Every ACTIVE member the caller may read, with their status on this meeting's list."""
+    """Every ACTIVE member the caller may read, with their row on this meeting's sheet. Whoever
+    manages members also reads the rows of those who are no longer active."""
     units, hide_minors = await reading_scope(db, actor, club)
-    members = await _active_members(db, club, units, hide_minors)
-    statuses = dict(
-        (
-            await db.execute(
-                select(ClubAttendance.membership_id, ClubAttendance.status).where(
-                    ClubAttendance.meeting_id == meeting.id
-                )
-            )
-        ).all()
+    manages = await can_manage_members(db, actor, club)
+    # Reading is wider than recording: someone who records nothing here edits no row.
+    records, scope = True, None
+    try:
+        scope = await recording_scope(db, actor, club)
+    except HTTPException as error:
+        if error.status_code != status.HTTP_403_FORBIDDEN:
+            raise
+        records = False
+
+    # Columns, not the ORM row: a save in this same session must be seen.
+    recorder = aliased(User)
+    listed = ClubMembership.status == "ACTIVE"
+    if manages:
+        listed = or_(listed, ClubAttendance.meeting_id.is_not(None))
+    stmt = (
+        select(
+            ClubMembership,
+            User,
+            ClubAttendance.status,
+            ClubAttendance.marks,
+            ClubAttendance.points,
+            ClubAttendance.unit_id,
+            ClubAttendance.recorded_at,
+            recorder.name.label("recorded_by_name"),
+        )
+        .join(User, User.id == ClubMembership.user_id)
+        .outerjoin(
+            ClubAttendance,
+            and_(
+                ClubAttendance.membership_id == ClubMembership.id,
+                ClubAttendance.meeting_id == meeting.id,
+            ),
+        )
+        .outerjoin(recorder, recorder.id == ClubAttendance.recorded_by_id)
+        .where(ClubMembership.club_id == club.id, listed)
+        .order_by(User.name, User.id)
     )
+    if units is not None:
+        stmt = stmt.where(ClubMembership.unit_id.in_(units))
+    rows = [
+        row for row in (await db.execute(stmt)).all()
+        if not (hide_minors and is_minor_user(row.User))
+    ]
+
     unit_rows = await unit_service.units_by_id(db, club.id)
     counts = (await counts_by_meeting(db, [meeting.id]))[meeting.id]
-    return MeetingDetail(
-        **as_out(meeting, counts).model_dump(),
-        attendees=[
+    sheet, frozen = await sheet_of(db, club, meeting)
+    attendees = []
+    for row in rows:
+        membership, member = row.ClubMembership, row.User
+        # A row keeps the unit of the day; without one, the member's unit today.
+        unit_id = membership.unit_id if row.status is None else row.unit_id
+        attendees.append(
             MeetingAttendee(
                 membership_id=str(membership.id),
                 user_id=str(member.id),
                 name=member.name,
-                unit=unit_service.unit_ref(unit_rows.get(membership.unit_id)),
-                status=statuses.get(membership.id),
+                unit=unit_service.unit_ref(unit_rows.get(unit_id)),
+                status=row.status,
+                marks=row.marks or [],
+                points=row.points or 0,
+                recorded_by_name=row.recorded_by_name,
+                recorded_at=row.recorded_at,
+                editable=records and entry_refusal(actor, scope, membership, member) is None,
             )
-            for membership, member in members
-        ],
+        )
+    return MeetingDetail(
+        **as_out(meeting, counts).model_dump(),
+        attendees=attendees,
+        sheet=MeetingSheet(**sheet, attendance_points=xp.XP_ATTENDANCE, frozen=frozen),
+        unit_points=(
+            await _unit_points(db, meeting, unit_rows) if sheet["points_enabled"] else []
+        ),
     )
 
 
