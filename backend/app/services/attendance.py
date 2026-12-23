@@ -67,11 +67,13 @@ MEETING = "CLUB_MEETING"
 ATTENDANCE, APPROVED = "ATTENDANCE", "APPROVED"
 ROSTER_WINDOW_DAYS = 90
 SUMMARY_DEFAULT_DAYS = 90
+MAX_DAYS_AHEAD = 180
 
 FORBIDDEN = "No tienes permiso para pasar lista en este club"
 MEETING_NOT_FOUND = "Reunión no encontrada en este club"
 DUPLICATE_MEETING = "Ya existe una reunión con esa fecha, tipo y título"
 FUTURE_MEETING = "No se pasa lista de una reunión futura"
+MEETING_TOO_FAR = "meeting_too_far"
 OUTSIDE_UNIT = "Sólo puedes pasar lista de los miembros de tu unidad"
 OWN_ENTRY = "Nadie pasa lista de sí mismo: otra persona del club marca tu asistencia"
 NOT_ACTIVE = "Sólo se pasa lista de miembros activos del club"
@@ -188,6 +190,35 @@ def as_out(meeting: ClubMeeting, counts: MeetingCounts) -> MeetingOut:
     )
 
 
+async def _title_taken(
+    db: AsyncSession,
+    club_id: uuid.UUID,
+    held_on: date,
+    kind: str,
+    title: str | None,
+    but: uuid.UUID | None = None,
+) -> bool:
+    """Whether another meeting of the club has that day, kind and title (in any case)."""
+    stmt = select(ClubMeeting.id).where(
+        ClubMeeting.club_id == club_id,
+        ClubMeeting.held_on == held_on,
+        ClubMeeting.kind == kind,
+        func.lower(func.coalesce(ClubMeeting.title, "")) == (title or "").lower(),
+    )
+    if but is not None:
+        stmt = stmt.where(ClubMeeting.id != but)
+    return (await db.execute(stmt.limit(1))).scalar_one_or_none() is not None
+
+
+async def _flush_meeting(db: AsyncSession) -> None:
+    try:
+        await db.flush()
+    except IntegrityError:
+        # Two people writing the same meeting at once: the unique index answers.
+        await db.rollback()
+        raise HTTPException(status.HTTP_409_CONFLICT, DUPLICATE_MEETING)
+
+
 async def create_meeting(
     db: AsyncSession,
     *,
@@ -197,16 +228,13 @@ async def create_meeting(
     kind: str,
     title: str | None,
     notes: str | None,
+    programme: list[dict],
     request: Request | None = None,
 ) -> ClubMeeting:
     await recording_scope(db, actor, club)
-    duplicate = select(ClubMeeting.id).where(
-        ClubMeeting.club_id == club.id,
-        ClubMeeting.held_on == held_on,
-        ClubMeeting.kind == kind,
-        func.lower(func.coalesce(ClubMeeting.title, "")) == (title or "").lower(),
-    )
-    if (await db.execute(duplicate.limit(1))).scalar_one_or_none() is not None:
+    if held_on > _today() + timedelta(days=MAX_DAYS_AHEAD):
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, MEETING_TOO_FAR)
+    if await _title_taken(db, club.id, held_on, kind, title):
         raise HTTPException(status.HTTP_409_CONFLICT, DUPLICATE_MEETING)
     meeting = ClubMeeting(
         id=uuid.uuid4(),
@@ -215,8 +243,7 @@ async def create_meeting(
         kind=kind,
         title=title,
         notes=notes,
-        # Set here: a server default would need a reload before `as_out` could read it.
-        programme=[],
+        programme=programme,
         created_by_id=actor.id,
         created_at=utcnow(),
     )
@@ -232,12 +259,40 @@ async def create_meeting(
                   "title": title},
         request=request,
     )
-    try:
-        await db.flush()
-    except IntegrityError:
-        # Two people creating the same meeting at once: the unique index answers.
-        await db.rollback()
+    await _flush_meeting(db)
+    return meeting
+
+
+async def update_meeting(
+    db: AsyncSession,
+    *,
+    club: Organization,
+    meeting: ClubMeeting,
+    actor: User,
+    changes: dict,
+    request: Request | None = None,
+) -> ClubMeeting:
+    """`title`, `notes` and `programme`, whatever the date of the meeting. For whoever records
+    the whole club (director and secretary), not a counselor."""
+    if await recording_scope(db, actor, club) is not None:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, FORBIDDEN)
+    if "title" in changes and await _title_taken(
+        db, club.id, meeting.held_on, meeting.kind, changes["title"], but=meeting.id
+    ):
         raise HTTPException(status.HTTP_409_CONFLICT, DUPLICATE_MEETING)
+    for field, value in changes.items():
+        setattr(meeting, field, value)
+    record_audit(
+        db,
+        action="MEETING_UPDATE",
+        entity_type=MEETING,
+        entity_id=meeting.id,
+        actor=actor,
+        metadata={"club_id": str(club.id), "held_on": meeting.held_on.isoformat(),
+                  "fields": sorted(changes), "title": meeting.title},
+        request=request,
+    )
+    await _flush_meeting(db)
     return meeting
 
 
@@ -312,6 +367,8 @@ async def meeting_detail(
 ) -> MeetingDetail:
     """Every ACTIVE member the caller may read, with their row on this meeting's sheet. Whoever
     manages members also reads the rows of those who are no longer active."""
+    from app.services import meeting_plans  # it imports this module
+
     units, hide_minors = await reading_scope(db, actor, club)
     manages = await can_manage_members(db, actor, club)
     # Reading is wider than recording: someone who records nothing here edits no row.
@@ -389,6 +446,7 @@ async def meeting_detail(
         unit_points=(
             await _unit_points(db, meeting, unit_rows) if sheet["points_enabled"] else []
         ),
+        plans=await meeting_plans.plans_of(db, club, meeting),
     )
 
 

@@ -32,6 +32,7 @@ from app.schemas.secretaria import (
     MeetingCreate,
     MeetingDetail,
     MeetingOut,
+    MeetingUpdate,
     OfficerCreate,
     OfficerOut,
     OfficerUpdate,
@@ -41,10 +42,13 @@ from app.schemas.secretaria import (
     SheetSettingsOut,
     SheetSettingsUpdate,
     SheetUpdate,
+    UnitPlanIn,
+    UnitPlanOut,
 )
 from app.security import utcnow
 from app.services import attendance as attendance_service
 from app.services import club_score
+from app.services import meeting_plans
 from app.services import meeting_sheet
 from app.services import memberships as membership_service
 from app.services import ministries as ministry_service
@@ -188,6 +192,7 @@ async def create_meeting(
         kind=payload.kind,
         title=payload.title,
         notes=payload.notes,
+        programme=[line.model_dump() for line in payload.programme],
         request=request,
     )
     await db.commit()
@@ -218,6 +223,76 @@ async def get_meeting(
     club = await _club_for_reader(db, current_user, club_id)
     meeting = await attendance_service.get_meeting(db, club, meeting_id)
     return await attendance_service.meeting_detail(db, current_user, club, meeting)
+
+
+@router.patch("/{club_id}/meetings/{meeting_id}", response_model=MeetingOut)
+async def update_meeting(
+    club_id: uuid.UUID,
+    meeting_id: uuid.UUID,
+    payload: MeetingUpdate,
+    request: Request,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Any of `title`, `notes` and `programme`, for the director and the secretary."""
+    club = await membership_service.get_club(db, club_id)
+    await attendance_service.recording_scope(db, current_user, club)
+    meeting = await attendance_service.get_meeting(db, club, meeting_id)
+    changes = payload.model_dump(exclude_unset=True)
+    if not changes:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "No hay nada que actualizar")
+    await attendance_service.update_meeting(
+        db, club=club, meeting=meeting, actor=current_user, changes=changes, request=request
+    )
+    await db.commit()
+    counts = await attendance_service.counts_by_meeting(db, [meeting.id])
+    return attendance_service.as_out(meeting, counts[meeting.id])
+
+
+@router.put(
+    "/{club_id}/meetings/{meeting_id}/units/{unit_id}/plan", response_model=UnitPlanOut
+)
+async def set_unit_plan(
+    club_id: uuid.UUID,
+    meeting_id: uuid.UUID,
+    unit_id: uuid.UUID,
+    payload: UnitPlanIn,
+    request: Request,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """What the unit works on in that meeting: the director, the secretary or its counselor."""
+    club = await membership_service.get_club(db, club_id)
+    await attendance_service.recording_scope(db, current_user, club)
+    meeting = await attendance_service.get_meeting(db, club, meeting_id)
+    plan = await meeting_plans.set_plan(
+        db, club=club, meeting=meeting, unit_id=unit_id, actor=current_user, payload=payload,
+        request=request,
+    )
+    await db.commit()
+    return plan
+
+
+@router.delete(
+    "/{club_id}/meetings/{meeting_id}/units/{unit_id}/plan",
+    status_code=status.HTTP_204_NO_CONTENT,
+)
+async def clear_unit_plan(
+    club_id: uuid.UUID,
+    meeting_id: uuid.UUID,
+    unit_id: uuid.UUID,
+    request: Request,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Idempotent: 204 also without a plan."""
+    club = await membership_service.get_club(db, club_id)
+    await attendance_service.recording_scope(db, current_user, club)
+    meeting = await attendance_service.get_meeting(db, club, meeting_id)
+    await meeting_plans.clear_plan(
+        db, club=club, meeting=meeting, unit_id=unit_id, actor=current_user, request=request
+    )
+    await db.commit()
 
 
 @router.put("/{club_id}/meetings/{meeting_id}/attendance", response_model=MeetingDetail)

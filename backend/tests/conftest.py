@@ -272,6 +272,15 @@ class Factory:
             # ask for it, so the delete runs until nothing is left.
             if await db.scalar(text("SELECT to_regclass('public.programs')")):
                 programs = "SELECT id FROM programs WHERE name LIKE :like OR slug LIKE :like"
+                # A unit's plan for a meeting holds its program without cascade.
+                if await db.scalar(text("SELECT to_regclass('public.club_meeting_unit_plans')")):
+                    await db.execute(
+                        text(
+                            "DELETE FROM club_meeting_unit_plans"
+                            f" WHERE program_id IN ({programs})"
+                        ),
+                        params,
+                    )
                 for _ in range(5):
                     deleted = await db.execute(
                         text(

@@ -21,6 +21,7 @@ MeetingKind = Literal["REUNION", "CAMPAMENTO", "SERVICIO", "OTRO"]
 AttendanceStatus = Literal["PRESENT", "LATE", "ABSENT", "JUSTIFIED"]
 MAX_ENTRIES = 500
 MAX_MARKS = 6
+MAX_PROGRAMME_LINES = 20
 
 CUSTOM_TITLE_RULE = "custom_title sólo se usa con el cargo OTRO, que siempre lo necesita"
 
@@ -30,6 +31,11 @@ def _squeeze(value: str | None) -> str | None:
         return None
     value = " ".join(value.split())
     return value or None
+
+
+def _squeeze_text(value):
+    """`_squeeze` before validation: what is not text is left for the type to refuse."""
+    return _squeeze(value) if isinstance(value, str) else value
 
 
 # ----------------------------------------------------------------------------
@@ -85,15 +91,40 @@ class PublicOfficer(BaseModel):
 # ----------------------------------------------------------------------------
 # 2. Reuniones y asistencia
 # ----------------------------------------------------------------------------
+class ProgrammeLine(BaseModel):
+    """One line of a meeting's programme."""
+
+    time: str | None = Field(default=None, pattern=r"^([01][0-9]|2[0-3]):[0-5][0-9]$")
+    title: str = Field(min_length=1, max_length=80)
+
+    model_config = {"extra": "forbid"}
+
+    _clean = field_validator("title", mode="before")(_squeeze_text)
+
+
 class MeetingCreate(BaseModel):
     held_on: date
     kind: MeetingKind = "REUNION"
     title: str | None = Field(default=None, max_length=120)
     notes: str | None = Field(default=None, max_length=500)
+    programme: list[ProgrammeLine] = Field(default_factory=list, max_length=MAX_PROGRAMME_LINES)
 
     model_config = {"extra": "forbid"}
 
     _clean = field_validator("title", "notes", mode="before")(_squeeze)
+
+
+class MeetingUpdate(BaseModel):
+    """Only what comes changes. A null `title` or `notes` empties it; the programme is emptied
+    with an empty list."""
+
+    title: str | None = Field(default=None, max_length=120)
+    notes: str | None = Field(default=None, max_length=500)
+    programme: list[ProgrammeLine] = Field(default_factory=list, max_length=MAX_PROGRAMME_LINES)
+
+    model_config = {"extra": "forbid"}
+
+    _clean = field_validator("title", "notes", mode="before")(_squeeze_text)
 
 
 class MeetingCounts(BaseModel):
@@ -101,11 +132,6 @@ class MeetingCounts(BaseModel):
     late: int = 0
     absent: int = 0
     justified: int = 0
-
-
-class ProgrammeLine(BaseModel):
-    time: str | None = None
-    title: str
 
 
 class MeetingOut(BaseModel):
@@ -145,6 +171,18 @@ class UnitPoints(BaseModel):
     unit_id: str | None = None
     name: str | None = None
     points: int
+
+
+class UnitPlanIn(BaseModel):
+    """What one unit works on in one meeting: a class, maybe one of its requirements."""
+
+    program_id: uuid_module.UUID
+    requirement_id: uuid_module.UUID | None = None
+    note: str | None = Field(default=None, max_length=120)
+
+    model_config = {"extra": "forbid"}
+
+    _clean = field_validator("note", mode="before")(_squeeze_text)
 
 
 class UnitPlanOut(BaseModel):
@@ -345,10 +383,7 @@ class SheetMarkIn(BaseModel):
 
     model_config = {"extra": "forbid"}
 
-    @field_validator("label", mode="before")
-    @classmethod
-    def _clean_label(cls, value):
-        return _squeeze(value) if isinstance(value, str) else value
+    _clean = field_validator("label", mode="before")(_squeeze_text)
 
 
 class SheetSettingsUpdate(BaseModel):

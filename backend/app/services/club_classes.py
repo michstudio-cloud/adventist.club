@@ -116,7 +116,7 @@ _HAS_GUARDIAN = exists().where(Guardianship.child_id == User.id).correlate(User)
 # ----------------------------------------------------------------------------
 # Lookups
 # ----------------------------------------------------------------------------
-async def _program(db: AsyncSession, program_id: uuid.UUID) -> Program:
+async def club_program(db: AsyncSession, program_id: uuid.UUID) -> Program:
     """A program the club may work with. A DRAFT does not exist for a club (404); an
     ARCHIVED one still serves the members enrolled before it was archived."""
     program = await db.get(Program, program_id)
@@ -344,7 +344,7 @@ async def matrix(
         if units is None:
             await unit_service.get_unit(db, club, unit_id)
         units = [unit_id]
-    program = await _program(db, program_id)
+    program = await club_program(db, program_id)
 
     sections: dict[uuid.UUID, MatrixSection] = {}
     requirement_rows = (
@@ -491,7 +491,7 @@ async def block_sign(
     led = await led_unit_ids(db, actor, club)
     if not may_sign_in_club(actor, club, led):
         raise HTTPException(status.HTTP_403_FORBIDDEN, SIGN_FORBIDDEN)
-    program = await _program(db, program_id)
+    program = await club_program(db, program_id)
 
     entries = list(dict.fromkeys((e.enrollment_id, e.requirement_id) for e in payload.entries))
     enrollment_ids = sorted({enrollment_id for enrollment_id, _ in entries})
@@ -602,7 +602,7 @@ async def invest(
     certificate, folio, hash and audit a single investiture gets."""
     if not can_invest_in_club(actor, club):
         raise HTTPException(status.HTTP_403_FORBIDDEN, INVEST_FORBIDDEN)
-    program = await _program(db, program_id)
+    program = await club_program(db, program_id)
     if program.issuer_level != ISSUER_CLUB:
         # D3: Master Guide, EMC, CMJA are invested by the Association, never by a club.
         raise HTTPException(status.HTTP_409_CONFLICT, PROGRAM_BY_ASSOCIATION)
