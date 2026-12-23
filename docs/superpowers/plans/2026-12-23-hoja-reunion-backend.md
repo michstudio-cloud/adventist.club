@@ -76,6 +76,7 @@ Lo que la app web da por cierto. Cambiar algo de aquí obliga a cambiar el plan 
 - Sin fila guardada, la respuesta son los valores de inicio y `is_default: true`. Un club cuyo ministerio principal es `adventurers` empieza con `points_enabled: false`.
 - `covered_categories`: categorías de puntos manuales que la hoja ya da (ver «Puntos manuales»). Vacía con `points_enabled: false`.
 - Cuerpo del `PUT`: `{"points_enabled", "punctuality_points", "marks": [{"key"?, "label", "points", "requires_attendance"?, "enabled"}]}`. La lista **es** el estado nuevo: una marca propia que no viene se quita; una sin `key` es nueva y el API le pone clave (`m-` + 8 hexadecimales). Las tres reservadas tienen que venir; su `requires_attendance` no se cambia (se ignora lo enviado). Respuesta: el mismo objeto de arriba.
+- Una marca nueva enviada sin `requires_attendance` queda con `true`. Una `key` repetida en el `PUT` es un 422 genérico de validación.
 - Errores 422, `detail`: `sheet_points_over_limit` (puntualidad + activas > 20), `sheet_too_many_marks`, `sheet_reserved_mark_missing`, `sheet_unknown_mark` (una `key` que no es reservada ni existe), `sheet_duplicate_label` (dos nombres iguales sin mirar mayúsculas).
 
 ### Reuniones
@@ -90,6 +91,8 @@ Lo que la app web da por cierto. Cambiar algo de aquí obliga a cambiar el plan 
 {"counts": {"present": 9, "late": 2, "absent": 1, "justified": 0},
  "programme": [{"time": "16:00", "title": "Apertura y formación"}, {"time": null, "title": "Clases"}]}
 ```
+
+`counts.late` viene siempre, también en 0.
 
 `GET /meetings/{meeting_id}` (`MeetingDetail`) gana:
 
@@ -119,10 +122,10 @@ Lo que la app web da por cierto. Cambiar algo de aquí obliga a cambiar el plan 
 - `sheet`: la copia congelada si la reunión ya la tiene (`frozen: true`); si no, la configuración vigente del club, que es la que se congelará al primer guardado. `marks` trae solo las activas. `legacy: true` = reunión anterior a esta función: sin marcas ni puntos de hoja.
 - `attendees[].points`: los puntos de la fila **además** de los 5 de asistir. 0 sin fila.
 - `attendees[].unit`: la unidad guardada en la fila si hay fila; si no, la actual del miembro.
-- `attendees[].editable`: si quien pregunta puede guardar a ese miembro.
+- `attendees[].editable`: si quien pregunta puede guardar a ese miembro. En una reunión posterior a mañana es `false` en todas las filas.
 - Para quien gestiona miembros (`can_manage_members`), `attendees` incluye también las filas de quienes ya no están activos, con `editable: false`. Los demás no las reciben.
 - `unit_points`: por unidad guardada en la fila, `5 × asistió + points`. Lista vacía con `sheet.points_enabled: false`. `unit_id: null` agrupa las filas sin unidad.
-- `plans`: uno por unidad que lo tenga. `signed` = miembros activos de la unidad con ese requisito firmado; `members` = miembros activos de la unidad. Sin `requirement_id`, `signed` es 0.
+- `plans`: uno por unidad que lo tenga, **entre las unidades que quien pregunta puede leer** (un consejero: las suyas). `signed` = miembros activos de la unidad con ese requisito firmado; `members` = miembros activos de la unidad. Para quien no puede ver menores, `signed` y `members` no los cuentan. Sin `requirement_id`, `signed` es 0.
 
 ### Guardar la hoja
 
@@ -136,6 +139,8 @@ Lo que la app web da por cierto. Cambiar algo de aquí obliga a cambiar el plan 
 ```
 
 - `base`: lo que el cliente veía para ese miembro (`null` = no tenía fila). Sin la clave, la entrada se aplica sobre lo que haya.
+- `entries`, y `marks` en cada entrada, son claves obligatorias. Una marca repetida, más de 6 marcas o una clave desconocida son un 422 de toda la petición.
+- Con `entries: []` responde 200, no escribe nada y no congela la reunión.
 - Respuesta 200: `MeetingDetail` (como arriba) más
 
 ```json
@@ -149,7 +154,7 @@ Lo que la app web da por cierto. Cambiar algo de aquí obliga a cambiar el plan 
 - Fallan enteros: 403 (quien guarda no pasa lista en este club), 404 (reunión de otro club), 422 con el texto de hoy (reunión posterior a mañana), 422 de validación (más de 500 entradas, miembro repetido, estado desconocido).
 - Repetir el mismo envío no cambia nada: ni filas, ni puntos, ni auditoría.
 
-`PUT /meetings/{meeting_id}/attendance` (el de hoy) sigue igual y acepta `LATE`.
+`PUT /meetings/{meeting_id}/attendance` (el de hoy) sigue igual y acepta `LATE`. En una reunión cuya hoja ya está congelada, puntúa cada fila que escribe con las mismas reglas y el mismo tope semanal.
 
 ### Plan por unidad
 
@@ -159,11 +164,13 @@ Lo que la app web da por cierto. Cambiar algo de aquí obliga a cambiar el plan 
 
 ### Puntos manuales
 
-`POST /members/{membership_id}/xp` responde 409 `category_on_sheet` a un punto **positivo** de categoría `puntualidad` cuando la configuración vigente tiene `points_enabled` y `punctuality_points > 0`, y de categoría `uniforme` cuando además la marca `uniforme` está activa con `points > 0`. Los negativos entran como hoy.
+`POST /members/{membership_id}/xp` responde 409 `category_on_sheet` a un punto **positivo** de categoría `puntualidad` cuando la configuración vigente tiene `points_enabled` y `punctuality_points > 0`, y de categoría `uniforme` cuando la configuración vigente tiene `points_enabled` y la marca `uniforme` está activa con `points > 0`, sin importar la puntualidad. Las dos categorías son exactamente las de `covered_categories`. Los negativos entran como hoy.
 
 ### Sesión
 
 `POST /auth/login`, el registro y la verificación del segundo factor devuelven un `refresh_token` cuyo `exp` queda a 30 días para cuentas que no son de administración y a 7 para las de administración. La app lee `exp` del token para la duración de su cookie; ningún campo nuevo.
+
+`POST /auth/refresh` responde 401 (el mismo texto que un token inválido) cuando el token de renovación es más viejo que los días que se permiten hoy a la cuenta, y cuando la cuenta restableció su contraseña después de que empezara esa sesión. La app pide entonces iniciar sesión de nuevo.
 
 ## Review Focus
 

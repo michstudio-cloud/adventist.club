@@ -217,11 +217,11 @@ Nada es destructivo; cada paso se deshace desactivando código, no datos.
       `church` sigue aceptándose un ciclo), `POST /org-nodes/{id}/approve` admite cuerpo con la ubicación, y las
       respuestas de clubes añaden `zone` y `church`.
 
-## Marca blanca por club — etapa 1, backend implementado y probado en local, sin desplegar
+## Marca blanca por club — etapa 1, backend en producción
 
 Spec: `docs/superpowers/specs/2026-12-17-marca-blanca-club-design.md`. Cada club puede tener su propia marca y sus
-propios dominios. El código está en la rama `feat/marca-blanca`: **la 035 no se ha aplicado en producción y nada se
-ha desplegado**. Sin una marca creada, todo sigue como hasta hoy.
+propios dominios. La 035 **está aplicada en producción** y el código se fusionó en `main` (PR 19, 2026-12-22) y está
+desplegado. Sin una marca creada, todo sigue como hasta hoy.
 
 **Qué hay**
 
@@ -263,8 +263,8 @@ las invitaciones de cualquier organización podrían llevar a él.
 
 **Orden de despliegue**
 
-1. `backend/migrations/035_club_sites.sql` en la base (Neon), **antes** de desplegar el código. Aún no está aplicada.
-2. Desplegar el backend.
+1. `backend/migrations/035_club_sites.sql` en la base (Neon), **antes** de desplegar el código. Hecho.
+2. Desplegar el backend. Hecho.
 3. La web app, cuando tenga su parte.
 
 **Variables**
@@ -316,6 +316,91 @@ quien inicie sesión **allí**. Ninguna regla de los correos lo evita. Por eso:
 - [ ] Pasar de IDNA2003 a UTS-46, o rechazar el dominio cuando lo decodificado difiera de lo escrito (hoy
       `straße.de` queda registrado como `strasse.de` sin aviso).
 - [ ] Admitir terminaciones internacionales (`.рф`, `.xn--p1ai`), que hoy se rechazan.
+
+## Hoja completa de la reunión — backend implementado y probado en local, sin desplegar
+
+Spec: `docs/superpowers/specs/2026-12-22-hoja-reunion-design.md`. Plan y contrato con la app web:
+`docs/superpowers/plans/2026-12-23-hoja-reunion-backend.md`. Rama `feat/hoja-reunion`: **la 036 y la 037 no se han
+aplicado en producción y nada se ha desplegado**.
+
+**Qué hay**
+
+- Migración `036_meeting_sheet.sql`: estado `LATE`; marcas, puntos y unidad del día en `club_attendance`; copia de la
+  configuración y programa en `club_meetings`; tablas `club_sheet_settings` y `club_meeting_unit_plans`. Reescribe
+  filas una sola vez (ver su cabecera). Migración `037_sessions_valid_after.sql`: columna
+  `users.sessions_valid_after`.
+- Configuración de la hoja por club (`GET/PUT /clubs/{id}/sheet-settings`): puntos sí o no, puntualidad y hasta 6
+  marcas, con topes de 20 puntos por reunión y 50 por persona y semana. Se congela en cada reunión al primer guardado.
+- Guardado nuevo `PUT …/meetings/{mid}/sheet`: fusiona por miembro contra lo que el cliente veía, devuelve conflictos y
+  rechazos por entrada, y no borra a nadie por no venir. El `PUT …/attendance` anterior sigue, acepta `LATE` y ya no
+  borra las filas que quien guarda no podía enviar.
+- Los puntos de la hoja llegan al nivel personal, a la barra de buena conducta y a la puntuación del club; los puntos
+  manuales positivos que la hoja ya da se rechazan (409 `category_on_sheet`).
+- Detalle de la reunión con marcas, puntos, puntos por unidad y plan de cada unidad; programa de la reunión
+  (`PATCH …/meetings/{mid}`), reuniones hasta 180 días adelante y plan por unidad.
+- Sesión: 30 días para miembros y personal de club; administración sigue en 7.
+
+**Orden de publicación (obligatorio, `main` se despliega solo)**
+
+1. `backend/migrations/036_meeting_sheet.sql` y después `backend/migrations/037_sessions_valid_after.sql` en la base de
+   producción, **antes** de fusionar. Con el código nuevo sobre una base sin la 037 falla toda lectura de cuentas (la
+   API autenticada entera); sin la 036 fallan las reuniones.
+2. Aplicar la 036 a una hora en que la fecha UTC del servidor sea la misma que la fecha local de los clubes (en México,
+   antes de las 18:00): la 036 marca como «heredada» toda reunión con fecha anterior a `CURRENT_DATE`, y pasada la
+   medianoche UTC marcaría la reunión preparada para hoy que todavía no tiene lista.
+3. Fusionar y desplegar la API.
+4. Desplegar la app web poco después. Mientras la app anterior siga en uso, las listas que guarde quedan sin copia de
+   configuración y reciben sus puntos la primera vez que la hoja nueva las guarde (decisión 1 del plan).
+5. Nodos de evento: actualizarlos **después** de la nube, nunca antes (un nodo actualizado contra una nube sin
+   actualizar recibe 422 al subir cuentas). Un nodo en campo que use la sincronización manual necesita la 037 (se la
+   aplica su propia actualización); hasta entonces la exportación y la importación manuales se detienen con
+   `SchemaMismatch`, sin pérdida de datos. La 037 añade `users.sessions_valid_after`, que la lista `USER_COLUMNS` de
+   `nodo_egreso` ya incluye.
+6. Comprobar en el servicio de producción que `REFRESH_TOKEN_EXPIRE_DAYS` no está definida o vale 7: es la duración de
+   la sesión de las cuentas de administración.
+
+**Lo que se añadió sobre el diseño aprobado (decisiones tomadas al construir, para que el propietario las revise)**
+
+- Restablecer la contraseña cierra las sesiones anteriores (migración 037, `users.sessions_valid_after`;
+  `/auth/refresh` y la verificación del segundo factor rechazan lo anterior al restablecimiento). Motivo: la sesión
+  pasó de 7 a 30 días y antes nada cerraba una sesión abierta salvo desactivar la cuenta.
+- `/auth/refresh` rechaza un token más viejo que lo permitido hoy para esa cuenta: una cuenta que pasa a
+  administración no sigue renovando una sesión de más de 7 días.
+- Los planes por unidad del detalle siguen el alcance de quien lee: un consejero recibe solo los de sus unidades, y
+  quien no puede ver menores recibe los conteos sin ellos.
+- El guardado anterior (`PUT …/attendance`), sobre una reunión que ya tiene la copia congelada, puntúa cada fila que
+  escribe con las mismas reglas y el mismo tope semanal que el guardado nuevo.
+- Añadir o quitar una marca no toca el registro de asistencia: el registro solo se crea o se borra cuando cambia
+  «asistió». Así un cambio de marca no reabre un registro que alguien rechazó a mano.
+- Un envío sin entradas (`entries: []`) no congela la reunión.
+- El tope semanal de 50 es por persona en el club, no por membresía.
+- En una reunión posterior a mañana, ninguna fila es `editable`.
+
+**Anotado y fuera de este sprint**
+
+- [ ] Rechazar a mano el registro de horas de una reunión deja la hoja diciendo «presente».
+- [ ] Se puede registrar asistencia suelta, sin reunión.
+- [ ] El tope semanal de puntos manuales no cuenta los de la hoja.
+- [ ] Una fila que quedó recortada por el tope semanal no recupera puntos si después se baja otra reunión de esa
+      semana; hay que volver a cambiar la fila.
+- [ ] Una persona con filas de dos membresías en la **misma** reunión no se topa entre esas dos filas.
+- [ ] Las sentencias por fila del guardado corren con la reunión y la semana bloqueadas; con listas muy grandes
+      conviene agruparlas.
+- [ ] Los límites 24 / 10 / 10 de las marcas están escritos como literales en los esquemas y `MAX_MARK_POINTS` vive en
+      el servicio.
+- [ ] `update_settings` lee el «antes» sin bloqueo por club: dos guardados simultáneos de la configuración dejan el
+      último, con un «antes» de auditoría que puede ser viejo.
+- [ ] La caché de puntos personales se invalida antes del `commit` (patrón anterior a este trabajo).
+- [ ] `club_program` acepta clases de otro ministerio o archivadas para el plan por unidad; el selector del panel limita
+      la elección.
+- [ ] Ventana residual del restablecimiento: un inicio de sesión (o una verificación de segundo factor) que cae entre
+      el sello del restablecimiento y su `commit`, o en el mismo segundo, sobrevive. Cerrarla pide bloquear la fila o
+      llevar una versión de contraseña en el token.
+- [ ] Dos pruebas intermitentes ajenas a este trabajo:
+      `tests/test_nodo_api.py::test_incremental_then_final_and_idempotent_reuploads` y
+      `tests/test_event_history.py::test_coordination_sees_every_point_newest_first`.
+- [ ] La migración 036 no tiene prueba automática de la marca «heredada» ni del relleno de `unit_id` (se comprobaron
+      una vez a mano sobre filas reales, en una transacción revertida).
 
 ## Pendiente — backend
 

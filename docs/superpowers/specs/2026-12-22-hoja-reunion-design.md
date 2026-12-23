@@ -250,7 +250,8 @@ Reglas:
 
 El `PUT /attendance` anterior se queda para la versión vieja de la app, acepta LATE y recibe las
 dos correcciones de abajo. La app nueva ya no lo usa. **No pone marcas ni congela la
-configuración**: una fila que solo ha pasado por él tiene 0 puntos de hoja. Si cambia el estado de
+configuración**: una fila que solo ha pasado por él tiene 0 puntos de hoja (en una reunión con la
+copia ya congelada sí los recibe; ver «Cambios al construir (2026-12-23)»). Si cambia el estado de
 una fila que ya tenía marcas, recalcula sus puntos con la copia de la reunión (y quita las marcas
 que piden haber asistido si deja de haber asistido). Así nada cambia para ningún club hasta que
 se publica la app nueva.
@@ -422,3 +423,22 @@ de que la reunión existiera. Por eso importa poder crear reuniones con anticipa
 14. Sin señal desde el icono solo se promete en el dominio de un club y en `dash.adventist.club`,
     no en conquistadores.app.
 15. La puntuación de la temporada por unidad sigue usando la unidad actual del miembro.
+
+## Cambios al construir (2026-12-23)
+
+Se añadió sobre lo aprobado, para que el propietario lo revise:
+
+- Restablecer la contraseña cierra las sesiones anteriores (migración 037, `users.sessions_valid_after`;
+  `/auth/refresh` y la verificación del segundo factor rechazan lo anterior al restablecimiento). Motivo: la
+  sesión pasó de 7 a 30 días y antes nada cerraba una sesión abierta salvo desactivar la cuenta.
+- `/auth/refresh` rechaza un token más viejo que lo permitido hoy para esa cuenta: una cuenta que pasa a
+  administración no sigue renovando una sesión de más de 7 días.
+- Los planes por unidad del detalle siguen el alcance de quien lee: un consejero recibe solo los de sus
+  unidades, y quien no puede ver menores recibe los conteos sin ellos.
+- El guardado anterior (`PUT …/attendance`), sobre una reunión que ya tiene la copia congelada, puntúa cada
+  fila que escribe con las mismas reglas y el mismo tope semanal que el guardado nuevo.
+- Añadir o quitar una marca no toca el registro de asistencia: el registro solo se crea o se borra cuando
+  cambia «asistió». Así un cambio de marca no reabre un registro que alguien rechazó a mano.
+- Un envío sin entradas (`entries: []`) no congela la reunión.
+- El tope semanal de 50 es por persona en el club, no por membresía.
+- En una reunión posterior a mañana, ninguna fila es `editable`.
