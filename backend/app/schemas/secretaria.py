@@ -5,7 +5,7 @@ a birth date or a guardian: the roster's privacy rules (spec E §7) hold for eve
 """
 import uuid as uuid_module
 from datetime import date, datetime
-from typing import Literal
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
@@ -21,6 +21,8 @@ MeetingKind = Literal["REUNION", "CAMPAMENTO", "SERVICIO", "OTRO"]
 AttendanceStatus = Literal["PRESENT", "LATE", "ABSENT", "JUSTIFIED"]
 MAX_ENTRIES = 500
 MAX_MARKS = 6
+# The key of a mark, as a client sends it.
+MarkKey = Annotated[str, Field(max_length=40)]
 MAX_PROGRAMME_LINES = 20
 
 CUSTOM_TITLE_RULE = "custom_title sólo se usa con el cargo OTRO, que siempre lo necesita"
@@ -248,7 +250,7 @@ class SheetBase(BaseModel):
     """What one row of the sheet says: what the client was looking at, or what there is now."""
 
     status: AttendanceStatus
-    marks: list[str] = Field(max_length=MAX_MARKS)
+    marks: list[MarkKey] = Field(max_length=MAX_MARKS)
 
     model_config = {"extra": "forbid"}
 
@@ -259,7 +261,7 @@ class SheetEntry(BaseModel):
 
     membership_id: uuid_module.UUID
     status: AttendanceStatus
-    marks: list[str] = Field(max_length=MAX_MARKS)
+    marks: list[MarkKey] = Field(max_length=MAX_MARKS)
     base: SheetBase | None = None
 
     model_config = {"extra": "forbid"}

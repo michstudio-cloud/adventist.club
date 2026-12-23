@@ -989,6 +989,8 @@ async def test_whole_request_failures(client, world):
         [entry, _entry(world, "student", "LATE")],
         [_entry(world, "student", "PRESENT", "uniforme", "uniforme")],
         [_entry(world, "student", "PRESENT", *(f"m{i}" for i in range(7)))],
+        [_entry(world, "student", "PRESENT", "m" * 41)],
+        [_entry(world, "student", "PRESENT", base={"status": "LATE", "marks": ["m" * 41]})],
         [_entry(world, "student", "SLEEPING")],
         [{**entry, "points": 20}],
     ):
