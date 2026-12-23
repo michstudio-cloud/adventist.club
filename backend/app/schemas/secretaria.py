@@ -18,7 +18,7 @@ OfficerTitle = Literal[
 ]
 OTHER_TITLE = "OTRO"
 MeetingKind = Literal["REUNION", "CAMPAMENTO", "SERVICIO", "OTRO"]
-AttendanceStatus = Literal["PRESENT", "ABSENT", "JUSTIFIED"]
+AttendanceStatus = Literal["PRESENT", "LATE", "ABSENT", "JUSTIFIED"]
 MAX_ENTRIES = 500
 
 CUSTOM_TITLE_RULE = "custom_title sólo se usa con el cargo OTRO, que siempre lo necesita"
@@ -200,6 +200,66 @@ class ServiceHoursSummary(BaseModel):
     service_month: float
     members: list[ServiceHoursMember]
     units: list[ServiceHoursUnit]
+
+
+# ----------------------------------------------------------------------------
+# Meeting sheet settings (the limits live in app/services/meeting_sheet.py)
+# ----------------------------------------------------------------------------
+class SheetMark(BaseModel):
+    key: str
+    label: str
+    points: int
+    requires_attendance: bool
+    enabled: bool
+    reserved: bool
+
+
+class SheetMarkIn(BaseModel):
+    """Without `key` it is a new mark."""
+
+    key: str | None = None
+    label: str = Field(min_length=1, max_length=24)
+    points: int = Field(ge=0, le=10)
+    requires_attendance: bool | None = None
+    enabled: bool
+
+    model_config = {"extra": "forbid"}
+
+    @field_validator("label", mode="before")
+    @classmethod
+    def _clean_label(cls, value):
+        return _squeeze(value) if isinstance(value, str) else value
+
+
+class SheetSettingsUpdate(BaseModel):
+    """The whole configuration: `marks` IS the new list. Its size is checked by the service,
+    which answers with the code the web app reads."""
+
+    points_enabled: bool
+    punctuality_points: int = Field(ge=0, le=10)
+    marks: list[SheetMarkIn]
+
+    model_config = {"extra": "forbid"}
+
+    @model_validator(mode="after")
+    def _one_entry_per_mark(self):
+        keys = [mark.key for mark in self.marks if mark.key is not None]
+        if len(keys) != len(set(keys)):
+            raise ValueError("Cada marca aparece una sola vez en la lista")
+        return self
+
+
+class SheetSettingsOut(BaseModel):
+    points_enabled: bool
+    punctuality_points: int
+    marks: list[SheetMark]
+    attendance_points: int
+    max_marks: int
+    max_mark_points: int
+    max_meeting_points: int
+    weekly_cap: int
+    covered_categories: list[str]
+    is_default: bool
 
 
 # ----------------------------------------------------------------------------

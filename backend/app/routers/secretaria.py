@@ -37,10 +37,13 @@ from app.schemas.secretaria import (
     OfficerUpdate,
     PublicOfficer,
     ServiceHoursSummary,
+    SheetSettingsOut,
+    SheetSettingsUpdate,
 )
 from app.security import utcnow
 from app.services import attendance as attendance_service
 from app.services import club_score
+from app.services import meeting_sheet
 from app.services import memberships as membership_service
 from app.services import ministries as ministry_service
 from app.services import officers as officer_service
@@ -266,6 +269,38 @@ async def service_hours_summary(
     year so far, per member and per unit. Totals only; the same readers as the roster."""
     club = await _club_for_reader(db, current_user, club_id)
     return await service_hours.summary(db, current_user, club, month)
+
+
+# ----------------------------------------------------------------------------
+# Meeting sheet settings
+# ----------------------------------------------------------------------------
+@router.get("/{club_id}/sheet-settings", response_model=SheetSettingsOut)
+async def get_sheet_settings(
+    club_id: uuid.UUID,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    club = await _club_for_reader(db, current_user, club_id)
+    return meeting_sheet.as_out(*await meeting_sheet.settings_of(db, club))
+
+
+@router.put("/{club_id}/sheet-settings", response_model=SheetSettingsOut)
+async def update_sheet_settings(
+    club_id: uuid.UUID,
+    payload: SheetSettingsUpdate,
+    request: Request,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """For whoever records the whole club (director and secretary), not a counselor."""
+    club = await membership_service.get_club(db, club_id)
+    if await attendance_service.recording_scope(db, current_user, club) is not None:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, attendance_service.FORBIDDEN)
+    saved = await meeting_sheet.update_settings(
+        db, club=club, actor=current_user, payload=payload, request=request
+    )
+    await db.commit()
+    return meeting_sheet.as_out(saved, False)
 
 
 # ----------------------------------------------------------------------------
