@@ -241,6 +241,9 @@ async def update_meeting(
     changes = payload.model_dump(exclude_unset=True)
     if not changes:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "No hay nada que actualizar")
+    if "programme" in changes:
+        # Whole lines: `exclude_unset` would also drop a time that did not come.
+        changes["programme"] = [line.model_dump() for line in payload.programme]
     await attendance_service.update_meeting(
         db, club=club, meeting=meeting, actor=current_user, changes=changes, request=request
     )

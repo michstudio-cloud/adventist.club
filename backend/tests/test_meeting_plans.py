@@ -7,11 +7,13 @@ unit 2, two classes of the test's own, and another club with a unit of its own.
 import uuid
 from datetime import date, timedelta
 
+import pytest
 import pytest_asyncio
 from sqlalchemy import event, text
 
+from app.config import settings
 from app.db import SessionLocal, engine
-from tests.conftest import fetch_all, module_factory, requires_db
+from tests.conftest import fetch_all, fetch_one, module_factory, requires_db
 
 CLUBS = "/api/v1/clubs"
 TODAY = date.today()
@@ -186,6 +188,16 @@ async def _audit(action: str, meeting_id: str) -> list:
     )
 
 
+@pytest.fixture
+def enforce_verification(monkeypatch):
+    """Call it to turn leader verification on for the rest of the test: nobody in this world has
+    a letter, so only whoever manages members keeps reading minors."""
+    def turn_on() -> None:
+        monkeypatch.setattr(settings, "LEADER_VERIFICATION_ENFORCED_FROM", TODAY - timedelta(days=1))
+
+    return turn_on
+
+
 # ----------------------------------------------------------------------------
 # The programme
 # ----------------------------------------------------------------------------
@@ -257,6 +269,13 @@ async def test_patching_a_meeting(client, world):
     missing = await _patch(client, world, str(uuid.uuid4()), {"title": "Nobody"})
     assert missing.status_code == 404
 
+    # A line sent without time is stored like the ones of `POST`, with a null one.
+    untimed = await _patch(client, world, meeting["id"], {"programme": [{"title": "Cierre"}]})
+    assert untimed.status_code == 200, untimed.text
+    stored = await fetch_one(
+        "SELECT programme FROM club_meetings WHERE id = :m", m=uuid.UUID(meeting["id"]))
+    assert stored["programme"] == [{"time": None, "title": "Cierre"}]
+
     # Same day and kind: the title of another meeting is taken, whatever its case.
     other = await _meeting(client, world)
     clash = await _patch(client, world, other["id"], {"title": "INVESTIDURA"})
@@ -266,7 +285,7 @@ async def test_patching_a_meeting(client, world):
     assert same.status_code == 200, same.text
 
     trail = await _audit("MEETING_UPDATE", meeting["id"])
-    assert len(trail) == 3
+    assert len(trail) == 4
     assert trail[0]["metadata_json"]["fields"] == ["notes", "programme", "title"]
 
 
@@ -400,3 +419,72 @@ async def test_clearing_a_plan_is_idempotent(client, world):
         assert (await _clear_plan(client, world, meeting["id"], actor="counselor")).status_code == 204
     assert (await _detail(client, world, meeting["id"]))["plans"] == []
     assert len(await _audit("MEETING_PLAN_CLEAR", meeting["id"])) == 1
+
+
+async def test_a_counselor_only_reads_the_plans_of_their_units(client, world):
+    meeting = await _meeting(client, world)
+    for unit in ("u1", "u2"):
+        assert (await _set_plan(client, world, meeting["id"], unit)).status_code == 200
+
+    async def planned(actor: str) -> set[str]:
+        plans = (await _detail(client, world, meeting["id"], actor))["plans"]
+        return {plan["unit_id"] for plan in plans}
+
+    assert await planned("counselor") == {world["u1"]}
+    for actor in ("director", "instructor"):
+        assert await planned(actor) == {world["u1"], world["u2"]}, actor
+
+
+async def test_plan_counts_leave_out_hidden_minors(client, world, enforce_verification):
+    program, requirement = world["other_program"], world["other_program"]["requirements"][0]
+    enrolled = await client.post(
+        _url(world, f"/classes/{program['id']}/enroll"), json={"unit_id": world["u1"]},
+        headers=world["director"]["headers"],
+    )
+    assert enrolled.status_code == 200, enrolled.text
+    await _exec(
+        "UPDATE requirement_progress SET status = 'COMPLETE'"
+        " WHERE program_requirement_id = :r AND enrollment_id IN"
+        " (SELECT id FROM honor_enrollments WHERE user_id = :u)",
+        r=uuid.UUID(requirement), u=uuid.UUID(world["s1"]["id"]),
+    )
+    meeting = await _meeting(client, world)
+    saved = await _set_plan(
+        client, world, meeting["id"], program="other_program", requirement=requirement)
+    assert saved.status_code == 200, saved.text
+
+    async def counts(actor: str) -> tuple[int, int]:
+        (plan,) = (await _detail(client, world, meeting["id"], actor))["plans"]
+        return plan["signed"], plan["members"]
+
+    await _set(world["s1"], is_minor=True)
+    try:
+        assert await counts("counselor") == (1, 3)  # not enforced yet: nothing is hidden
+        enforce_verification()
+        assert await counts("director") == (1, 3)
+        assert await counts("counselor") == (0, 2)
+        own = await _set_plan(
+            client, world, meeting["id"], actor="counselor", program="other_program",
+            requirement=requirement)
+        assert own.status_code == 200, own.text
+        assert (own.json()["signed"], own.json()["members"]) == (0, 2)
+    finally:
+        await _set(world["s1"], is_minor=False)
+
+
+async def test_the_plan_of_an_archived_unit_can_be_removed(client, world, factory):
+    unit = await _unit(world["club"], factory.name("Cóndores viejos"))
+    meeting = await _meeting(client, world)
+
+    async def plan_then_archive() -> None:
+        await _exec("UPDATE club_units SET status = 'active' WHERE id = :u", u=uuid.UUID(unit))
+        assert (await _set_plan(client, world, meeting["id"], unit)).status_code == 200
+        await _exec("UPDATE club_units SET status = 'archived' WHERE id = :u", u=uuid.UUID(unit))
+
+    for actor in ("director", "secretary"):
+        await plan_then_archive()
+        assert (await _set_plan(client, world, meeting["id"], unit)).status_code == 404
+        assert (await _clear_plan(client, world, meeting["id"], unit, "counselor")).status_code == 404
+        removed = await _clear_plan(client, world, meeting["id"], unit, actor)
+        assert removed.status_code == 204, (actor, removed.text)
+        assert (await _detail(client, world, meeting["id"]))["plans"] == []

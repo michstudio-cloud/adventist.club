@@ -5,9 +5,11 @@ none. Who plans: the director and the secretary for any unit, a counselor for th
 Everything here only *stages* its change on the caller's session (row and audit).
 """
 import uuid
+from collections import Counter
+from collections.abc import Collection
 
 from fastapi import HTTPException, Request, status
-from sqlalchemy import and_, delete, exists, func, select
+from sqlalchemy import and_, delete, exists, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -23,6 +25,7 @@ from app.models import (
     RequirementProgress,
     User,
 )
+from app.people import is_minor_user
 from app.schemas.secretaria import UnitPlanIn, UnitPlanOut
 from app.security import utcnow
 from app.services import attendance, club_classes, portfolio
@@ -33,10 +36,21 @@ REQUIREMENT_NOT_IN_PROGRAM = "requirement_not_in_program"
 
 
 async def _plannable_unit(
-    db: AsyncSession, club: Organization, unit_id: uuid.UUID, actor: User
+    db: AsyncSession,
+    club: Organization,
+    unit_id: uuid.UUID,
+    actor: User,
+    *,
+    archived_too: bool = False,
 ) -> ClubUnit:
-    """404 for a unit of another club; 403 for a counselor of another unit."""
+    """404 for a unit of another club or an archived one; 403 for a counselor of another unit.
+    `archived_too` lets whoever plans the whole club reach an archived unit of it."""
     scope = await attendance.recording_scope(db, actor, club)
+    if scope is None and archived_too:
+        unit = await db.get(ClubUnit, unit_id)
+        if unit is None or unit.club_id != club.id:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, unit_service.UNIT_NOT_FOUND)
+        return unit
     unit = await unit_service.get_unit(db, club, unit_id)
     if scope is not None and unit.id not in scope:
         raise HTTPException(status.HTTP_403_FORBIDDEN, attendance.FORBIDDEN)
@@ -81,7 +95,9 @@ async def set_plan(
                   "note": payload.note},
         request=request,
     )
-    return next(p for p in await plans_of(db, club, meeting) if p.unit_id == str(unit.id))
+    _, hide_minors = await attendance.reading_scope(db, actor, club)
+    (plan,) = await plans_of(db, club, meeting, units={unit.id}, hide_minors=hide_minors)
+    return plan
 
 
 async def clear_plan(
@@ -93,8 +109,9 @@ async def clear_plan(
     actor: User,
     request: Request | None = None,
 ) -> None:
-    """Idempotent: without a plan there is nothing to remove, nor to audit."""
-    unit = await _plannable_unit(db, club, unit_id, actor)
+    """Idempotent: without a plan there is nothing to remove, nor to audit. The plan of a unit
+    archived since can still be removed by the director and the secretary."""
+    unit = await _plannable_unit(db, club, unit_id, actor, archived_too=True)
     removed = await db.execute(
         delete(ClubMeetingUnitPlan).where(
             ClubMeetingUnitPlan.meeting_id == meeting.id, ClubMeetingUnitPlan.unit_id == unit.id
@@ -114,10 +131,20 @@ async def clear_plan(
 
 
 async def plans_of(
-    db: AsyncSession, club: Organization, meeting: ClubMeeting
+    db: AsyncSession,
+    club: Organization,
+    meeting: ClubMeeting,
+    *,
+    units: Collection[uuid.UUID] | None = None,
+    hide_minors: bool = False,
 ) -> list[UnitPlanOut]:
     """The plans of the meeting, by unit name, each with the ACTIVE members of the unit and how
-    many of them have the requirement signed. Two queries, whatever the number of units."""
+    many of them have the requirement signed. `units` (None = all) and `hide_minors` are the
+    reader's reach (`attendance.reading_scope`): a hidden minor is in neither count. Two queries,
+    whatever the number of units."""
+    wanted = [ClubMeetingUnitPlan.meeting_id == meeting.id]
+    if units is not None:
+        wanted.append(ClubMeetingUnitPlan.unit_id.in_(units))
     plans = (
         await db.execute(
             # Columns, not the ORM row: a plan written in this same session must be seen.
@@ -135,7 +162,7 @@ async def plans_of(
             .outerjoin(
                 ProgramRequirement, ProgramRequirement.id == ClubMeetingUnitPlan.requirement_id
             )
-            .where(ClubMeetingUnitPlan.meeting_id == meeting.id)
+            .where(*wanted)
             .order_by(ClubUnit.name, ClubUnit.id)
         )
     ).all()
@@ -151,8 +178,9 @@ async def plans_of(
         RequirementProgress.program_requirement_id == ClubMeetingUnitPlan.requirement_id,
         RequirementProgress.status == "COMPLETE",
     )
+    # One row per member: who is a minor is decided as for the rows of the sheet.
     stmt = (
-        select(ClubMeetingUnitPlan.unit_id, func.count(), func.count().filter(signed))
+        select(ClubMeetingUnitPlan.unit_id, User, signed.label("signed"))
         .join(
             ClubMembership,
             and_(
@@ -161,14 +189,18 @@ async def plans_of(
                 ClubMembership.status == "ACTIVE",
             ),
         )
-        .where(ClubMeetingUnitPlan.meeting_id == meeting.id)
-        .group_by(ClubMeetingUnitPlan.unit_id)
+        .join(User, User.id == ClubMembership.user_id)
+        .where(*wanted)
     )
-    counted = {unit_id: (members, done) for unit_id, members, done in await db.execute(stmt)}
+    members, done = Counter(), Counter()
+    for unit_id, member, has_it in await db.execute(stmt):
+        if hide_minors and is_minor_user(member):
+            continue
+        members[unit_id] += 1
+        done[unit_id] += has_it
 
     out = []
     for plan in plans:
-        members, done = counted.get(plan.unit_id, (0, 0))
         out.append(
             UnitPlanOut(
                 unit_id=str(plan.unit_id),
@@ -179,8 +211,8 @@ async def plans_of(
                     (plan.label or str(plan.position)) if plan.requirement_id else None
                 ),
                 note=plan.note,
-                signed=done,
-                members=members,
+                signed=done[plan.unit_id],
+                members=members[plan.unit_id],
             )
         )
     return out

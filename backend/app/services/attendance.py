@@ -446,7 +446,9 @@ async def meeting_detail(
         unit_points=(
             await _unit_points(db, meeting, unit_rows) if sheet["points_enabled"] else []
         ),
-        plans=await meeting_plans.plans_of(db, club, meeting),
+        plans=await meeting_plans.plans_of(
+            db, club, meeting, units=units, hide_minors=hide_minors
+        ),
     )
 
 
