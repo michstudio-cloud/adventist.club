@@ -381,6 +381,51 @@ async def test_the_old_save_never_deletes_what_the_caller_cannot_send(client, wo
     assert rows[world["student"]["membership_id"]]["status"] == "ABSENT"
 
 
+async def test_the_old_app_can_resave_a_list_with_a_member_who_left(client, world):
+    # The previous app reads the detail before each save and sends back all it returned.
+    meeting = (await _meeting(client, world)).json()
+    saved = await _attendance(
+        client, world, meeting["id"], "director", {"student": "PRESENT", "mate": "LATE"}
+    )
+    assert saved.status_code == 200, saved.text
+    stayed, gone = world["student"]["membership_id"], world["mate"]["membership_id"]
+    before, stamps = await _rows(meeting["id"]), await _stamps(meeting["id"])
+    status = "UPDATE club_memberships SET status = :status WHERE id = :id"
+    await _exec(status, status="ENDED", id=uuid.UUID(gone))
+    try:
+        attendees = _attendees(await _detail(client, world, meeting["id"]))
+        sent = {key: row["status"] for key, row in attendees.items() if row["status"]}
+        assert sent == {stayed: "PRESENT", gone: "LATE"}
+
+        async def resave(statuses: dict[str, str]):
+            entries = [{"membership_id": key, "status": value} for key, value in statuses.items()]
+            return await client.put(
+                _url(world, f"/meetings/{meeting['id']}/attendance"), json={"entries": entries},
+                headers=world["director"]["headers"],
+            )
+
+        again = await resave({**sent, stayed: "ABSENT"})
+        assert again.status_code == 200, again.text
+        rows = await _rows(meeting["id"])
+        assert rows[stayed]["status"] == "ABSENT"
+        assert rows[gone] == before[gone]
+        assert (await _stamps(meeting["id"]))[gone] == stamps[gone]
+        about = [row for row in await _audits(meeting["id"]) if row["membership_id"] == gone]
+        assert len(about) == 1
+
+        changed = await resave({stayed: "ABSENT", gone: "PRESENT"})
+        assert changed.status_code == 400, changed.text
+        assert changed.json()["detail"] == "Sólo se pasa lista de miembros activos del club"
+        assert await _rows(meeting["id"]) == rows
+
+        # Without a row there is nothing to leave as it is.
+        other = (await _meeting(client, world)).json()
+        fresh = await _attendance(client, world, other["id"], "director", {"mate": "LATE"})
+        assert fresh.status_code == 400, fresh.text
+    finally:
+        await _exec(status, status="ACTIVE", id=uuid.UUID(gone))
+
+
 async def test_tomorrow_is_not_the_future(client, world):
     for days, expected in ((1, 200), (2, 422)):
         meeting = (await _meeting(client, world, held_on=TODAY + timedelta(days=days))).json()

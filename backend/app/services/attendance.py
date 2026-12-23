@@ -488,10 +488,6 @@ async def record(
     requested = await _members(db, club, list(entries))
     if len(requested) != len(entries):
         raise HTTPException(status.HTTP_404_NOT_FOUND, MEMBERSHIP_NOT_FOUND)
-    for membership, member in requested.values():
-        refusal = entry_refusal(actor, scope, membership, member)
-        if refusal is not None:
-            raise HTTPException(*_REFUSALS[refusal])
 
     # What is on the list today, with who it is about.
     existing = {
@@ -505,6 +501,16 @@ async def record(
             )
         ).all()
     }
+    for membership_id, (membership, member) in requested.items():
+        refusal = entry_refusal(actor, scope, membership, member)
+        if refusal is None:
+            continue
+        # The previous app sends back every row the detail showed it, also of someone who has
+        # left the club. The same status asks for nothing, and that row is not written below.
+        if refusal == "not_active" and membership_id in existing:
+            if existing[membership_id][0].status == entries[membership_id]:
+                continue
+        raise HTTPException(*_REFUSALS[refusal])
     # Not in the payload although the caller could have sent it: off the list. A row they
     # could not send (someone who left the club, a minor hidden from them) stays.
     removed = [
