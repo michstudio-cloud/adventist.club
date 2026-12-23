@@ -1063,12 +1063,82 @@ async def test_saving_keeps_the_logs_in_step(client, world):
     assert await _logs(meeting["id"]) == 0
 
 
+async def test_a_marks_only_change_does_not_touch_a_rejected_log(client, world):
+    meeting = (await _meeting(client, world, held_on=_own_week())).json()
+    await _saved(client, world, meeting["id"], "director", _entry(world, "student", "PRESENT"))
+    await _exec(
+        "UPDATE activity_logs SET status = 'REJECTED', decided_by_id = :by,"
+        " decision_note = 'No vino' WHERE meeting_id = :m",
+        by=uuid.UUID(world["director"]["id"]), m=uuid.UUID(meeting["id"]),
+    )
+    query = "SELECT * FROM activity_logs WHERE meeting_id = :m"
+    rejected = await fetch_all(query, m=uuid.UUID(meeting["id"]))
+    assert [row["status"] for row in rejected] == ["REJECTED"]
+
+    # Neither the marks nor going between the two ways of attending.
+    for status in ("PRESENT", "LATE", "PRESENT"):
+        saved = await _saved(client, world, meeting["id"], "counselor",
+                             _entry(world, "student", status, "biblia"))
+        row = _attendees(saved)[world["student"]["membership_id"]]
+        assert (row["status"], row["marks"]) == (status, ["biblia"])
+        assert await fetch_all(query, m=uuid.UUID(meeting["id"])) == rejected
+
+
+async def test_an_empty_save_does_not_freeze(client, world):
+    meeting = (await _meeting(client, world, held_on=_own_week())).json()
+    old = await _attendance(client, world, meeting["id"], "director", {"student": "PRESENT"})
+    assert old.status_code == 200, old.text
+    empty = await _saved(client, world, meeting["id"], "director")
+    assert empty["sheet"]["frozen"] is False
+    row = (await _rows(meeting["id"]))[world["student"]["membership_id"]]
+    assert _scores(row) == ([], 0, 0)
+
+    denied = await _sheet(client, world, meeting["id"], "instructor", [])
+    assert denied.status_code == 403, denied.text
+    future = (await _meeting(client, world, held_on=TODAY + timedelta(days=2))).json()
+    early = await _sheet(client, world, future["id"], "director", [])
+    assert early.status_code == 422, early.text
+
+
+async def _full_week(client, world, held_on: date, membership_id: str) -> None:
+    """Three other meetings of that week that already give the member the 50 points."""
+    for points in (20, 20, 10):
+        other = (await _meeting(client, world, held_on=held_on)).json()
+        await _row(other["id"], membership_id, points=points)
+
+
+async def test_freezing_respects_the_weekly_cap(client, world):
+    held_on, member = _own_week(), world["mate"]["membership_id"]
+    await _full_week(client, world, held_on, member)
+    meeting = (await _meeting(client, world, held_on=held_on)).json()
+    old = await _attendance(
+        client, world, meeting["id"], "director", {"mate": "PRESENT", "minor": "PRESENT"}
+    )
+    assert old.status_code == 200, old.text
+    await _saved(client, world, meeting["id"], "director", _entry(world, "student", "PRESENT"))
+    rows = await _rows(meeting["id"])
+    assert _scores(rows[member]) == ([], 0, 0)
+    # The freeze did score the rest.
+    assert _scores(rows[world["minor"]["membership_id"]]) == ([], 2, 2)
+
+
+async def test_the_weekly_cap_is_of_the_person_not_the_membership(client, world, factory):
+    back = await factory.user("back", "STUDENT", world["club"]["id"])
+    held_on = _own_week()
+    left = await _membership(back, world["club"], unit_id=world["u1"], status="ENDED")
+    await _full_week(client, world, held_on, left)
+    await _membership(back, world["club"], unit_id=world["u1"])
+    meeting = (await _meeting(client, world, held_on=held_on)).json()
+    await _saved(client, world, meeting["id"], "director",
+                 _entry({"back": back}, "back", "PRESENT", "uniforme"))
+    row = (await _rows(meeting["id"]))[back["membership_id"]]
+    assert _scores(row) == (["uniforme"], 0, 0)
+
+
 # The previous save on a meeting whose sheet is frozen scores as the new one does.
 async def test_the_old_save_respects_the_weekly_cap(client, world):
     held_on, member = _own_week(), world["student"]["membership_id"]
-    for points in (20, 20, 10):
-        other = (await _meeting(client, world, held_on=held_on)).json()
-        await _row(other["id"], member, points=points)
+    await _full_week(client, world, held_on, member)
     meeting = (await _meeting(client, world, held_on=held_on)).json()
     await _freeze(meeting["id"], freeze(default_settings(False)))
     await _row(meeting["id"], member, marks=["uniforme", "biblia"], points=0)

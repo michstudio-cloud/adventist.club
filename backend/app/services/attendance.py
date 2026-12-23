@@ -485,13 +485,15 @@ async def save_sheet(
     """Write ONLY the members that come, each one compared with what the client was looking at
     (`base`). An entry that cannot be written never stops the others: it comes back as a
     conflict (someone else changed that row) or rejected (with its reason). The first save
-    freezes the club's settings into the meeting. Idempotent."""
+    freezes the club's settings into the meeting; one without entries saves nothing, so it
+    does not. Idempotent."""
     scope = await recording_scope(db, actor, club)
     if is_future(meeting):
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, FUTURE_MEETING)
+    if not entries:
+        return [], []
     await _lock(db, meeting)
-    if meeting.sheet is None:
-        await _freeze_sheet(db, club, meeting)
+    rescored = await _freeze_sheet(db, club, meeting) if meeting.sheet is None else set()
 
     ids = [entry.membership_id for entry in entries]
     members = await _members(db, club, ids)
@@ -558,6 +560,8 @@ async def save_sheet(
     now = utcnow()
     changes = await _write_rows(db, meeting, actor, rows, now)
     await _follow_up(db, club, meeting, actor, changes, now, request)
+    for user_id in rescored - {change.membership.user_id for change in changes}:
+        xp.invalidate(user_id)
     return conflicts, rejected
 
 
@@ -581,9 +585,12 @@ async def _members(
     return {membership.id: (membership, member) for membership, member in await db.execute(stmt)}
 
 
-async def _freeze_sheet(db: AsyncSession, club: Organization, meeting: ClubMeeting) -> None:
+async def _freeze_sheet(
+    db: AsyncSession, club: Organization, meeting: ClubMeeting
+) -> set[uuid.UUID]:
     """The settings in force become the meeting's own. The rows the previous save left without
-    points get them now; nobody changed their status, so who recorded them and when stays."""
+    points get them now; nobody changed their status, so who recorded them and when stays.
+    -> the people of those rows, whose cached XP is stale."""
     meeting.sheet, _ = await sheet_of(db, club, meeting)
     stmt = (
         select(
@@ -609,7 +616,7 @@ async def _freeze_sheet(db: AsyncSession, club: Organization, meeting: ClubMeeti
             )
             .values(marks=marks, points=points, conduct_points=conduct)
         )
-        xp.invalidate(row.user_id)
+    return {row.user_id for row in rows}
 
 
 async def _score(
@@ -617,7 +624,8 @@ async def _score(
 ) -> dict[uuid.UUID, tuple[list[str], int, int]]:
     """{membership_id: (status, marks)} -> {membership_id: (marks, points, conduct_points)} as
     they are stored: by the meeting's frozen sheet and within the weekly cap, which counts the
-    member's other meetings of this club from Monday to Sunday. Nothing without a frozen sheet."""
+    person's other meetings of this club from Monday to Sunday, also those of a membership that
+    ended. Nothing without a frozen sheet."""
     if meeting.sheet is None:
         return {membership_id: ([], 0, 0) for membership_id in rows}
     scores = {
@@ -633,16 +641,19 @@ async def _score(
     # saved at once would not see each other's points and could go over the cap together.
     week = f"club_sheet_week:{meeting.club_id}:{monday.isoformat()}"
     await db.execute(select(func.pg_advisory_xact_lock(func.hashtextextended(week, 0))))
+    held = aliased(ClubMembership)  # every membership of the same person
     stmt = (
-        select(ClubAttendance.membership_id, func.sum(ClubAttendance.points))
+        select(ClubMembership.id, func.sum(ClubAttendance.points))
+        .join(held, held.user_id == ClubMembership.user_id)
+        .join(ClubAttendance, ClubAttendance.membership_id == held.id)
         .join(ClubMeeting, ClubMeeting.id == ClubAttendance.meeting_id)
         .where(
             ClubMeeting.club_id == meeting.club_id,
             ClubMeeting.id != meeting.id,
             ClubMeeting.held_on.between(monday, monday + timedelta(days=6)),
-            ClubAttendance.membership_id.in_(scoring),
+            ClubMembership.id.in_(scoring),
         )
-        .group_by(ClubAttendance.membership_id)
+        .group_by(ClubMembership.id)
     )
     taken = {membership_id: int(points) for membership_id, points in await db.execute(stmt)}
     capped = {}
@@ -693,7 +704,10 @@ async def _follow_up(
     for change in changes:
         membership = change.membership
         attended = change.new_status in ATTENDED
-        await _sync_log(db, club, meeting, membership.user_id, attended, actor, now)
+        # Only when attendance flips: other marks, or PRESENT <-> LATE, must not approve again
+        # a log that somebody rejected by hand.
+        if attended != (change.old_status in ATTENDED):
+            await _sync_log(db, club, meeting, membership.user_id, attended, actor, now)
         # One audit row per member: the trail of each minor has to be complete on its own.
         record_audit(
             db,
