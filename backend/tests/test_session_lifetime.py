@@ -15,7 +15,14 @@ from sqlalchemy import text
 from app.config import settings
 from app.db import SessionLocal
 from app.routers import auth as auth_router
-from app.security import TOKEN_REFRESH, create_refresh_token, decode_claims, utcnow
+from app.security import (
+    PASSWORD_CLAIM,
+    TOKEN_REFRESH,
+    TOKEN_TEMP_MFA,
+    create_refresh_token,
+    decode_claims,
+    utcnow,
+)
 from app.services import email as email_service
 from tests.conftest import DEFAULT_PASSWORD, fetch_one, module_factory, requires_db
 
@@ -379,3 +386,80 @@ async def test_a_failing_role_lookup_saves_nothing(client, factory, orgs, monkey
             },
         )
     assert await fetch_one("SELECT id FROM users WHERE email = :e", e=factory.email("never")) is None
+
+
+async def _as_if_reset_in_the_same_second(user: dict) -> None:
+    """The cut-off has whole seconds, so it cannot tell a login a moment before the reset
+    from one a moment after. Moved back, it stops refusing the sessions under test, as it
+    would have had they shared the reset's second."""
+    async with SessionLocal() as db:
+        await db.execute(
+            text(
+                "UPDATE users SET sessions_valid_after = sessions_valid_after - interval '1 day'"
+                " WHERE id = :u"
+            ),
+            {"u": uuid.UUID(user["id"])},
+        )
+        await db.commit()
+
+
+async def test_a_session_opened_with_the_old_password_ends_whatever_the_second(
+    client, factory, orgs, monkeypatch
+):
+    user = await factory.user("same-second", "STUDENT", orgs["club"]["id"])
+    old = (await _login(client, user))["refresh_token"]
+    claims = decode_claims(old, TOKEN_REFRESH)
+    stored = await fetch_one("SELECT password_hash AS h FROM users WHERE id = :id", id=user["id"])
+    # A keyed fingerprint, never the hash itself.
+    assert len(claims[PASSWORD_CLAIM]) == 32 and claims[PASSWORD_CLAIM] not in stored["h"]
+    assert (await _refresh(client, old)).status_code == 200
+
+    await _reset_password(client, monkeypatch, user)
+    await _as_if_reset_in_the_same_second(user)
+
+    # The cut-off alone lets a token of that moment through (one from before the claim)...
+    unbound = create_refresh_token(user["id"], auth_time=claims["auth_time"], days=30)
+    assert (await _refresh(client, unbound)).status_code == 200
+    # ...the password the session was opened with does not.
+    refused = await _refresh(client, old)
+    assert refused.status_code == 401, refused.text
+    assert refused.json()["detail"] == "Invalid or expired refresh token"
+
+    login = await client.post(
+        f"{AUTH}/login", json={"email": user["email"], "password": NEW_PASSWORD}
+    )
+    assert login.status_code == 200, login.text
+    fresh = login.json()["refresh_token"]
+    assert decode_claims(fresh, TOKEN_REFRESH)[PASSWORD_CLAIM] != claims[PASSWORD_CLAIM]
+    assert (await _refresh(client, fresh)).status_code == 200
+
+
+async def test_a_second_factor_challenge_is_bound_to_its_password(
+    client, factory, orgs, monkeypatch
+):
+    user = await factory.user("bound-challenge", "INSTRUCTOR", orgs["club"]["id"])
+    totp = await _enrol(client, user)
+    challenge = await _login(client, user)
+    assert challenge["mfa_required"] is True
+    await _reset_password(client, monkeypatch, user)
+    await _as_if_reset_in_the_same_second(user)
+
+    refused = await client.post(
+        f"{AUTH}/mfa/verify",
+        json={"temp_token": challenge["temp_token"], "totp_code": totp.now()},
+    )
+    assert refused.status_code == 401, refused.text
+    assert refused.json()["detail"] == "Invalid or expired token"
+
+    again = await client.post(
+        f"{AUTH}/login", json={"email": user["email"], "password": NEW_PASSWORD}
+    )
+    carried = decode_claims(again.json()["temp_token"], TOKEN_TEMP_MFA)[PASSWORD_CLAIM]
+    verified = await client.post(
+        f"{AUTH}/mfa/verify",
+        json={"temp_token": again.json()["temp_token"], "totp_code": totp.now()},
+    )
+    assert verified.status_code == 200, verified.text
+    session = verified.json()["refresh_token"]
+    assert decode_claims(session, TOKEN_REFRESH)[PASSWORD_CLAIM] == carried
+    assert (await _refresh(client, session)).status_code == 200

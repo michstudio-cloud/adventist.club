@@ -49,6 +49,7 @@ from app.security import (
     ADMIN_ROLES,
     CLUB_DIRECTOR,
     INSTRUCTOR,
+    PASSWORD_CLAIM,
     SELF_REGISTRATION_ROLES,
     STUDENT,
     TOKEN_REFRESH,
@@ -62,6 +63,8 @@ from app.security import (
     decode_claims,
     generate_mfa_secret,
     hash_password,
+    password_changed,
+    password_fingerprint,
     predates_cutoff,
     qr_code_data_url,
     require_auth_configured,
@@ -361,7 +364,10 @@ async def register(
             else None
         ),
         access_token=create_access_token(user.id, auth_time=started),
-        refresh_token=create_refresh_token(user.id, auth_time=started, days=session_days),
+        refresh_token=create_refresh_token(
+            user.id, auth_time=started, days=session_days,
+            password=password_fingerprint(user.password_hash),
+        ),
     )
 
 
@@ -381,7 +387,10 @@ async def login(request: Request, payload: LoginRequest, db: AsyncSession = Depe
     user = (await db.execute(stmt)).scalar_one_or_none()
 
     # Always run bcrypt, even for unknown emails, so timing reveals nothing.
-    password_ok = await verify_password(payload.password, user.password_hash if user else None)
+    # The hash this login checks is the one its session is bound to: if a reset replaces it,
+    # even in this same second, the session it opened with the old password ends.
+    verified_hash = user.password_hash if user else None
+    password_ok = await verify_password(payload.password, verified_hash)
     if user is None or not password_ok:
         login_failed(email, ip)
         device_tracker.record_login_failure(ip, email)
@@ -412,7 +421,9 @@ async def login(request: Request, payload: LoginRequest, db: AsyncSession = Depe
             access_token="",
             refresh_token="",
             mfa_required=True,
-            temp_token=create_temp_mfa_token(user.id, auth_time=started),
+            temp_token=create_temp_mfa_token(
+                user.id, auth_time=started, password=password_fingerprint(verified_hash)
+            ),
         )
 
     session_days = await refresh_days_for(db, user)
@@ -420,7 +431,10 @@ async def login(request: Request, payload: LoginRequest, db: AsyncSession = Depe
     await db.commit()
     return LoginResponse(
         access_token=create_access_token(user.id, auth_time=started),
-        refresh_token=create_refresh_token(user.id, auth_time=started, days=session_days),
+        refresh_token=create_refresh_token(
+            user.id, auth_time=started, days=session_days,
+            password=password_fingerprint(verified_hash),
+        ),
         mfa_required=False,
         mfa_enrollment_required=mfa_service.enrollment_pending(user),
     )
@@ -437,9 +451,13 @@ async def refresh(payload: RefreshRequest, db: AsyncSession = Depends(get_db)):
     # The account may have been given an administration role since the token was issued, so
     # its age is checked against what is allowed now. A refresh token's `auth_time` is its
     # issue time (only a login mints one). Tokens from before that claim lasted 7 days.
-    # A password reset ends the sessions opened before it.
+    # A password reset ends the sessions opened before it: by the cut-off (to the second, and
+    # all that judges a token from before the password claim) and, exactly, by the password
+    # the session was opened with.
     # Access tokens are not checked: they live minutes.
-    if predates_cutoff(claims, user.sessions_valid_after):
+    if predates_cutoff(claims, user.sessions_valid_after) or password_changed(
+        claims, user.password_hash
+    ):
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Invalid or expired refresh token")
     issued = auth_time_of(claims)
     if issued and utcnow().timestamp() - issued > await refresh_days_for(db, user) * 86400:
@@ -561,6 +579,7 @@ async def mfa_verify(
         user is None
         or user.status != "ACTIVE"
         or predates_cutoff(claims, user.sessions_valid_after)
+        or password_changed(claims, user.password_hash)
     ):
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Invalid or expired token")
     if not user.mfa_enabled or not user.mfa_secret:
@@ -609,7 +628,10 @@ async def mfa_verify(
     return TokenPairResponse(
         access_token=create_access_token(user.id, mfa=True, auth_time=started),
         refresh_token=create_refresh_token(
-            user.id, mfa=True, auth_time=started, days=session_days
+            user.id, mfa=True, auth_time=started, days=session_days,
+            # The password the first step verified; a challenge from before the claim is
+            # bound to today's.
+            password=claims.get(PASSWORD_CLAIM) or password_fingerprint(user.password_hash),
         ),
     )
 

@@ -377,6 +377,10 @@ segura con el código anterior ya desplegado y sin filas `LATE` (o convirtiéndo
 - Restablecer la contraseña cierra las sesiones anteriores (migración 037, `users.sessions_valid_after`;
   `/auth/refresh` y la verificación del segundo factor rechazan lo anterior al restablecimiento). Motivo: la sesión
   pasó de 7 a 30 días y antes nada cerraba una sesión abierta salvo desactivar la cuenta.
+  Además, cada sesión lleva una huella con clave de la contraseña con la que se abrió (`pwf`, nunca el hash) y se
+  rechaza cuando la contraseña ya es otra: el corte por fecha tiene resolución de un segundo y por sí solo dejaría
+  pasar una sesión abierta con la contraseña anterior en el mismo segundo del restablecimiento. Las sesiones
+  anteriores a la huella las juzga solo el corte por fecha.
 - `/auth/refresh` rechaza un token más viejo que lo permitido hoy para esa cuenta: una cuenta que pasa a
   administración no sigue renovando una sesión de más de 7 días.
 - Los planes por unidad del detalle siguen el alcance de quien lee: un consejero recibe solo los de sus unidades, y
