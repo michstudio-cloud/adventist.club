@@ -24,6 +24,7 @@ from app.rate_limit import (
     login_succeeded,
     normalize_email,
 )
+from app.rbac import effective_roles
 from app.schemas.auth import (
     ForgotPasswordRequest,
     LoginRequest,
@@ -45,6 +46,7 @@ from app.schemas.auth import (
 )
 from app.schemas.user import MeResponse, UserResponse
 from app.security import (
+    ADMIN_ROLES,
     CLUB_DIRECTOR,
     INSTRUCTOR,
     SELF_REGISTRATION_ROLES,
@@ -90,6 +92,15 @@ async def _accept_or_400(db, **kwargs):
         if exc.status_code == status.HTTP_404_NOT_FOUND:
             raise HTTPException(status.HTTP_400_BAD_REQUEST, exc.detail) from exc
         raise
+
+
+async def refresh_days_for(db: AsyncSession, user: User) -> int:
+    """How long this account's session lasts. An administration role, whether the
+    principal one or any other active assignment, gets the shorter lifetime."""
+    if any(scoped.role in ADMIN_ROLES for scoped in await effective_roles(db, user)):
+        return settings.REFRESH_TOKEN_EXPIRE_DAYS
+    return settings.REFRESH_TOKEN_EXPIRE_DAYS_MEMBER
+
 
 router = APIRouter(
     prefix="/api/v1/auth",
@@ -347,7 +358,7 @@ async def register(
             else None
         ),
         access_token=create_access_token(user.id),
-        refresh_token=create_refresh_token(user.id),
+        refresh_token=create_refresh_token(user.id, days=await refresh_days_for(db, user)),
     )
 
 
@@ -402,7 +413,7 @@ async def login(request: Request, payload: LoginRequest, db: AsyncSession = Depe
     await db.commit()
     return LoginResponse(
         access_token=create_access_token(user.id),
-        refresh_token=create_refresh_token(user.id),
+        refresh_token=create_refresh_token(user.id, days=await refresh_days_for(db, user)),
         mfa_required=False,
         mfa_enrollment_required=mfa_service.enrollment_pending(user),
     )
@@ -573,7 +584,9 @@ async def mfa_verify(
         background.add_task(email_service.send_recovery_code_used_email, user.email, user.name)
     return TokenPairResponse(
         access_token=create_access_token(user.id, mfa=True),
-        refresh_token=create_refresh_token(user.id, mfa=True),
+        refresh_token=create_refresh_token(
+            user.id, mfa=True, days=await refresh_days_for(db, user)
+        ),
     )
 
 

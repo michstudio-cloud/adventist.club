@@ -41,7 +41,10 @@ class Settings(BaseSettings):
     JWT_SECRET: str | None = None
     JWT_ALGORITHM: str = "HS256"
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 30
+    # Session length (the refresh token). Administration accounts, then everyone else: a
+    # counselor's phone has to stay signed in between weekly meetings.
     REFRESH_TOKEN_EXPIRE_DAYS: int = 7
+    REFRESH_TOKEN_EXPIRE_DAYS_MEMBER: int = 30
     MFA_ISSUER: str = "ADVENTIST.CLUB"
     # Deploy switch for the MFA policy of `security.MFA_REQUIRED_ROLES` (E1).
     # Off by default: the code ships first and enforcement is turned on once
@@ -267,7 +270,10 @@ class Settings(BaseSettings):
             logger.warning("Invalid boolean for %s; using default %s", info.field_name, default)
         return default
 
-    @field_validator("ACCESS_TOKEN_EXPIRE_MINUTES", "REFRESH_TOKEN_EXPIRE_DAYS", mode="before")
+    @field_validator(
+        "ACCESS_TOKEN_EXPIRE_MINUTES", "REFRESH_TOKEN_EXPIRE_DAYS",
+        "REFRESH_TOKEN_EXPIRE_DAYS_MEMBER", mode="before",
+    )
     @classmethod
     def _lenient_positive_int(cls, value: Any, info) -> Any:
         default = cls.model_fields[info.field_name].default

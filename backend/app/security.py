@@ -191,10 +191,14 @@ def create_access_token(user_id, *, mfa: bool = False, auth_time: int | None = N
     )
 
 
-def create_refresh_token(user_id, *, mfa: bool = False, auth_time: int | None = None) -> str:
+def create_refresh_token(
+    user_id, *, mfa: bool = False, auth_time: int | None = None, days: int | None = None,
+) -> str:
+    """Without `days`, the shorter lifetime (`REFRESH_TOKEN_EXPIRE_DAYS`)."""
+    if days is None:
+        days = settings.REFRESH_TOKEN_EXPIRE_DAYS
     return _create_token(
-        user_id, TOKEN_REFRESH, timedelta(days=settings.REFRESH_TOKEN_EXPIRE_DAYS), mfa=mfa,
-        auth_time=auth_time,
+        user_id, TOKEN_REFRESH, timedelta(days=days), mfa=mfa, auth_time=auth_time,
     )
 
 
