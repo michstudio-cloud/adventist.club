@@ -396,6 +396,9 @@ async def gather_export(prod, event_id: uuid.UUID, actor_email: str) -> dict:
         # The second factor's seed never leaves the cloud: on the node everybody logs in with
         # the password only (an offline LAN of the event).
         u["mfa_secret"], u["mfa_enabled"] = None, False
+        # The cut-off of a password reset is of the cloud's sessions: a node whose clock is behind
+        # would refuse the refresh of its own logins.
+        u["sessions_valid_after"] = None
     roles = [null_missing(r, ["granted_by_id", "ended_by_id"], user_ids) | {"invitation_id": None}
              for r in await rows_of(prod, "SELECT to_jsonb(r) AS row FROM role_assignments r"
                                           " WHERE user_id = ANY($1::uuid[]) ORDER BY granted_at, id",

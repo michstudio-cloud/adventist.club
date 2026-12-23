@@ -310,6 +310,9 @@ async def test_bundle_contents(client, w, factory):
                 id=uuid.UUID(event["regs"]["c"]))
     before = await fetch_one("SELECT pass_token_hash FROM event_registrations WHERE id = :id",
                              id=uuid.UUID(event["regs"]["c"]))
+    # a cut-off in the past, as a password reset leaves it: the logins of the tests go on
+    await _exec("UPDATE users SET sessions_valid_after = now() - interval '1 day' WHERE id = :id",
+                id=uuid.UUID(w["coordinator"]["id"]))
     node = Node("Contenido")
     await node.prepare(client, event, hdr(w["coordinator"]), {"all": True})
     assert node.answer["format"] == "nodo-sobre/1" and "ciphertext" in node.answer
@@ -319,6 +322,7 @@ async def test_bundle_contents(client, w, factory):
         assert w[who]["email"] in emails, who
     assert w["master"]["email"] not in emails  # a MASTER travels only when it takes part
     assert all(u["mfa_secret"] is None and u["mfa_enabled"] is False for u in node.bundle["reference"]["users"])
+    assert all(u["sessions_valid_after"] is None for u in node.bundle["reference"]["users"])
     assert w["minor_director"]["email"] not in emails
     assert w["outsider"]["email"] not in emails and w["other_admin"]["email"] not in emails
     assert all(u.get("password_hash") for u in node.bundle["reference"]["users"] if u["email"].startswith(RUN))
