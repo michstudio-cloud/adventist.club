@@ -4,15 +4,17 @@
 weekly meetings; 7 days, as before, for any account that administers the platform.
 """
 import uuid
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 
 import jwt
 import pyotp
+import pytest
 import pytest_asyncio
 from sqlalchemy import text
 
 from app.config import settings
 from app.db import SessionLocal
+from app.routers import auth as auth_router
 from app.security import TOKEN_REFRESH, create_refresh_token, decode_claims, utcnow
 from app.services import email as email_service
 from tests.conftest import DEFAULT_PASSWORD, fetch_one, module_factory, requires_db
@@ -195,11 +197,7 @@ async def test_an_admin_refreshes_within_7_days(client, factory, orgs):
 async def test_a_token_without_a_login_time_still_refreshes(client, factory, orgs):
     """Tokens minted before `auth_time` existed lasted 7 days: `exp` alone ends them."""
     admin = await factory.user("old-admin", "ADMIN_ASSOCIATION", orgs["association"]["id"])
-    token = jwt.encode(
-        {"sub": admin["id"], "type": TOKEN_REFRESH, "exp": utcnow() + timedelta(days=1)},
-        settings.JWT_SECRET, algorithm=settings.JWT_ALGORITHM,
-    )
-    response = await _refresh(client, token)
+    response = await _refresh(client, _without_login_time(admin))
     assert response.status_code == 200, response.text
 
 
@@ -233,16 +231,14 @@ async def test_sessions_survive_when_nobody_reset(client, factory, orgs):
         assert response.status_code == 200, response.text
 
 
-async def test_a_password_reset_ends_earlier_sessions(client, factory, orgs, monkeypatch):
+NEW_PASSWORD = "BrandNew-Pass9"
+
+
+async def _reset_password(client, monkeypatch, user: dict) -> None:
     async def fake_send(to, name, code, token, host=None, **brand):
         return True
 
     monkeypatch.setattr(email_service, "send_password_reset_email", fake_send)
-    user = await factory.user("lost-phone", "STUDENT", orgs["club"]["id"])
-    earlier = _issued_days_ago(user, 1, 30)
-    legacy = _without_login_time(user)
-    assert (await _refresh(client, earlier)).status_code == 200
-
     asked = await client.post(f"{AUTH}/forgot-password", json={"email": user["email"]})
     assert asked.status_code == 200, asked.text
     row = await fetch_one(
@@ -250,11 +246,19 @@ async def test_a_password_reset_ends_earlier_sessions(client, factory, orgs, mon
         " WHERE user_id = :id AND type = 'password_reset' AND used = false",
         id=user["id"],
     )
-    new_password = "BrandNew-Pass9"
     done = await client.post(
-        f"{AUTH}/reset-password", json={"token": row["token"], "new_password": new_password}
+        f"{AUTH}/reset-password", json={"token": row["token"], "new_password": NEW_PASSWORD}
     )
     assert done.status_code == 200, done.text
+
+
+async def test_a_password_reset_ends_earlier_sessions(client, factory, orgs, monkeypatch):
+    user = await factory.user("lost-phone", "STUDENT", orgs["club"]["id"])
+    earlier = _issued_days_ago(user, 1, 30)
+    legacy = _without_login_time(user)
+    assert (await _refresh(client, earlier)).status_code == 200
+
+    await _reset_password(client, monkeypatch, user)
 
     for token in (earlier, legacy):
         refused = await _refresh(client, token)
@@ -262,7 +266,7 @@ async def test_a_password_reset_ends_earlier_sessions(client, factory, orgs, mon
         assert refused.json()["detail"] == "Invalid or expired refresh token"
 
     login = await client.post(
-        f"{AUTH}/login", json={"email": user["email"], "password": new_password}
+        f"{AUTH}/login", json={"email": user["email"], "password": NEW_PASSWORD}
     )
     assert login.status_code == 200, login.text
     assert (await _refresh(client, login.json()["refresh_token"])).status_code == 200
@@ -275,3 +279,103 @@ async def test_a_password_reset_ends_earlier_sessions(client, factory, orgs, mon
     before = create_refresh_token(user["id"], auth_time=second - 1, days=30)
     assert (await _refresh(client, same)).status_code == 200
     assert (await _refresh(client, before)).status_code == 401
+
+
+async def _enrol(client, user: dict) -> pyotp.TOTP:
+    setup = await client.post(f"{AUTH}/mfa/setup", headers=user["headers"])
+    assert setup.status_code == 200, setup.text
+    totp = pyotp.TOTP(setup.json()["secret"])
+    done = await client.post(
+        f"{AUTH}/mfa/verify-setup", json={"totp_code": totp.now()}, headers=user["headers"]
+    )
+    assert done.status_code == 200, done.text
+    user["recovery_codes"] = done.json()["recovery_codes"]
+    return totp
+
+
+def _clock_behind(monkeypatch, seconds: int) -> None:
+    """The auth routes read a clock `seconds` slow; tokens still expire by the real one."""
+    monkeypatch.setattr(auth_router, "utcnow", lambda: utcnow() - timedelta(seconds=seconds))
+
+
+async def test_a_login_overtaken_by_a_reset_does_not_survive_it(client, factory, orgs, monkeypatch):
+    """The login read the old password hash; the reset lands before the tokens are minted."""
+    user = await factory.user("overtaken", "STUDENT", orgs["club"]["id"])
+    check_password = auth_router.verify_password
+
+    async def reset_meanwhile(password, password_hash):
+        matches = await check_password(password, password_hash)
+        async with SessionLocal() as db:
+            await db.execute(
+                text("UPDATE users SET sessions_valid_after = :at WHERE id = :u"),
+                {"at": datetime.fromtimestamp(int(utcnow().timestamp()) - 5, timezone.utc),
+                 "u": uuid.UUID(user["id"])},
+            )
+            await db.commit()
+        return matches
+
+    _clock_behind(monkeypatch, 10)
+    monkeypatch.setattr(auth_router, "verify_password", reset_meanwhile)
+    tokens = await _login(client, user)
+    assert (await _refresh(client, tokens["refresh_token"])).status_code == 401
+
+
+async def test_a_second_factor_challenge_from_before_the_reset_is_refused(
+    client, factory, orgs, monkeypatch
+):
+    user = await factory.user("challenged", "INSTRUCTOR", orgs["club"]["id"])
+    totp = await _enrol(client, user)
+    with monkeypatch.context() as earlier:
+        _clock_behind(earlier, 60)
+        challenge = await _login(client, user)
+    await _reset_password(client, monkeypatch, user)
+
+    refused = await client.post(
+        f"{AUTH}/mfa/verify",
+        json={"temp_token": challenge["temp_token"], "totp_code": totp.now()},
+    )
+    assert refused.status_code == 401, refused.text
+    assert refused.json()["detail"] == "Invalid or expired token"
+
+    again = await client.post(
+        f"{AUTH}/login", json={"email": user["email"], "password": NEW_PASSWORD}
+    )
+    verified = await client.post(
+        f"{AUTH}/mfa/verify",
+        json={"temp_token": again.json()["temp_token"], "totp_code": totp.now()},
+    )
+    assert verified.status_code == 200, verified.text
+    assert (await _refresh(client, verified.json()["refresh_token"])).status_code == 200
+
+
+async def test_a_failing_role_lookup_saves_nothing(client, factory, orgs, monkeypatch):
+    user = await factory.user("unlucky", "INSTRUCTOR", orgs["club"]["id"])
+    await _enrol(client, user)
+    challenge = await _login(client, user)
+
+    async def broken(db, who):
+        raise RuntimeError("role lookup failed")
+
+    monkeypatch.setattr(auth_router, "effective_roles", broken)
+    with pytest.raises(RuntimeError):
+        await client.post(
+            f"{AUTH}/mfa/verify",
+            json={"temp_token": challenge["temp_token"], "recovery_code": user["recovery_codes"][0]},
+        )
+    spent = await fetch_one(
+        "SELECT count(*) AS n FROM mfa_recovery_codes WHERE user_id = :id AND used_at IS NOT NULL",
+        id=user["id"],
+    )
+    assert spent["n"] == 0
+
+    with pytest.raises(RuntimeError):
+        await client.post(
+            f"{AUTH}/register",
+            json={
+                "email": factory.email("never"),
+                "password": DEFAULT_PASSWORD,
+                "name": factory.name("never"),
+                "role": "STUDENT",
+            },
+        )
+    assert await fetch_one("SELECT id FROM users WHERE email = :e", e=factory.email("never")) is None

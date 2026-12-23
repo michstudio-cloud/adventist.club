@@ -202,8 +202,10 @@ def create_refresh_token(
     )
 
 
-def create_temp_mfa_token(user_id) -> str:
-    return _create_token(user_id, TOKEN_TEMP_MFA, timedelta(minutes=TEMP_MFA_TOKEN_MINUTES))
+def create_temp_mfa_token(user_id, *, auth_time: int | None = None) -> str:
+    return _create_token(
+        user_id, TOKEN_TEMP_MFA, timedelta(minutes=TEMP_MFA_TOKEN_MINUTES), auth_time=auth_time,
+    )
 
 
 def decode_claims(token: str, expected_type: str) -> dict | None:
@@ -223,12 +225,6 @@ def decode_claims(token: str, expected_type: str) -> dict | None:
     return payload
 
 
-def decode_token(token: str, expected_type: str) -> str | None:
-    """Return the token subject, or None when the token is invalid for this use."""
-    claims = decode_claims(token, expected_type)
-    return claims.get("sub") if claims else None
-
-
 def born_of_mfa(claims: dict | None) -> bool:
     return bool(claims and claims.get(MFA_CLAIM) is True)
 
@@ -239,6 +235,12 @@ def auth_time_of(claims: dict | None) -> int:
         return int((claims or {}).get(AUTH_TIME_CLAIM) or 0)
     except (TypeError, ValueError):
         return 0
+
+
+def predates_cutoff(claims: dict | None, cut_off: datetime | None) -> bool:
+    """Is the login behind this token older than the account's `sessions_valid_after`?
+    A token without `auth_time` is, once there is a cut-off."""
+    return cut_off is not None and auth_time_of(claims) < int(cut_off.timestamp())
 
 
 # --------------------------------------------------------------------------

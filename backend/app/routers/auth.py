@@ -60,9 +60,9 @@ from app.security import (
     create_refresh_token,
     create_temp_mfa_token,
     decode_claims,
-    decode_token,
     generate_mfa_secret,
     hash_password,
+    predates_cutoff,
     qr_code_data_url,
     require_auth_configured,
     totp_provisioning_uri,
@@ -128,6 +128,7 @@ async def register(
     background: BackgroundTasks,
     db: AsyncSession = Depends(get_db),
 ):
+    started = int(utcnow().timestamp())  # the session's `auth_time`, as in `login`
     REGISTER_ACCOUNT_LIMIT.hit(payload.email)
     validate_password_strength(payload.password)
 
@@ -301,6 +302,8 @@ async def register(
         details=f"Self-registration as {user.role}",
         request=request,
     )
+    # Before the commit: if the lookup fails, no account is left behind without its tokens.
+    session_days = await refresh_days_for(db, user)
     await db.commit()
 
     # Only after the commit, and never able to fail the request.
@@ -357,8 +360,8 @@ async def register(
             if membership is not None
             else None
         ),
-        access_token=create_access_token(user.id),
-        refresh_token=create_refresh_token(user.id, days=await refresh_days_for(db, user)),
+        access_token=create_access_token(user.id, auth_time=started),
+        refresh_token=create_refresh_token(user.id, auth_time=started, days=session_days),
     )
 
 
@@ -368,6 +371,9 @@ async def login(request: Request, payload: LoginRequest, db: AsyncSession = Depe
     # Every attempt counts (race-free); the right password forgets them. Keyed by the address
     # typed, whether or not it is registered, so a 429 never tells which accounts exist. On the
     # event node (LOGIN_LOCKOUT_MODE=device) also per e-mail + device and per device.
+    # Taken before the password hash is read: a reset that lands while this login is in
+    # flight is then later than the session, and ends it.
+    started = int(utcnow().timestamp())
     ip = client_ip(request)
     email = normalize_email(payload.email)
     login_attempt(email, ip)
@@ -406,14 +412,15 @@ async def login(request: Request, payload: LoginRequest, db: AsyncSession = Depe
             access_token="",
             refresh_token="",
             mfa_required=True,
-            temp_token=create_temp_mfa_token(user.id),
+            temp_token=create_temp_mfa_token(user.id, auth_time=started),
         )
 
+    session_days = await refresh_days_for(db, user)
     user.last_login = utcnow()
     await db.commit()
     return LoginResponse(
-        access_token=create_access_token(user.id),
-        refresh_token=create_refresh_token(user.id, days=await refresh_days_for(db, user)),
+        access_token=create_access_token(user.id, auth_time=started),
+        refresh_token=create_refresh_token(user.id, auth_time=started, days=session_days),
         mfa_required=False,
         mfa_enrollment_required=mfa_service.enrollment_pending(user),
     )
@@ -430,12 +437,11 @@ async def refresh(payload: RefreshRequest, db: AsyncSession = Depends(get_db)):
     # The account may have been given an administration role since the token was issued, so
     # its age is checked against what is allowed now. A refresh token's `auth_time` is its
     # issue time (only a login mints one). Tokens from before that claim lasted 7 days.
-    issued = auth_time_of(claims)
-    # A password reset ends the sessions opened before it (a token without `auth_time` reads 0).
+    # A password reset ends the sessions opened before it.
     # Access tokens are not checked: they live minutes.
-    cut_off = user.sessions_valid_after
-    if cut_off is not None and issued < int(cut_off.timestamp()):
+    if predates_cutoff(claims, user.sessions_valid_after):
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Invalid or expired refresh token")
+    issued = auth_time_of(claims)
     if issued and utcnow().timestamp() - issued > await refresh_days_for(db, user) * 86400:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Invalid or expired refresh token")
     # The new access token inherits the second factor of the session that
@@ -546,11 +552,16 @@ async def mfa_verify(
 ):
     """Second login step: exchange the temp token plus a TOTP code (or a
     recovery code) for real tokens carrying the `mfa` claim."""
-    subject = decode_token(payload.temp_token, TOKEN_TEMP_MFA)
-    if subject is None:
+    started = int(utcnow().timestamp())  # before reading the user, as in `login`
+    claims = decode_claims(payload.temp_token, TOKEN_TEMP_MFA)
+    if claims is None:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Invalid or expired token")
-    user = await load_user_by_subject(db, subject)
-    if user is None or user.status != "ACTIVE":
+    user = await load_user_by_subject(db, claims.get("sub"))
+    if (
+        user is None
+        or user.status != "ACTIVE"
+        or predates_cutoff(claims, user.sessions_valid_after)
+    ):
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Invalid or expired token")
     if not user.mfa_enabled or not user.mfa_secret:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "MFA not enabled")
@@ -587,6 +598,8 @@ async def mfa_verify(
             details=f"Recovery code used; {remaining} left",
             request=request,
         )
+    # Before the commit: a failure here must not spend a recovery code.
+    session_days = await refresh_days_for(db, user)
     user.last_login = utcnow()
     await db.commit()
 
@@ -594,9 +607,9 @@ async def mfa_verify(
         # After the commit, and never able to fail the login.
         background.add_task(email_service.send_recovery_code_used_email, user.email, user.name)
     return TokenPairResponse(
-        access_token=create_access_token(user.id, mfa=True),
+        access_token=create_access_token(user.id, mfa=True, auth_time=started),
         refresh_token=create_refresh_token(
-            user.id, mfa=True, days=await refresh_days_for(db, user)
+            user.id, mfa=True, auth_time=started, days=session_days
         ),
     )
 
