@@ -464,7 +464,9 @@ async def create_award(
     # What the meeting sheet already gives is not awarded twice by hand; a penalty goes in.
     if points > 0:
         settings, _ = await meeting_sheet.settings_of(db, club)
-        if category in meeting_sheet.covered_categories(settings):
+        # The pure rule first: only then is it worth asking whether the club uses the sheet.
+        given = category in meeting_sheet.covered_categories(settings)
+        if given and category in await meeting_sheet.covered_for(db, club, settings):
             raise HTTPException(status.HTTP_409_CONFLICT, "category_on_sheet")
 
     # Serializes the awards of this member: two directors pressing «+» at once cannot

@@ -191,6 +191,12 @@ def _custom(label: str, points: int = 1, **extra) -> dict:
     return {"label": label, "points": points, "enabled": True, **extra}
 
 
+async def _use_the_sheet(client, world) -> None:
+    """The club saves one sheet with points: from then on it covers its manual categories."""
+    meeting = (await _meeting(client, world, held_on=TODAY)).json()
+    await _saved(client, world, meeting["id"], "director", _entry(world, "secretary", "PRESENT"))
+
+
 async def _get_settings(client, world, actor: str):
     return await client.get(_url(world, "/sheet-settings"), headers=world[actor]["headers"])
 
@@ -202,6 +208,7 @@ async def _put_settings(client, world, actor: str, body: dict):
 
 
 async def test_settings_default_and_reading_matrix(client, world):
+    await _use_the_sheet(client, world)
     for actor in ("director", "secretary", "counselor", "instructor"):
         read = await _get_settings(client, world, actor)
         assert read.status_code == 200, (actor, read.text)
@@ -1306,18 +1313,62 @@ async def test_the_club_score_adds_sheet_points(client, factory, world):
     assert moved[world["u2"]] - now_units.get(world["u2"], 0) == 11
 
 
+async def _award(client, world, member: dict, category: str, points: int = 2):
+    """-> (status code, error detail) of a manual award given by the director."""
+    response = await client.post(
+        _url(world, f"/members/{member['membership_id']}/xp"),
+        json={"category": category, "points": points}, headers=world["director"]["headers"],
+    )
+    detail = response.json().get("detail") if response.status_code != 201 else None
+    return response.status_code, detail
+
+
+async def test_manual_awards_are_not_refused_before_the_club_uses_the_sheet(client, factory):
+    # A club of its own: in the world's one other tests have already saved sheets.
+    club = await factory.org("club-new", "club", await factory.org("assoc-new", "association"))
+    director = await factory.user("new-director", "CLUB_DIRECTOR", club["id"])
+    member = await factory.user("new-member", "STUDENT", club["id"])
+    await _membership(director, club, role="CLUB_DIRECTOR")
+    await _membership(member, club)
+    local = {"club": club, "director": director, "member": member}
+
+    async def covered() -> list[str]:
+        read = await _get_settings(client, local, "director")
+        assert read.status_code == 200, read.text
+        return read.json()["covered_categories"]
+
+    assert await covered() == []
+    assert await _award(client, local, member, "puntualidad") == (201, None)
+
+    # Neither a meeting from before the sheet nor one without points is using it.
+    for sheet in (LEGACY_SHEET, freeze({**default_settings(False), "points_enabled": False})):
+        await _freeze((await _meeting(client, local)).json()["id"], sheet)
+    # Nor is a list of the previous app, which freezes nothing.
+    meeting = (await _meeting(client, local)).json()
+    old = await _attendance(client, local, meeting["id"], "director", {"member": "PRESENT"})
+    assert old.status_code == 200, old.text
+    assert await covered() == []
+    assert await _award(client, local, member, "puntualidad") == (201, None)
+    assert await _award(client, local, member, "uniforme") == (201, None)
+
+    await _saved(client, local, meeting["id"], "director", _entry(local, "member", "PRESENT"))
+    assert await covered() == ["puntualidad", "uniforme"]
+    for category in ("puntualidad", "uniforme"):
+        assert await _award(client, local, member, category) == (409, "category_on_sheet")
+    assert await _award(client, local, member, "puntualidad", -2) == (201, None)
+    changed = await _put_settings(client, local, "director", _body(punctuality=0))
+    assert changed.status_code == 200, changed.text
+    assert changed.json()["covered_categories"] == ["uniforme"]
+
+
 async def test_manual_awards_covered_by_the_sheet_are_refused(
     client, factory, world, default_sheet
 ):
+    await _use_the_sheet(client, world)
     member = await _newcomer(factory, world, "xp-manual")
 
     async def award(category: str, points: int = 2) -> tuple[int, str | None]:
-        response = await client.post(
-            _url(world, f"/members/{member['membership_id']}/xp"),
-            json={"category": category, "points": points}, headers=world["director"]["headers"],
-        )
-        detail = response.json().get("detail") if response.status_code != 201 else None
-        return response.status_code, detail
+        return await _award(client, world, member, category, points)
 
     async def configure(body: dict) -> None:
         changed = await _put_settings(client, world, "director", body)

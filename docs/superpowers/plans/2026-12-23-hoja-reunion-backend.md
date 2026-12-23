@@ -74,7 +74,7 @@ Lo que la app web da por cierto. Cambiar algo de aquí obliga a cambiar el plan 
 ```
 
 - Sin fila guardada, la respuesta son los valores de inicio y `is_default: true`. Un club cuyo ministerio principal es `adventurers` empieza con `points_enabled: false`.
-- `covered_categories`: categorías de puntos manuales que la hoja ya da (ver «Puntos manuales»). Vacía con `points_enabled: false`.
+- `covered_categories`: categorías de puntos manuales que la hoja ya da (ver «Puntos manuales»). Trae las que la configuración vigente da y solo si el club ya guardó al menos una hoja con puntos (una reunión con la copia congelada, no heredada y con puntos encendidos); antes de eso `covered_categories` es `[]` y los puntos manuales entran como siempre. Vacía con `points_enabled: false`.
 - Cuerpo del `PUT`: `{"points_enabled", "punctuality_points", "marks": [{"key"?, "label", "points", "requires_attendance"?, "enabled"}]}`. La lista **es** el estado nuevo: una marca propia que no viene se quita; una sin `key` es nueva y el API le pone clave (`m-` + 8 hexadecimales). Las tres reservadas tienen que venir; su `requires_attendance` no se cambia (se ignora lo enviado). Respuesta: el mismo objeto de arriba.
 - Una marca nueva enviada sin `requires_attendance` queda con `true`. Una `key` repetida en el `PUT` es un 422 genérico de validación.
 - Errores 422, `detail`: `sheet_points_over_limit` (puntualidad + activas > 20), `sheet_too_many_marks`, `sheet_reserved_mark_missing`, `sheet_unknown_mark` (una `key` que no es reservada ni existe), `sheet_duplicate_label` (dos nombres iguales sin mirar mayúsculas).
@@ -164,7 +164,7 @@ Lo que la app web da por cierto. Cambiar algo de aquí obliga a cambiar el plan 
 
 ### Puntos manuales
 
-`POST /members/{membership_id}/xp` responde 409 `category_on_sheet` a un punto **positivo** de categoría `puntualidad` cuando la configuración vigente tiene `points_enabled` y `punctuality_points > 0`, y de categoría `uniforme` cuando la configuración vigente tiene `points_enabled` y la marca `uniforme` está activa con `points > 0`, sin importar la puntualidad. Las dos categorías son exactamente las de `covered_categories`. Los negativos entran como hoy.
+`POST /members/{membership_id}/xp` responde 409 `category_on_sheet` a un punto **positivo** de categoría `puntualidad` cuando la configuración vigente tiene `points_enabled` y `punctuality_points > 0`, y de categoría `uniforme` cuando la configuración vigente tiene `points_enabled` y la marca `uniforme` está activa con `points > 0`, sin importar la puntualidad; en los dos casos, solo si el club ya guardó al menos una hoja con puntos (una reunión con la copia congelada, no heredada y con puntos encendidos); antes de eso `covered_categories` es `[]` y los puntos manuales entran como siempre. Las dos categorías son exactamente las de `covered_categories`. Los negativos entran como hoy.
 
 ### Sesión
 

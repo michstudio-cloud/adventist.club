@@ -388,7 +388,9 @@ async def get_sheet_settings(
     db: AsyncSession = Depends(get_db),
 ):
     club = await _club_for_reader(db, current_user, club_id)
-    return meeting_sheet.as_out(*await meeting_sheet.settings_of(db, club))
+    current, is_default = await meeting_sheet.settings_of(db, club)
+    covered = await meeting_sheet.covered_for(db, club, current)
+    return meeting_sheet.as_out(current, is_default, covered)
 
 
 @router.put("/{club_id}/sheet-settings", response_model=SheetSettingsOut)
@@ -407,7 +409,7 @@ async def update_sheet_settings(
         db, club=club, actor=current_user, payload=payload, request=request
     )
     await db.commit()
-    return meeting_sheet.as_out(saved, False)
+    return meeting_sheet.as_out(saved, False, await meeting_sheet.covered_for(db, club, saved))
 
 
 # ----------------------------------------------------------------------------

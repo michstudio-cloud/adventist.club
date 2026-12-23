@@ -10,11 +10,11 @@ import secrets
 from collections.abc import Callable, Iterable
 
 from fastapi import HTTPException, Request, status
-from sqlalchemy import select
+from sqlalchemy import exists, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models import ClubSheetSettings, Organization, User
+from app.models import ClubMeeting, ClubSheetSettings, Organization, User
 from app.schemas.secretaria import MAX_MARKS, SheetSettingsOut, SheetSettingsUpdate
 from app.security import utcnow
 from app.services import ministries as ministry_service
@@ -161,7 +161,7 @@ def decide(current: Entry | None, wanted: Entry, base: Entry | None, has_base: b
 
 
 def covered_categories(settings: dict) -> list[str]:
-    """The manual point categories the sheet already gives."""
+    """The manual point categories a sheet with these settings gives (see `covered_for`)."""
     if not settings["points_enabled"]:
         return []
     covered = []
@@ -195,6 +195,22 @@ async def settings_of(db: AsyncSession, club: Organization) -> tuple[dict, bool]
     ministries = await ministry_service.list_of(db, club)
     adventurers = bool(ministries) and ministries[0].slug == NO_POINTS_MINISTRY
     return default_settings(adventurers), True
+
+
+async def covered_for(db: AsyncSession, club: Organization, club_settings: dict) -> list[str]:
+    """The manual point categories refused in this club. None until it has saved a sheet with
+    points (one meeting frozen, not legacy and with points on): a club that still uses the
+    previous app has no other way to give them."""
+    covered = covered_categories(club_settings)
+    if not covered:
+        return []
+    uses_the_sheet = select(
+        exists().where(
+            ClubMeeting.club_id == club.id,
+            ClubMeeting.sheet.contains({"legacy": False, "points_enabled": True}),
+        )
+    )
+    return covered if (await db.execute(uses_the_sheet)).scalar_one() else []
 
 
 async def update_settings(
@@ -239,7 +255,7 @@ async def update_settings(
     return after
 
 
-def as_out(settings: dict, is_default: bool) -> SheetSettingsOut:
+def as_out(settings: dict, is_default: bool, covered: list[str]) -> SheetSettingsOut:
     return SheetSettingsOut(
         points_enabled=settings["points_enabled"],
         punctuality_points=settings["punctuality_points"],
@@ -249,6 +265,6 @@ def as_out(settings: dict, is_default: bool) -> SheetSettingsOut:
         max_mark_points=MAX_MARK_POINTS,
         max_meeting_points=MAX_MEETING_POINTS,
         weekly_cap=WEEKLY_SHEET_CAP,
-        covered_categories=covered_categories(settings),
+        covered_categories=covered,
         is_default=is_default,
     )
