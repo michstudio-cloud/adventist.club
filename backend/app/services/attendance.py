@@ -384,8 +384,6 @@ async def meeting_detail(
         if error.status_code != status.HTTP_403_FORBIDDEN:
             raise
         records = False
-    # The save refuses a meeting that is too early as a whole.
-    records = records and not is_future(meeting)
 
     # Columns, not the ORM row: a save in this same session must be seen.
     recorder = aliased(User)

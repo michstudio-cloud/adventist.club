@@ -441,7 +441,7 @@ Se añadió sobre lo aprobado, para que el propietario lo revise:
   cambia «asistió». Así un cambio de marca no reabre un registro que alguien rechazó a mano.
 - Un envío sin entradas (`entries: []`) no congela la reunión.
 - El tope semanal de 50 es por persona en el club, no por membresía.
-- En una reunión posterior a mañana, ninguna fila es `editable`.
+- `editable` no depende de la fecha de la reunión (la app guarda copias de los próximos días para pasar lista sin señal); una reunión posterior a mañana la rechaza entera el guardado.
 - Los puntos manuales de puntualidad y uniforme solo se rechazan cuando el club ya guardó una hoja con puntos; hasta
   entonces entran como siempre y `covered_categories` es `[]`.
 - Una reunión con más de 90 días no da puntos de hoja (la misma ventana que los puntos manuales): se congela con los

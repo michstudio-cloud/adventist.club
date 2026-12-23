@@ -659,12 +659,25 @@ async def test_editable_follows_the_saving_rules(client, world):
         assert seen and not any(seen.values()), actor
 
 
-async def test_nothing_is_editable_in_a_future_meeting(client, world):
-    for days, expected in ((2, False), (1, True)):
+async def test_editable_does_not_depend_on_the_date(client, world):
+    # The web app keeps copies of the coming meetings to pass the roll without signal: only the
+    # save refuses an early meeting, as a whole.
+    own = world["director"]["membership_id"]
+    seen = {}
+    for days in (0, 1, 2):
         meeting = (await _meeting(client, world, held_on=TODAY + timedelta(days=days))).json()
         rows = _attendees(await _detail(client, world, meeting["id"]))
-        assert rows.pop(world["director"]["membership_id"])["editable"] is False
-        assert rows and {row["editable"] for row in rows.values()} == {expected}, days
+        seen[days] = {key: row["editable"] for key, row in rows.items()}
+    assert seen[0].pop(own) is False
+    assert seen[0] and all(seen[0].values())
+    for days in (1, 2):
+        assert seen[days].pop(own) is False, days
+        assert seen[days] == seen[0], days
+
+    entry = _entry(world, "student", "PRESENT")
+    early = await _sheet(client, world, meeting["id"], "director", [entry])
+    assert early.status_code == 422, early.text
+    assert early.json()["detail"] == "No se pasa lista de una reunión futura"
 
 
 async def test_detail_adds_no_query_per_row(client, factory):
