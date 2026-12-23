@@ -330,11 +330,16 @@ async def _active_members(
 async def sheet_of(
     db: AsyncSession, club: Organization, meeting: ClubMeeting
 ) -> tuple[dict, bool]:
-    """-> (the meeting's frozen sheet, True), or (what would be frozen today, False)."""
+    """-> (the meeting's frozen sheet, True), or (what would be frozen today, False). A list
+    passed too late gives no points, though its marks are kept: the window of the manual
+    awards, so that nobody hands out points backwards."""
     if meeting.sheet is not None:
         return meeting.sheet, True
     club_settings, _ = await settings_of(db, club)
-    return freeze(club_settings), False
+    sheet = freeze(club_settings)
+    if meeting.held_on < _today() - timedelta(days=xp.AWARD_MAX_DAYS_BACK):
+        sheet["points_enabled"] = False
+    return sheet, False
 
 
 async def _unit_points(

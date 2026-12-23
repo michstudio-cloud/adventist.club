@@ -119,7 +119,7 @@ Lo que la app web da por cierto. Cambiar algo de aquí obliga a cambiar el plan 
 }
 ```
 
-- `sheet`: la copia congelada si la reunión ya la tiene (`frozen: true`); si no, la configuración vigente del club, que es la que se congelará al primer guardado. `marks` trae solo las activas. `legacy: true` = reunión anterior a esta función: sin marcas ni puntos de hoja.
+- `sheet`: la copia congelada si la reunión ya la tiene (`frozen: true`); si no, la configuración vigente del club, que es la que se congelará al primer guardado. `marks` trae solo las activas. `legacy: true` = reunión anterior a esta función: sin marcas ni puntos de hoja. Una reunión con más de 90 días de antigüedad se congela con los puntos apagados (misma ventana que los puntos manuales).
 - `attendees[].points`: los puntos de la fila **además** de los 5 de asistir. 0 sin fila.
 - `attendees[].unit`: la unidad guardada en la fila si hay fila; si no, la actual del miembro.
 - `attendees[].editable`: si quien pregunta puede guardar a ese miembro. En una reunión posterior a mañana es `false` en todas las filas.

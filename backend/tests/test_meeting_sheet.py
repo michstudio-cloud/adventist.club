@@ -706,12 +706,20 @@ async def test_detail_adds_no_query_per_row(client, factory):
 # ----------------------------------------------------------------------------
 # Saving the sheet (`PUT /meetings/{id}/sheet`)
 # ----------------------------------------------------------------------------
-# A week of its own per test that looks at points: the weekly cap adds up a member's meetings.
+# A week of its own per test: the weekly cap adds up a member's meetings. These are too old to
+# give points (`xp.AWARD_MAX_DAYS_BACK`): a test that looks at them asks for `_scoring_week`.
 _own_weeks = iter(range(20, 1_000))
+# All there are inside the window, after the last week, where `_meeting` puts its own by default.
+# When they run out, a new test can use a member of its own (`_newcomer`) on any recent date.
+_scoring_weeks = iter(range(2, 13))
 
 
 def _own_week() -> date:
     return TODAY - timedelta(weeks=next(_own_weeks))
+
+
+def _scoring_week() -> date:
+    return TODAY - timedelta(weeks=next(_scoring_weeks))
 
 
 def _entry(world, label: str, status: str, *marks: str, **extra) -> dict:
@@ -778,7 +786,7 @@ async def test_saving_writes_only_who_is_sent(client, world):
 
 
 async def test_first_save_freezes_the_settings(client, world, default_sheet):
-    held_on = _own_week()
+    held_on = _scoring_week()
     meeting = (await _meeting(client, world, held_on=held_on)).json()
     member = world["student"]["membership_id"]
     first = await _saved(client, world, meeting["id"], "director",
@@ -809,7 +817,7 @@ async def test_first_save_freezes_the_settings(client, world, default_sheet):
 
 
 async def test_points_come_from_the_frozen_sheet(client, world):
-    meeting = (await _meeting(client, world, held_on=_own_week())).json()
+    meeting = (await _meeting(client, world, held_on=_scoring_week())).json()
     await _saved(
         client, world, meeting["id"], "director",
         _entry(world, "student", "PRESENT", "biblia", "uniforme"),
@@ -828,7 +836,7 @@ async def test_points_come_from_the_frozen_sheet(client, world):
 
 
 async def test_saving_twice_changes_nothing(client, world):
-    meeting = (await _meeting(client, world, held_on=_own_week())).json()
+    meeting = (await _meeting(client, world, held_on=_scoring_week())).json()
     entries = [
         _entry(world, "student", "PRESENT", "uniforme", "biblia", base=None),
         # The uniform is dropped: asking for it again is still the same row.
@@ -911,7 +919,7 @@ async def test_two_saves_at_once_do_not_overwrite_each_other(client, world):
 
 
 async def test_an_entry_without_base_applies(client, world):
-    meeting = (await _meeting(client, world, held_on=_own_week())).json()
+    meeting = (await _meeting(client, world, held_on=_scoring_week())).json()
     await _saved(client, world, meeting["id"], "director", _entry(world, "student", "LATE"))
     await _saved(client, world, meeting["id"], "counselor",
                  _entry(world, "student", "PRESENT", "uniforme"))
@@ -997,7 +1005,7 @@ async def test_whole_request_failures(client, world):
 
 
 async def test_freezing_recomputes_rows_saved_by_the_old_endpoint(client, world):
-    meeting = (await _meeting(client, world, held_on=_own_week())).json()
+    meeting = (await _meeting(client, world, held_on=_scoring_week())).json()
     old = await _attendance(
         client, world, meeting["id"], "secretary", {"student": "PRESENT", "mate": "PRESENT"}
     )
@@ -1025,7 +1033,7 @@ async def _twenty_per_meeting(client, world) -> None:
 
 async def test_the_weekly_cap_holds_across_meetings(client, world, default_sheet):
     await _twenty_per_meeting(client, world)
-    held_on, member = _own_week(), world["student"]["membership_id"]
+    held_on, member = _scoring_week(), world["student"]["membership_id"]
     meetings, seen = [], []
     for _ in range(3):
         meeting = (await _meeting(client, world, held_on=held_on)).json()
@@ -1048,7 +1056,7 @@ async def test_the_weekly_cap_holds_across_meetings(client, world, default_sheet
 async def test_the_week_goes_from_monday_to_sunday(client, world, default_sheet):
     await _twenty_per_meeting(client, world)
     # The middle one of three: the weeks on both sides are this test's too.
-    _, monday, _ = _own_week(), _own_week(), _own_week()
+    _, monday, _ = _scoring_week(), _scoring_week(), _scoring_week()
     monday -= timedelta(days=monday.weekday())
     points = []
     # Sunday before, then Monday, Wednesday and Sunday of one week, then the next Monday.
@@ -1062,7 +1070,7 @@ async def test_the_week_goes_from_monday_to_sunday(client, world, default_sheet)
 
 async def test_the_weekly_cap_holds_with_saves_at_once(client, world, default_sheet):
     await _twenty_per_meeting(client, world)
-    held_on = _own_week()
+    held_on = _scoring_week()
     meetings = [(await _meeting(client, world, held_on=held_on)).json()["id"] for _ in range(4)]
     saves = await asyncio.gather(*(
         _sheet(client, world, meeting_id, "director",
@@ -1091,6 +1099,35 @@ async def test_a_legacy_meeting_gives_no_sheet_points(client, world):
     rows = await _rows(meeting["id"])
     assert set(rows) == {world["student"]["membership_id"]}
     assert _scores(rows[world["student"]["membership_id"]]) == ([], 0, 0)
+
+
+async def test_an_old_meeting_gives_no_sheet_points(client, factory, world):
+    member = await _newcomer(factory, world, "old-meeting")
+    member_id = member["membership_id"]
+    entry = _entry({"m": member}, "m", "PRESENT", "uniforme")
+
+    async def before_and_after(days_back: int) -> tuple[dict, dict]:
+        held_on = TODAY - timedelta(days=days_back)
+        meeting = (await _meeting(client, world, held_on=held_on)).json()
+        before = await _detail(client, world, meeting["id"])
+        assert before["sheet"]["frozen"] is False
+        after = await _saved(client, world, meeting["id"], "director", entry)
+        # The preview is what the save stores.
+        assert after["sheet"] == {**before["sheet"], "frozen": True}
+        return after, (await _rows(meeting["id"]))[member_id]
+
+    detail, row = await before_and_after(91)
+    assert detail["sheet"]["points_enabled"] is False
+    assert detail["sheet"]["marks"] == MEETING_MARKS and detail["sheet"]["legacy"] is False
+    assert detail["unit_points"] == []
+    assert _attendees(detail)[member_id]["points"] == 0
+    assert _scores(row) == (["uniforme"], 0, 0)
+
+    # The last day of the window of the manual awards still gives points.
+    detail, row = await before_and_after(90)
+    assert detail["sheet"]["points_enabled"] is True
+    assert [unit["points"] for unit in detail["unit_points"]] == [9]
+    assert _scores(row) == (["uniforme"], 4, 4)
 
 
 async def test_audit_carries_the_marks(client, world):
@@ -1161,7 +1198,7 @@ async def _full_week(client, world, held_on: date, membership_id: str) -> None:
 
 
 async def test_freezing_respects_the_weekly_cap(client, world):
-    held_on, member = _own_week(), world["mate"]["membership_id"]
+    held_on, member = _scoring_week(), world["mate"]["membership_id"]
     await _full_week(client, world, held_on, member)
     meeting = (await _meeting(client, world, held_on=held_on)).json()
     old = await _attendance(
@@ -1177,7 +1214,7 @@ async def test_freezing_respects_the_weekly_cap(client, world):
 
 async def test_the_weekly_cap_is_of_the_person_not_the_membership(client, world, factory):
     back = await factory.user("back", "STUDENT", world["club"]["id"])
-    held_on = _own_week()
+    held_on = TODAY
     left = await _membership(back, world["club"], unit_id=world["u1"], status="ENDED")
     await _full_week(client, world, held_on, left)
     await _membership(back, world["club"], unit_id=world["u1"])
