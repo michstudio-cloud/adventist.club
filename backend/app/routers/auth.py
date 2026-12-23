@@ -431,6 +431,11 @@ async def refresh(payload: RefreshRequest, db: AsyncSession = Depends(get_db)):
     # its age is checked against what is allowed now. A refresh token's `auth_time` is its
     # issue time (only a login mints one). Tokens from before that claim lasted 7 days.
     issued = auth_time_of(claims)
+    # A password reset ends the sessions opened before it (a token without `auth_time` reads 0).
+    # Access tokens are not checked: they live minutes.
+    cut_off = user.sessions_valid_after
+    if cut_off is not None and issued < int(cut_off.timestamp()):
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Invalid or expired refresh token")
     if issued and utcnow().timestamp() - issued > await refresh_days_for(db, user) * 86400:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Invalid or expired refresh token")
     # The new access token inherits the second factor of the session that
@@ -825,6 +830,8 @@ async def reset_password(
         raise HTTPException(status.HTTP_400_BAD_REQUEST, INVALID_RESET_MESSAGE)
 
     user.password_hash = await hash_password(payload.new_password)
+    # Whole seconds, like `auth_time`: logging in within this same second must still work.
+    user.sessions_valid_after = utcnow().replace(microsecond=0)
     await verification.invalidate_tokens(db, user.id, verification.PASSWORD_RESET)
     record_audit(
         db,

@@ -14,7 +14,8 @@ from sqlalchemy import text
 from app.config import settings
 from app.db import SessionLocal
 from app.security import TOKEN_REFRESH, create_refresh_token, decode_claims, utcnow
-from tests.conftest import DEFAULT_PASSWORD, module_factory, requires_db
+from app.services import email as email_service
+from tests.conftest import DEFAULT_PASSWORD, fetch_one, module_factory, requires_db
 
 pytestmark = requires_db
 factory = module_factory("session")
@@ -200,3 +201,77 @@ async def test_a_token_without_a_login_time_still_refreshes(client, factory, org
     )
     response = await _refresh(client, token)
     assert response.status_code == 200, response.text
+
+
+def _without_login_time(user: dict) -> str:
+    return jwt.encode(
+        {"sub": user["id"], "type": TOKEN_REFRESH, "exp": utcnow() + timedelta(days=1)},
+        settings.JWT_SECRET, algorithm=settings.JWT_ALGORITHM,
+    )
+
+
+async def _valid_after(user: dict):
+    row = await fetch_one("SELECT sessions_valid_after AS at FROM users WHERE id = :id", id=user["id"])
+    return row["at"]
+
+
+async def test_the_session_cut_off_column_exists_and_is_nullable(client):
+    row = await fetch_one(
+        "SELECT data_type, is_nullable, column_default FROM information_schema.columns"
+        " WHERE table_name = 'users' AND column_name = 'sessions_valid_after'"
+    )
+    assert row is not None
+    assert row["data_type"] == "timestamp with time zone"
+    assert row["is_nullable"] == "YES" and row["column_default"] is None
+
+
+async def test_sessions_survive_when_nobody_reset(client, factory, orgs):
+    user = await factory.user("untouched", "STUDENT", orgs["club"]["id"])
+    assert await _valid_after(user) is None
+    for token in (_issued_days_ago(user, 1, 30), _without_login_time(user)):
+        response = await _refresh(client, token)
+        assert response.status_code == 200, response.text
+
+
+async def test_a_password_reset_ends_earlier_sessions(client, factory, orgs, monkeypatch):
+    async def fake_send(to, name, code, token, host=None, **brand):
+        return True
+
+    monkeypatch.setattr(email_service, "send_password_reset_email", fake_send)
+    user = await factory.user("lost-phone", "STUDENT", orgs["club"]["id"])
+    earlier = _issued_days_ago(user, 1, 30)
+    legacy = _without_login_time(user)
+    assert (await _refresh(client, earlier)).status_code == 200
+
+    asked = await client.post(f"{AUTH}/forgot-password", json={"email": user["email"]})
+    assert asked.status_code == 200, asked.text
+    row = await fetch_one(
+        "SELECT token FROM email_verifications"
+        " WHERE user_id = :id AND type = 'password_reset' AND used = false",
+        id=user["id"],
+    )
+    new_password = "BrandNew-Pass9"
+    done = await client.post(
+        f"{AUTH}/reset-password", json={"token": row["token"], "new_password": new_password}
+    )
+    assert done.status_code == 200, done.text
+
+    for token in (earlier, legacy):
+        refused = await _refresh(client, token)
+        assert refused.status_code == 401, refused.text
+        assert refused.json()["detail"] == "Invalid or expired refresh token"
+
+    login = await client.post(
+        f"{AUTH}/login", json={"email": user["email"], "password": new_password}
+    )
+    assert login.status_code == 200, login.text
+    assert (await _refresh(client, login.json()["refresh_token"])).status_code == 200
+
+    # `auth_time` has whole seconds: a login in the very second of the reset is not earlier.
+    cut_off = await _valid_after(user)
+    assert cut_off.microsecond == 0
+    second = int(cut_off.timestamp())
+    same = create_refresh_token(user["id"], auth_time=second, days=30)
+    before = create_refresh_token(user["id"], auth_time=second - 1, days=30)
+    assert (await _refresh(client, same)).status_code == 200
+    assert (await _refresh(client, before)).status_code == 401

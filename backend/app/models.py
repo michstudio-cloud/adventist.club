@@ -319,6 +319,9 @@ class User(Base):
     # force, so `rbac.is_verified_leader` is a pure function. Written ONLY by
     # app/services/church_letters.py and app/services/memberships.py.
     leader_verified_until: Mapped[date | None] = mapped_column(Date)
+    # 037_sessions_valid_after.sql: refresh tokens of logins before this are refused (set by a
+    # password reset).
+    sessions_valid_after: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     # 008g_notify_progress.sql (E9): switches OFF the portfolio progress e-mails.
     # Security, invitation, consent and membership decisions are never silenced.
     notify_progress: Mapped[bool] = mapped_column(Boolean, server_default="true")
