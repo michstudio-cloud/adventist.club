@@ -605,6 +605,14 @@ async def test_editable_follows_the_saving_rules(client, world):
         assert seen and not any(seen.values()), actor
 
 
+async def test_nothing_is_editable_in_a_future_meeting(client, world):
+    for days, expected in ((2, False), (1, True)):
+        meeting = (await _meeting(client, world, held_on=TODAY + timedelta(days=days))).json()
+        rows = _attendees(await _detail(client, world, meeting["id"]))
+        assert rows.pop(world["director"]["membership_id"])["editable"] is False
+        assert rows and {row["editable"] for row in rows.values()} == {expected}, days
+
+
 async def test_detail_adds_no_query_per_row(client, factory):
     # A club of its own: thirty more members must not show up in the other tests.
     club = await factory.org("club-np", "club", await factory.org("assoc-np", "association"))
