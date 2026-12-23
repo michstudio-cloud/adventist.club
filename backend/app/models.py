@@ -1190,7 +1190,7 @@ class ClubMeeting(Base):
 
 class ClubAttendance(Base):
     """The status of one member in one meeting. What earns XP is the `activity_logs` row
-    that a PRESENT entry keeps in step (`app/services/attendance.py`)."""
+    that an attended (PRESENT or LATE) entry keeps in step (`app/services/attendance.py`)."""
 
     __tablename__ = "club_attendance"
 

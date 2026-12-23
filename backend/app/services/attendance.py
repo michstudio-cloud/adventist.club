@@ -1,10 +1,10 @@
 """«Pasar lista» por reunión (Bloque H §2).
 
-A meeting (`club_meetings`) has a list (`club_attendance`: PRESENT | ABSENT | JUSTIFIED per
-membership). The list is what the club reads; what earns XP and counts for an `HOURS`
-requirement is still `activity_logs`, so every PRESENT entry keeps exactly one
-`ATTENDANCE` `APPROVED` log (quantity 1, `performed_on = held_on`, `meeting_id`) and every
-other status keeps none. Writing the list again with the same content changes nothing.
+A meeting (`club_meetings`) has a list (`club_attendance`: PRESENT | LATE | ABSENT | JUSTIFIED
+per membership). The list is what the club reads; what earns XP and counts for an `HOURS`
+requirement is still `activity_logs`, so every entry that attended (PRESENT or LATE) keeps
+exactly one `ATTENDANCE` `APPROVED` log (quantity 1, `performed_on = held_on`, `meeting_id`)
+and every other status keeps none. Writing the list again with the same content changes nothing.
 
 Who records: the director and the secretary for the whole club, a counselor for their own
 unit (`rbac.can_record_attendance`). Nobody records themselves — the log is an approval,
@@ -35,9 +35,9 @@ from app.security import COUNSELOR, utcnow
 from app.services import units as unit_service
 from app.services import xp
 from app.services.audit import record_audit
+from app.services.meeting_sheet import ATTENDED, row_points
 
 MEETING = "CLUB_MEETING"
-PRESENT, ABSENT, JUSTIFIED = "PRESENT", "ABSENT", "JUSTIFIED"
 ATTENDANCE, APPROVED = "ATTENDANCE", "APPROVED"
 ROSTER_WINDOW_DAYS = 90
 SUMMARY_DEFAULT_DAYS = 90
@@ -51,6 +51,13 @@ OWN_ENTRY = "Nadie pasa lista de sí mismo: otra persona del club marca tu asist
 NOT_ACTIVE = "Sólo se pasa lista de miembros activos del club"
 MINOR_WITHOUT_LETTER = "Sin carta de iglesia vigente no se pasa lista de menores"
 MEMBERSHIP_NOT_FOUND = "Membresía no encontrada en este club"
+# Why one entry is refused (`entry_refusal`) -> what `record` answers.
+_REFUSALS = {
+    "own_entry": (status.HTTP_403_FORBIDDEN, OWN_ENTRY),
+    "not_active": (status.HTTP_400_BAD_REQUEST, NOT_ACTIVE),
+    "outside_unit": (status.HTTP_403_FORBIDDEN, OUTSIDE_UNIT),
+    "minor_without_letter": (status.HTTP_403_FORBIDDEN, MINOR_WITHOUT_LETTER),
+}
 KIND_LABELS = {"REUNION": "Reunión", "CAMPAMENTO": "Campamento", "SERVICIO": "Servicio", "OTRO": "Actividad"}
 
 
@@ -59,8 +66,8 @@ def _today() -> date:
 
 
 def pct(present: int, meetings: int) -> float | None:
-    """Present over the meetings the person was on the list of (a JUSTIFIED absence counts
-    as a meeting). None without any meeting."""
+    """Attended (PRESENT or LATE) over the meetings the person was on the list of (a JUSTIFIED
+    absence counts as a meeting). None without any meeting."""
     return round(present * 100.0 / meetings, 1) if meetings else None
 
 
@@ -92,9 +99,31 @@ async def reading_scope(
     return units, (not manages and not may_handle_minors(actor))
 
 
+def entry_refusal(
+    actor: User, scope: set[uuid.UUID] | None, membership: ClubMembership, member: User
+) -> str | None:
+    """Why `actor`, recording within `scope` (`recording_scope`), may not write the entry of
+    this member: the code the web app reads, or None when they may."""
+    if member.id == actor.id:
+        return "own_entry"
+    if membership.status != "ACTIVE":
+        return "not_active"
+    if scope is not None and membership.unit_id not in scope:
+        return "outside_unit"
+    if is_minor_user(member) and not may_handle_minors(actor):
+        return "minor_without_letter"
+    return None
+
+
 # ----------------------------------------------------------------------------
 # Meetings
 # ----------------------------------------------------------------------------
+def is_future(meeting: ClubMeeting) -> bool:
+    """Too early to pass its list. One day of slack: a club east of Greenwich is already on
+    the next day."""
+    return meeting.held_on > _today() + timedelta(days=1)
+
+
 async def get_meeting(db: AsyncSession, club: Organization, meeting_id: uuid.UUID) -> ClubMeeting:
     stmt = select(ClubMeeting).where(ClubMeeting.id == meeting_id, ClubMeeting.club_id == club.id)
     meeting = (await db.execute(stmt)).scalar_one_or_none()
@@ -259,13 +288,21 @@ async def record(
     request: Request | None = None,
 ) -> None:
     """REPLACE the list of `meeting` within what `actor` may record (the whole club, or
-    their units; never their own entry) and keep `activity_logs` in step. Idempotent."""
+    their units; never their own entry) and keep `activity_logs` in step. Idempotent.
+
+    This is the save of the previous app: it sets no marks and freezes no sheet. A row the
+    sheet had already scored is scored again for its new status."""
     scope = await recording_scope(db, actor, club)
-    if meeting.held_on > _today():
+    if is_future(meeting):
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, FUTURE_MEETING)
 
     # Serializes two people passing the list of the same meeting at once.
-    await db.execute(select(ClubMeeting.id).where(ClubMeeting.id == meeting.id).with_for_update())
+    # The frozen sheet is read under the lock: `meeting` may be older than it.
+    sheet = (
+        await db.execute(
+            select(ClubMeeting.sheet).where(ClubMeeting.id == meeting.id).with_for_update()
+        )
+    ).scalar_one()
 
     requested = (
         await db.execute(
@@ -277,54 +314,60 @@ async def record(
     if len(requested) != len(entries):
         raise HTTPException(status.HTTP_404_NOT_FOUND, MEMBERSHIP_NOT_FOUND)
     for membership, member in requested:
-        if member.id == actor.id:
-            raise HTTPException(status.HTTP_403_FORBIDDEN, OWN_ENTRY)
-        if membership.status != "ACTIVE":
-            raise HTTPException(status.HTTP_400_BAD_REQUEST, NOT_ACTIVE)
-        if scope is not None and membership.unit_id not in scope:
-            raise HTTPException(status.HTTP_403_FORBIDDEN, OUTSIDE_UNIT)
-        if is_minor_user(member) and not may_handle_minors(actor):
-            raise HTTPException(status.HTTP_403_FORBIDDEN, MINOR_WITHOUT_LETTER)
+        refusal = entry_refusal(actor, scope, membership, member)
+        if refusal is not None:
+            raise HTTPException(*_REFUSALS[refusal])
 
     # What is on the list today, with who it is about.
     existing = {
-        membership.id: (entry, membership)
-        for entry, membership in (
+        membership.id: (entry, membership, member)
+        for entry, membership, member in (
             await db.execute(
-                select(ClubAttendance, ClubMembership)
+                select(ClubAttendance, ClubMembership, User)
                 .join(ClubMembership, ClubMembership.id == ClubAttendance.membership_id)
+                .join(User, User.id == ClubMembership.user_id)
                 .where(ClubAttendance.meeting_id == meeting.id)
             )
         ).all()
     }
-    # Within the caller's reach and not in the payload: off the list.
+    # Not in the payload although the caller could have sent it: off the list. A row they
+    # could not send (someone who left the club, a minor hidden from them) stays.
     removed = [
         (entry, membership)
-        for membership_id, (entry, membership) in existing.items()
+        for membership_id, (entry, membership, member) in existing.items()
         if membership_id not in entries
-        and membership.user_id != actor.id
-        and (scope is None or membership.unit_id in scope)
+        and entry_refusal(actor, scope, membership, member) is None
     ]
 
     now = utcnow()
-    changes: list[tuple[ClubMembership, str | None, str | None]] = []
+    # (membership, status before, status after, marks before, marks after)
+    changes: list[tuple[ClubMembership, str | None, str | None, list, list]] = []
     for membership, _ in requested:
         new_status = entries[membership.id]
         previous = existing.get(membership.id)
         old_status = previous[0].status if previous else None
         if old_status == new_status:
             continue
+        row = {"status": new_status, "recorded_by_id": actor.id, "recorded_at": now,
+               "unit_id": membership.unit_id}
+        old_marks = previous[0].marks if previous else []
+        new_marks = old_marks
+        # Only a row the sheet had scored: this save never gives points to one that had none.
+        if previous and (old_marks or previous[0].points or previous[0].conduct_points):
+            new_marks, points, conduct = (
+                row_points(sheet, new_status, old_marks) if sheet is not None else ([], 0, 0)
+            )
+            row.update(marks=new_marks, points=points, conduct_points=conduct)
         stmt = pg_insert(ClubAttendance).values(
-            meeting_id=meeting.id, membership_id=membership.id, status=new_status,
-            recorded_by_id=actor.id, recorded_at=now,
+            meeting_id=meeting.id, membership_id=membership.id, **row
         )
         await db.execute(
             stmt.on_conflict_do_update(
                 index_elements=[ClubAttendance.meeting_id, ClubAttendance.membership_id],
-                set_={"status": new_status, "recorded_by_id": actor.id, "recorded_at": now},
+                set_=row,
             )
         )
-        changes.append((membership, old_status, new_status))
+        changes.append((membership, old_status, new_status, old_marks, new_marks))
     for entry, membership in removed:
         await db.execute(
             delete(ClubAttendance).where(
@@ -332,12 +375,12 @@ async def record(
                 ClubAttendance.membership_id == membership.id,
             )
         )
-        changes.append((membership, entry.status, None))
+        changes.append((membership, entry.status, None, entry.marks, []))
 
     if not changes:
         return
-    for membership, old_status, new_status in changes:
-        await _sync_log(db, club, meeting, membership.user_id, new_status == PRESENT, actor, now)
+    for membership, old_status, new_status, old_marks, new_marks in changes:
+        await _sync_log(db, club, meeting, membership.user_id, new_status in ATTENDED, actor, now)
         # One audit row per member: the trail of each minor has to be complete on its own.
         record_audit(
             db,
@@ -347,13 +390,14 @@ async def record(
             actor=actor,
             metadata={"club_id": str(club.id), "membership_id": str(membership.id),
                       "user_id": str(membership.user_id), "from": old_status, "to": new_status,
+                      "marks_from": old_marks, "marks_to": new_marks,
                       "held_on": meeting.held_on.isoformat()},
             request=request,
         )
     await db.flush()
     from app.services import portfolio_links
 
-    for user_id in dict.fromkeys(membership.user_id for membership, _, _ in changes):
+    for user_id in dict.fromkeys(membership.user_id for membership, *_ in changes):
         # The sum of attendance moved: a `HOURS` requirement may complete, or come back,
         # and the XP cached for this person is stale.
         await portfolio_links.sync(db, actor, user_id=user_id, request=request)
@@ -365,16 +409,16 @@ async def _sync_log(
     club: Organization,
     meeting: ClubMeeting,
     user_id: uuid.UUID,
-    present: bool,
+    attended: bool,
     actor: User,
     now,
 ) -> None:
-    """Exactly one APPROVED ATTENDANCE log while present; none otherwise."""
+    """Exactly one APPROVED ATTENDANCE log while attended; none otherwise."""
     stmt = select(ActivityLog).where(
         ActivityLog.meeting_id == meeting.id, ActivityLog.user_id == user_id
     )
     log = (await db.execute(stmt)).scalar_one_or_none()
-    if not present:
+    if not attended:
         if log is not None:
             await db.delete(log)
         return
@@ -413,8 +457,8 @@ async def tallies(
     ends_on: date,
     membership_ids: list[uuid.UUID] | None = None,
 ) -> dict[uuid.UUID, tuple[int, int]]:
-    """-> {membership_id: (meetings on the list, present)} in ONE query."""
-    present = func.count().filter(ClubAttendance.status == PRESENT)
+    """-> {membership_id: (meetings on the list, attended)} in ONE query."""
+    present = func.count().filter(ClubAttendance.status.in_(ATTENDED))
     stmt = (
         select(ClubAttendance.membership_id, func.count(), present)
         .join(ClubMeeting, ClubMeeting.id == ClubAttendance.meeting_id)

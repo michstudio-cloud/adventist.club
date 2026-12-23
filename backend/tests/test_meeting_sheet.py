@@ -1,9 +1,11 @@
-"""The meeting sheet through the API: each club's settings for it.
+"""The meeting sheet through the API: each club's settings for it, the «late» status and
+the previous save.
 
 The pure rules are in `test_meeting_sheet_rules.py`. The world is one club with its staff, two
 students in different units, a minor with a guardian, and people of another club. A test that
 changes the sheet settings of a club asks for `default_sheet`: the others count on the defaults.
 """
+import json
 import uuid
 from datetime import date, timedelta
 
@@ -11,7 +13,9 @@ import pytest
 import pytest_asyncio
 from sqlalchemy import text
 
+from app.config import settings
 from app.db import SessionLocal
+from app.services.meeting_sheet import default_settings, freeze
 from tests.conftest import fetch_all, fetch_one, module_factory, requires_db
 
 CLUBS = "/api/v1/clubs"
@@ -289,3 +293,147 @@ async def test_settings_body_is_validated(client, world, default_sheet):
     ):
         refused = await _put_settings(client, world, "director", body)
         assert refused.status_code == 422, (body, refused.text)
+
+
+# ----------------------------------------------------------------------------
+# «Tarde» and the previous save (`PUT …/attendance`)
+# ----------------------------------------------------------------------------
+@pytest.fixture
+def enforced(monkeypatch):
+    """Turns leader verification on for one test (as in `test_leader_verification.py`)."""
+    monkeypatch.setattr(
+        settings, "LEADER_VERIFICATION_ENFORCED_FROM", date.today() - timedelta(days=1)
+    )
+
+
+async def _rows(meeting_id: str) -> dict[str, dict]:
+    """The meeting's sheet rows, by membership id."""
+    rows = await fetch_all(
+        "SELECT membership_id, status, marks, points, conduct_points, unit_id"
+        " FROM club_attendance WHERE meeting_id = :m", m=uuid.UUID(meeting_id),
+    )
+    return {str(row["membership_id"]): row for row in rows}
+
+
+async def test_late_counts_as_attended(client, world):
+    # A date of its own: the summary below counts this meeting only.
+    held_on = TODAY - timedelta(days=60)
+    meeting = (await _meeting(client, world, held_on=held_on)).json()
+    logs = (
+        "SELECT category, status FROM activity_logs WHERE meeting_id = :m AND user_id = :u"
+    )
+    ids = {"m": uuid.UUID(meeting["id"]), "u": uuid.UUID(world["student"]["id"])}
+
+    late = await _attendance(client, world, meeting["id"], "director", {"student": "LATE"})
+    assert late.status_code == 200, late.text
+    assert late.json()["counts"]["late"] == 1 and late.json()["counts"]["present"] == 0
+    assert [dict(row) for row in await fetch_all(logs, **ids)] == [
+        {"category": "ATTENDANCE", "status": "APPROVED"}
+    ]
+
+    summary = await client.get(
+        _url(world, "/attendance/summary"),
+        params={"from": held_on.isoformat(), "to": held_on.isoformat()},
+        headers=world["director"]["headers"],
+    )
+    assert summary.status_code == 200, summary.text
+    (member,) = [
+        row for row in summary.json()["members"]
+        if row["membership_id"] == world["student"]["membership_id"]
+    ]
+    assert (member["meetings"], member["present"], member["pct"]) == (1, 1, 100.0)
+
+    absent = await _attendance(client, world, meeting["id"], "director", {"student": "ABSENT"})
+    assert absent.status_code == 200, absent.text
+    assert await fetch_all(logs, **ids) == []
+
+
+async def test_the_old_save_never_deletes_what_the_caller_cannot_send(client, world, enforced):
+    # A member who has left the club since the list was saved.
+    meeting = (await _meeting(client, world)).json()
+    saved = await _attendance(
+        client, world, meeting["id"], "director", {"student": "PRESENT", "mate": "LATE"}
+    )
+    assert saved.status_code == 200, saved.text
+    gone = uuid.UUID(world["mate"]["membership_id"])
+    await _exec("UPDATE club_memberships SET status = 'ENDED' WHERE id = :id", id=gone)
+    try:
+        again = await _attendance(
+            client, world, meeting["id"], "director", {"student": "PRESENT"}
+        )
+        assert again.status_code == 200, again.text
+        assert (await _rows(meeting["id"]))[str(gone)]["status"] == "LATE"
+    finally:
+        await _exec("UPDATE club_memberships SET status = 'ACTIVE' WHERE id = :id", id=gone)
+
+    # A minor the counselor, without a church letter, is not shown.
+    meeting = (await _meeting(client, world)).json()
+    saved = await _attendance(
+        client, world, meeting["id"], "director", {"student": "PRESENT", "minor": "PRESENT"}
+    )
+    assert saved.status_code == 200, saved.text
+    again = await _attendance(client, world, meeting["id"], "counselor", {"student": "ABSENT"})
+    assert again.status_code == 200, again.text
+    rows = await _rows(meeting["id"])
+    assert rows[world["minor"]["membership_id"]]["status"] == "PRESENT"
+    assert rows[world["student"]["membership_id"]]["status"] == "ABSENT"
+
+
+async def test_tomorrow_is_not_the_future(client, world):
+    for days, expected in ((1, 200), (2, 422)):
+        meeting = (await _meeting(client, world, held_on=TODAY + timedelta(days=days))).json()
+        saved = await _attendance(client, world, meeting["id"], "director", {"student": "PRESENT"})
+        assert saved.status_code == expected, (days, saved.text)
+    assert saved.json()["detail"] == "No se pasa lista de una reunión futura"
+
+
+async def test_the_old_save_stamps_the_unit(client, world):
+    meeting = (await _meeting(client, world)).json()
+    saved = await _attendance(
+        client, world, meeting["id"], "director", {"student": "PRESENT", "mate": "ABSENT"}
+    )
+    assert saved.status_code == 200, saved.text
+    rows = await _rows(meeting["id"])
+    for label, unit in (("student", "u1"), ("mate", "u2")):
+        row = rows[world[label]["membership_id"]]
+        assert str(row["unit_id"]) == world[unit], label
+        assert (row["marks"], row["points"], row["conduct_points"]) == ([], 0, 0), label
+    frozen = await fetch_one(
+        "SELECT sheet IS NULL AS unfrozen FROM club_meetings WHERE id = :id",
+        id=uuid.UUID(meeting["id"]),
+    )
+    assert frozen["unfrozen"] is True
+
+
+async def test_the_old_save_recomputes_a_row_that_had_marks(client, world):
+    meeting = (await _meeting(client, world)).json()
+    meeting_id = uuid.UUID(meeting["id"])
+    await _exec(
+        "UPDATE club_meetings SET sheet = CAST(:sheet AS jsonb) WHERE id = :id",
+        sheet=json.dumps(freeze(default_settings(False))), id=meeting_id,
+    )
+    # One row with marks, and one that earned punctuality alone.
+    for label, marks, points in (("student", ["uniforme", "cuota"], 4), ("mate", [], 2)):
+        await _exec(
+            "INSERT INTO club_attendance (meeting_id, membership_id, status, marks, points,"
+            " conduct_points) VALUES (:m, :member, 'PRESENT', CAST(:marks AS jsonb), :p, :p)",
+            m=meeting_id, member=uuid.UUID(world[label]["membership_id"]),
+            marks=json.dumps(marks), p=points,
+        )
+
+    saved = await _attendance(
+        client, world, meeting["id"], "director", {"student": "ABSENT", "mate": "ABSENT"}
+    )
+    assert saved.status_code == 200, saved.text
+    rows = await _rows(meeting["id"])
+    for label, marks in (("student", ["cuota"]), ("mate", [])):
+        row = rows[world[label]["membership_id"]]
+        assert (row["marks"], row["points"], row["conduct_points"]) == (marks, 0, 0), label
+
+    audit = await fetch_one(
+        "SELECT metadata_json FROM audit_log WHERE action = 'ATTENDANCE_RECORD'"
+        " AND entity_id = :id AND metadata_json->>'membership_id' = :member",
+        id=meeting["id"], member=world["student"]["membership_id"],
+    )
+    assert audit["metadata_json"]["marks_from"] == ["uniforme", "cuota"]
+    assert audit["metadata_json"]["marks_to"] == ["cuota"]
