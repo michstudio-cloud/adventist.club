@@ -335,22 +335,31 @@ aplicado en producción y nada se ha desplegado**.
   rechazos por entrada, y no borra a nadie por no venir. El `PUT …/attendance` anterior sigue, acepta `LATE` y ya no
   borra las filas que quien guarda no podía enviar.
 - Los puntos de la hoja llegan al nivel personal, a la barra de buena conducta y a la puntuación del club; los puntos
-  manuales positivos que la hoja ya da se rechazan (409 `category_on_sheet`).
+  manuales positivos que la hoja ya da se rechazan (409 `category_on_sheet`) cuando el club ya usa la hoja.
 - Detalle de la reunión con marcas, puntos, puntos por unidad y plan de cada unidad; programa de la reunión
   (`PATCH …/meetings/{mid}`), reuniones hasta 180 días adelante y plan por unidad.
 - Sesión: 30 días para miembros y personal de club; administración sigue en 7.
 
 **Orden de publicación (obligatorio, `main` se despliega solo)**
 
-1. `backend/migrations/036_meeting_sheet.sql` y después `backend/migrations/037_sessions_valid_after.sql` en la base de
-   producción, **antes** de fusionar. Con el código nuevo sobre una base sin la 037 falla toda lectura de cuentas (la
-   API autenticada entera); sin la 036 fallan las reuniones.
-2. Aplicar la 036 a una hora en que la fecha UTC del servidor sea la misma que la fecha local de los clubes (en México,
-   antes de las 18:00): la 036 marca como «heredada» toda reunión con fecha anterior a `CURRENT_DATE`, y pasada la
-   medianoche UTC marcaría la reunión preparada para hoy que todavía no tiene lista.
-3. Fusionar y desplegar la API.
-4. Desplegar la app web poco después. Mientras la app anterior siga en uso, las listas que guarde quedan sin copia de
-   configuración y reciben sus puntos la primera vez que la hoja nueva las guarde (decisión 1 del plan).
+0. Antes de nada, cuándo: las dos migraciones se aplican en producción cuando ningún club está en reunión y a una hora
+   en que la fecha UTC del servidor sea la fecha local de los clubes (en México, antes de las 18:00). Es condición del
+   paso 2, no un paso posterior. Motivos: la 036 marca como «heredada» toda reunión con fecha anterior a
+   `CURRENT_DATE`, y pasada la medianoche UTC marcaría la reunión preparada para hoy que todavía no tiene lista; y una
+   lista que la app anterior guarde entre «036 aplicada» y «código nuevo desplegado» queda con la unidad vacía en sus
+   filas (el relleno de `unit_id` es de una sola vez) y se verá sin unidad en el detalle.
+1. Ensayo: aplicar `backend/migrations/036_meeting_sheet.sql` y `backend/migrations/037_sessions_valid_after.sql`
+   primero sobre una copia de la base de producción (una rama de Neon) y anotar cuántas reuniones quedan «heredadas» y
+   cuánto tarda.
+2. Aplicar en producción la 036 y después la 037, **antes** de fusionar, con `SET lock_timeout = '5s'` en la sesión: la
+   037 pide un bloqueo exclusivo breve sobre `users`, la tabla más consultada, y sin tope haría cola detrás de
+   cualquier transacción larga. Si vence, se reintenta; las dos son idempotentes.
+3. Fusionar y desplegar la API en cuanto termine el paso 2. Con el código nuevo sobre una base sin la 037 falla toda
+   lectura de cuentas (la API autenticada entera); sin la 036 fallan las reuniones.
+4. Desplegar la app web. Mientras tanto la app anterior sigue funcionando igual: sus listas no dan puntos de hoja
+   (quedan sin copia de configuración y los reciben la primera vez que la hoja nueva las guarde, si la reunión no tiene
+   más de 90 días), y los puntos manuales de puntualidad y uniforme siguen entrando hasta que el club guarde su primera
+   hoja con puntos en la app nueva.
 5. Nodos de evento: actualizarlos **después** de la nube, nunca antes (un nodo actualizado contra una nube sin
    actualizar recibe 422 al subir cuentas). Un nodo en campo que use la sincronización manual necesita la 037 (se la
    aplica su propia actualización); hasta entonces la exportación y la importación manuales se detienen con
@@ -358,6 +367,10 @@ aplicado en producción y nada se ha desplegado**.
    `nodo_egreso` ya incluye.
 6. Comprobar en el servicio de producción que `REFRESH_TOKEN_EXPIRE_DAYS` no está definida o vale 7: es la duración de
    la sesión de las cuentas de administración.
+
+**Vuelta atrás.** Si hay que volver al código anterior después de que la app nueva haya guardado filas con estado
+«tarde», el código anterior falla al leer esas reuniones (su conteo no conoce `late`). La vuelta atrás de la 036 solo es
+segura con el código anterior ya desplegado y sin filas `LATE` (o convirtiéndolas antes a `PRESENT`).
 
 **Lo que se añadió sobre el diseño aprobado (decisiones tomadas al construir, para que el propietario las revise)**
 
@@ -375,6 +388,14 @@ aplicado en producción y nada se ha desplegado**.
 - Un envío sin entradas (`entries: []`) no congela la reunión.
 - El tope semanal de 50 es por persona en el club, no por membresía.
 - En una reunión posterior a mañana, ninguna fila es `editable`.
+- Los puntos manuales de puntualidad y uniforme solo se rechazan cuando el club ya guardó una hoja con puntos; hasta
+  entonces entran como siempre y `covered_categories` es `[]`.
+- Una reunión con más de 90 días no da puntos de hoja (la misma ventana que los puntos manuales): se congela con los
+  puntos apagados y conserva sus marcas.
+- La app anterior puede volver a guardar una lista que contiene a alguien que ya salió del club: si su estado es el
+  mismo que hay guardado, esa fila se deja como está; cambiarlo se sigue rechazando.
+- Congelar la hoja deja una fila de auditoría (`MEETING_SHEET_FREEZE`) con la configuración copiada y cuántas filas se
+  recalcularon.
 
 **Anotado y fuera de este sprint**
 
@@ -401,6 +422,11 @@ aplicado en producción y nada se ha desplegado**.
       `tests/test_event_history.py::test_coordination_sees_every_point_newest_first`.
 - [ ] La migración 036 no tiene prueba automática de la marca «heredada» ni del relleno de `unit_id` (se comprobaron
       una vez a mano sobre filas reales, en una transacción revertida).
+- [ ] `unit_points` y los conteos (`counts`) de la reunión incluyen las filas de miembros que quien lee no puede ver: en
+      una unidad de un solo miembro, el total revela los puntos de ese menor.
+- [ ] Un consejero que puede crear una reunión fija su programa inicial; solo el `PATCH` está reservado a dirección y
+      secretaría.
+- [ ] `recording_scope` se calcula dos veces por petición en las rutas nuevas de escritura.
 
 ## Pendiente — backend
 

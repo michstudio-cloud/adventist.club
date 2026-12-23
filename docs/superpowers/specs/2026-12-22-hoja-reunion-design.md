@@ -442,3 +442,13 @@ Se añadió sobre lo aprobado, para que el propietario lo revise:
 - Un envío sin entradas (`entries: []`) no congela la reunión.
 - El tope semanal de 50 es por persona en el club, no por membresía.
 - En una reunión posterior a mañana, ninguna fila es `editable`.
+- Los puntos manuales de puntualidad y uniforme solo se rechazan cuando el club ya guardó una hoja con puntos; hasta
+  entonces entran como siempre y `covered_categories` es `[]`.
+- Una reunión con más de 90 días no da puntos de hoja (la misma ventana que los puntos manuales): se congela con los
+  puntos apagados y conserva sus marcas.
+- La app anterior puede volver a guardar una lista que contiene a alguien que ya salió del club: si su estado es el
+  mismo que hay guardado, esa fila se deja como está; cambiarlo se sigue rechazando.
+- Congelar la hoja deja una fila de auditoría (`MEETING_SHEET_FREEZE`) con la configuración copiada y cuántas filas se
+  recalcularon.
+- El orden de publicación de la sección 13 tiene ahora dos migraciones (036 y 037). El orden que manda es el de
+  `docs/ESTADO.md`.
