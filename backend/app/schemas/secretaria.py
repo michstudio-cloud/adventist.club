@@ -7,7 +7,7 @@ import uuid as uuid_module
 from datetime import date, datetime
 from typing import Literal
 
-from pydantic import BaseModel, Field, field_validator, model_serializer, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from app.schemas.ministry import MinistryRef
 from app.schemas.org import OrgRef
@@ -100,15 +100,6 @@ class MeetingCounts(BaseModel):
     late: int = 0
     absent: int = 0
     justified: int = 0
-
-    @model_serializer(mode="wrap")
-    def _late_only_when_any(self, handler):
-        """`late` is left out while nobody was late: a list saved by the previous app
-        answers what it always did."""
-        data = handler(self)
-        if not data.get("late"):
-            data.pop("late", None)
-        return data
 
 
 class MeetingOut(BaseModel):

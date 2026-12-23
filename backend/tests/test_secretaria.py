@@ -334,7 +334,7 @@ async def test_meeting_creation_matrix_and_uniqueness(client, world):
     assert created.status_code == 201, created.text
     body = created.json()
     assert body["held_on"] == held_on.isoformat() and body["kind"] == "REUNION"
-    assert body["counts"] == {"present": 0, "absent": 0, "justified": 0}
+    assert body["counts"] == {"present": 0, "late": 0, "absent": 0, "justified": 0}
 
     duplicate = await _meeting(client, world, "secretary", held_on=held_on, title="  investidura ")
     assert duplicate.status_code == 409
@@ -366,7 +366,7 @@ async def test_attendance_is_idempotent_and_mirrors_activity_logs(client, world)
     first = await _attendance(client, world, meeting["id"], "director",
                               {"student": "PRESENT", "mate": "ABSENT", "minor": "JUSTIFIED"})
     assert first.status_code == 200, first.text
-    assert first.json()["counts"] == {"present": 1, "absent": 1, "justified": 1}
+    assert first.json()["counts"] == {"present": 1, "late": 0, "absent": 1, "justified": 1}
     logs = await _meeting_logs(meeting["id"])
     assert len(logs) == 1
     log = logs[0]
@@ -501,7 +501,7 @@ async def test_meeting_detail_and_list(client, world):
     )
     assert listed.status_code == 200
     rows = [row for row in listed.json() if row["id"] == meeting["id"]]
-    assert rows and rows[0]["counts"] == {"present": 1, "absent": 0, "justified": 1}
+    assert rows and rows[0]["counts"] == {"present": 1, "late": 0, "absent": 0, "justified": 1}
     assert all(row["held_on"] == held_on.isoformat() for row in listed.json())
     for actor in ("student", "stranger", "director_b"):
         assert (await client.get(_url(world, "/meetings"),
