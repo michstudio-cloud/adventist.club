@@ -277,8 +277,8 @@ las invitaciones de cualquier organización podrían llevar a él.
 **Decisiones pendientes del propietario**
 
 - [ ] ¿Puede el enlace de consentimiento del tutor ir alguna vez al dominio del club? Hoy, nunca.
-- [ ] Las sesiones no se invalidan al desactivar un dominio: los refresh tokens son JWT de 7 días sin registro en el
-      servidor. La spec (§13) lo prometía y ninguna tarea lo hizo. Hace falta antes del segundo club.
+- [ ] Las sesiones no se invalidan al desactivar un dominio: los refresh tokens son JWT de 7 días (30 para cuentas que no son de administración cuando se publique la hoja completa)
+      sin registro en el servidor. La spec (§13) lo prometía y ninguna tarea lo hizo. Hace falta antes del segundo club.
 
 **Riesgo de fondo y operación**
 

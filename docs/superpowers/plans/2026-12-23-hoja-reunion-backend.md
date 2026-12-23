@@ -139,7 +139,7 @@ Lo que la app web da por cierto. Cambiar algo de aquí obliga a cambiar el plan 
 ```
 
 - `base`: lo que el cliente veía para ese miembro (`null` = no tenía fila). Sin la clave, la entrada se aplica sobre lo que haya.
-- `entries`, y `marks` en cada entrada, son claves obligatorias. Una marca repetida, más de 6 marcas o una clave desconocida son un 422 de toda la petición.
+- `entries`, y `marks` en cada entrada, son claves obligatorias. Una marca repetida, más de 6 marcas o un campo desconocido en el cuerpo son un 422 de toda la petición (una marca que la reunión no tiene rechaza solo esa entrada: `unknown_mark`).
 - Con `entries: []` responde 200, no escribe nada y no congela la reunión.
 - Respuesta 200: `MeetingDetail` (como arriba) más
 
