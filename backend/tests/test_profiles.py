@@ -724,8 +724,9 @@ async def test_profile_assembly_query_budget(client, world, portfolio):
     finally:
         event.remove(engine.sync_engine, "before_cursor_execute", count)
     assert response.status_code == 200
-    # user, organizations, guardianships, enrollments, certificates, activity, awards, categories
-    assert len(statements) <= 8, statements
+    # user, organizations, guardianships, enrollments, certificates, activity, awards, sheet
+    # points, categories
+    assert len(statements) <= 9, statements
 
 
 # ----------------------------------------------------------------------------
@@ -813,9 +814,15 @@ async def test_conduct_bar_window_and_bounds(client, factory, world):
         {"category": "conducta", "points": 20},
         {"category": "puntualidad", "points": -5},
         {"category": "participacion", "points": 10},                           # not in the bar
-        {"category": "uniforme", "points": 3, "occurred_on": today - timedelta(days=55)},  # inside
     ):
         assert (await _award(client, director, club, membership, **body)).status_code == 201
+    # A `uniforme` point from before the meeting sheet covered that category (the API refuses a
+    # new one), on the last day inside the window.
+    await _exec(
+        "INSERT INTO xp_awards (id, user_id, club_id, category, points, occurred_on)"
+        " VALUES (gen_random_uuid(), :u, :c, 'uniforme', 3, :d)",
+        u=uuid.UUID(member["id"]), c=uuid.UUID(club["id"]), d=today - timedelta(days=55),
+    )
     # Outside the window (day 57 back): inserted by hand, the API allows up to 90 days.
     await _exec(
         "INSERT INTO xp_awards (id, user_id, club_id, category, points, occurred_on)"

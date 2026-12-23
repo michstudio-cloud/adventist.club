@@ -3,11 +3,12 @@
     Source                                                              Points
     positive xp_awards given IN this club (penalties never subtract)   their sum
     approved ATTENDANCE activity logs of this club                     5 each (XP_ATTENDANCE)
+    meeting sheet points of this club's meetings (source attendance)   as stored on each row
     honors certified from an enrollment of this club (insignias)       100 (+50 / +100 by skill)
 
 A season is a calendar year. Each fact belongs to the club where it happened (`club_id` of
 the award, of the log and of the enrollment), to the month it happened in, and to the unit
-the person is in TODAY (their ACTIVE membership of this club; `null` otherwise). Three
+the person is in TODAY (their ACTIVE membership of this club; `null` otherwise). Four
 aggregate queries, whatever the size of the club. Comparing clubs is the association's
 business (a later block).
 """
@@ -42,6 +43,17 @@ _ATTENDANCE_SQL = text(
     """
 )
 
+_SHEET_SQL = text(
+    """
+    SELECT m.user_id, date_trunc('month', cm.held_on)::date AS month, sum(a.points) AS points
+    FROM club_attendance a
+    JOIN club_meetings cm ON cm.id = a.meeting_id
+    JOIN club_memberships m ON m.id = a.membership_id
+    WHERE cm.club_id = :club AND a.points > 0 AND cm.held_on BETWEEN :starts AND :ends
+    GROUP BY m.user_id, month
+    """
+)
+
 _BADGES_SQL = text(
     """
     SELECT c.user_id, date_trunc('month', c.issued_date)::date AS month, h.skill_level
@@ -72,6 +84,8 @@ async def score(db: AsyncSession, club: Organization, season: int) -> ClubScore:
         facts.append(
             ("attendance", row["user_id"], row["month"], int(float(row["quantity"]) * xp.XP_ATTENDANCE))
         )
+    for row in (await db.execute(_SHEET_SQL, params)).mappings():
+        facts.append(("attendance", row["user_id"], row["month"], int(row["points"])))
     badge_params = {**params, "revoked": xp.REVOKED_STATUS}
     for row in (await db.execute(_BADGES_SQL, badge_params)).mappings():
         facts.append(("badges", row["user_id"], row["month"], xp.honor_xp(row["skill_level"])))

@@ -102,8 +102,9 @@ class PublicProfile(BaseModel):
 
 
 class ConductBar(BaseModel):
-    """0–100, starts at 70, moved by `conducta` + `puntualidad` + `uniforme` of the last
-    8 weeks. Never public, never compared between people."""
+    """0–100, starts at 70, moved by `conducta` + `puntualidad` + `uniforme` awards and
+    the meeting sheet's conduct points of the last 8 weeks. Never public, never compared
+    between people."""
 
     score: int
     start: int

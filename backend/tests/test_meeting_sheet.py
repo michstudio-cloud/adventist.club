@@ -16,6 +16,7 @@ from sqlalchemy import event, text
 
 from app.config import settings
 from app.db import SessionLocal, engine
+from app.services import xp
 from app.services.meeting_sheet import LEGACY_SHEET, default_settings, freeze
 from tests.conftest import fetch_all, fetch_one, module_factory, requires_db
 
@@ -1157,3 +1158,141 @@ async def test_the_old_save_on_a_frozen_sheet_gives_punctuality(client, world):
     saved = await _attendance(client, world, meeting["id"], "director", {"student": "PRESENT"})
     assert saved.status_code == 200, saved.text
     assert _scores((await _rows(meeting["id"]))[member]) == ([], 2, 2)
+
+
+# ----------------------------------------------------------------------------
+# Where the points land: personal level, conduct bar, club score, manual awards
+# ----------------------------------------------------------------------------
+async def _newcomer(factory, world, label: str) -> dict:
+    """A member of the world club nobody else has saved: their points are this test's alone."""
+    member = await factory.user(label, "STUDENT", world["club"]["id"])
+    await _membership(member, world["club"], unit_id=world["u1"])
+    return member
+
+
+async def _full_row(client, world, member: dict, held_on: date) -> str:
+    """One meeting with `member` PRESENT + uniforme + biblia, saved through the API."""
+    meeting = (await _meeting(client, world, held_on=held_on)).json()
+    await _saved(client, world, meeting["id"], "director",
+                 _entry({"m": member}, "m", "PRESENT", "uniforme", "biblia"))
+    return meeting["id"]
+
+
+async def _my_xp(client, member: dict) -> dict:
+    read = await client.get("/api/v1/profiles/me/xp", headers=member["headers"])
+    assert read.status_code == 200, read.text
+    return read.json()
+
+
+async def test_sheet_points_reach_the_personal_level(client, factory, world):
+    member = await _newcomer(factory, world, "xp-level")
+    before = await _my_xp(client, member)  # primes the cache
+    assert before["by_source"]["attendance"] == 0
+
+    meeting_id = await _full_row(client, world, member, TODAY)
+    after = await _my_xp(client, member)
+    assert after["by_source"]["attendance"] == 11
+    assert after["xp"]["total"] == 11
+
+    await _saved(client, world, meeting_id, "director",
+                 _entry({"m": member}, "m", "PRESENT", "uniforme", "biblia"))
+    assert (await _my_xp(client, member))["by_source"]["attendance"] == 11
+    # The profile computes the same total on its own when nothing is cached.
+    xp.invalidate(uuid.UUID(member["id"]))
+    profile = await client.get("/api/v1/profiles/me", headers=member["headers"])
+    assert profile.json()["xp"]["total"] == 11
+
+    await _saved(client, world, meeting_id, "director",
+                 _entry({"m": member}, "m", "PRESENT", "uniforme"))
+    assert (await _my_xp(client, member))["by_source"]["attendance"] == 9
+
+
+async def test_sheet_conduct_feeds_the_bar(client, factory, world):
+    member = await _newcomer(factory, world, "xp-conduct")
+    assert (await _my_xp(client, member))["conduct"]["score"] == 70
+
+    async def bars() -> tuple[int, int, int]:
+        mine = (await _my_xp(client, member))["conduct"]["score"]
+        profile = await client.get("/api/v1/profiles/me", headers=member["headers"])
+        roster = await client.get(_url(world, "/xp"), headers=world["director"]["headers"])
+        assert roster.status_code == 200, roster.text
+        listed = {row["user_id"]: row["conduct"] for row in roster.json()["members"]}
+        return mine, profile.json()["conduct"]["score"], listed[member["id"]]
+
+    await _full_row(client, world, member, TODAY)
+    assert await bars() == (74, 74, 74)
+
+    await _full_row(client, world, member, TODAY - timedelta(weeks=10))
+    assert await bars() == (74, 74, 74)
+    # Outside the bar's window, but it still counts for the level.
+    assert (await _my_xp(client, member))["by_source"]["attendance"] == 22
+
+
+async def test_the_club_score_adds_sheet_points(client, factory, world):
+    member = await _newcomer(factory, world, "xp-score")
+
+    async def score() -> tuple[int, dict, dict]:
+        read = await client.get(
+            _url(world, f"/score?season={TODAY.year}"), headers=world["director"]["headers"]
+        )
+        assert read.status_code == 200, read.text
+        body = read.json()
+        return (
+            body["by_source"]["attendance"],
+            {row["unit_id"]: row["total"] for row in body["units"]},
+            {row["month"]: row["total"] for row in body["months"]},
+        )
+
+    attendance, units, months = await score()
+    await _full_row(client, world, member, TODAY)
+    now_attendance, now_units, now_months = await score()
+    month = f"{TODAY.year:04d}-{TODAY.month:02d}"
+    assert now_attendance - attendance == 11
+    assert now_units[world["u1"]] - units.get(world["u1"], 0) == 11
+    assert now_months[month] - months.get(month, 0) == 11
+
+    # By the unit the person is in TODAY, like the other sources.
+    await _exec(
+        "UPDATE club_memberships SET unit_id = :u WHERE id = :id",
+        u=uuid.UUID(world["u2"]), id=uuid.UUID(member["membership_id"]),
+    )
+    _, moved, _ = await score()
+    assert now_units[world["u1"]] - moved.get(world["u1"], 0) == 11
+    assert moved[world["u2"]] - now_units.get(world["u2"], 0) == 11
+
+
+async def test_manual_awards_covered_by_the_sheet_are_refused(
+    client, factory, world, default_sheet
+):
+    member = await _newcomer(factory, world, "xp-manual")
+
+    async def award(category: str, points: int = 2) -> tuple[int, str | None]:
+        response = await client.post(
+            _url(world, f"/members/{member['membership_id']}/xp"),
+            json={"category": category, "points": points}, headers=world["director"]["headers"],
+        )
+        detail = response.json().get("detail") if response.status_code != 201 else None
+        return response.status_code, detail
+
+    async def configure(body: dict) -> None:
+        changed = await _put_settings(client, world, "director", body)
+        assert changed.status_code == 200, changed.text
+
+    refused, accepted = (409, "category_on_sheet"), (201, None)
+    assert await award("puntualidad") == refused
+    assert await award("puntualidad", -2) == accepted
+    assert await award("uniforme") == refused
+    assert await award("uniforme", -2) == accepted
+    assert await award("conducta") == accepted
+
+    await configure(_body(uniforme={"enabled": False}))
+    assert await award("uniforme") == accepted
+    assert await award("puntualidad") == refused
+
+    await configure(_body(punctuality=0))
+    assert await award("puntualidad") == accepted
+    assert await award("uniforme") == refused
+
+    await configure({**_body(), "points_enabled": False})
+    assert await award("puntualidad") == accepted
+    assert await award("uniforme") == accepted

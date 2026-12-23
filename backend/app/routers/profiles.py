@@ -79,7 +79,7 @@ async def my_xp(
 ):
     """Own XP by source, the conduct bar and the history of awards (newest first)."""
     breakdown = await xp.xp_of(db, current_user.id)
-    _, conduct_points = await xp.fetch_award_totals(db, current_user.id)
+    conduct = (await xp.conduct_of(db, [current_user.id]))[current_user.id]
     level = xp.level_for(breakdown.total)
     awarded_by = aliased(User)
     rows = (
@@ -103,7 +103,7 @@ async def my_xp(
             next_level_at=level.next_level_at,
         ),
         by_source=XpBySource(**breakdown.as_dict()),
-        conduct=profile_service.conduct_bar(xp.conduct_score(conduct_points)),
+        conduct=profile_service.conduct_bar(conduct),
         awards=XpAwardPage(
             items=[_award_out(award, name) for award, name in rows],
             total=total,
