@@ -217,11 +217,11 @@ Nada es destructivo; cada paso se deshace desactivando código, no datos.
       `church` sigue aceptándose un ciclo), `POST /org-nodes/{id}/approve` admite cuerpo con la ubicación, y las
       respuestas de clubes añaden `zone` y `church`.
 
-## Marca blanca por club — etapa 1, backend implementado y probado en local, sin desplegar
+## Marca blanca por club — etapa 1, backend en producción
 
 Spec: `docs/superpowers/specs/2026-12-17-marca-blanca-club-design.md`. Cada club puede tener su propia marca y sus
-propios dominios. El código está en la rama `feat/marca-blanca`: **la 035 no se ha aplicado en producción y nada se
-ha desplegado**. Sin una marca creada, todo sigue como hasta hoy.
+propios dominios. La 035 **está aplicada en producción** y el código se fusionó en `main` (PR 19, 2026-12-22) y está
+desplegado. Sin una marca creada, todo sigue como hasta hoy.
 
 **Qué hay**
 
@@ -263,8 +263,8 @@ las invitaciones de cualquier organización podrían llevar a él.
 
 **Orden de despliegue**
 
-1. `backend/migrations/035_club_sites.sql` en la base (Neon), **antes** de desplegar el código. Aún no está aplicada.
-2. Desplegar el backend.
+1. `backend/migrations/035_club_sites.sql` en la base (Neon), **antes** de desplegar el código. Hecho.
+2. Desplegar el backend. Hecho.
 3. La web app, cuando tenga su parte.
 
 **Variables**
@@ -277,8 +277,8 @@ las invitaciones de cualquier organización podrían llevar a él.
 **Decisiones pendientes del propietario**
 
 - [ ] ¿Puede el enlace de consentimiento del tutor ir alguna vez al dominio del club? Hoy, nunca.
-- [ ] Las sesiones no se invalidan al desactivar un dominio: los refresh tokens son JWT de 7 días sin registro en el
-      servidor. La spec (§13) lo prometía y ninguna tarea lo hizo. Hace falta antes del segundo club.
+- [ ] Las sesiones no se invalidan al desactivar un dominio: los refresh tokens son JWT de 7 días (30 para cuentas que no son de administración cuando se publique la hoja completa)
+      sin registro en el servidor. La spec (§13) lo prometía y ninguna tarea lo hizo. Hace falta antes del segundo club.
 
 **Riesgo de fondo y operación**
 
@@ -316,6 +316,121 @@ quien inicie sesión **allí**. Ninguna regla de los correos lo evita. Por eso:
 - [ ] Pasar de IDNA2003 a UTS-46, o rechazar el dominio cuando lo decodificado difiera de lo escrito (hoy
       `straße.de` queda registrado como `strasse.de` sin aviso).
 - [ ] Admitir terminaciones internacionales (`.рф`, `.xn--p1ai`), que hoy se rechazan.
+
+## Hoja completa de la reunión — backend implementado y probado en local, sin desplegar
+
+Spec: `docs/superpowers/specs/2026-12-22-hoja-reunion-design.md`. Plan y contrato con la app web:
+`docs/superpowers/plans/2026-12-23-hoja-reunion-backend.md`. Rama `feat/hoja-reunion`: **la 036 y la 037 no se han
+aplicado en producción y nada se ha desplegado**.
+
+**Qué hay**
+
+- Migración `036_meeting_sheet.sql`: estado `LATE`; marcas, puntos y unidad del día en `club_attendance`; copia de la
+  configuración y programa en `club_meetings`; tablas `club_sheet_settings` y `club_meeting_unit_plans`. Reescribe
+  filas una sola vez (ver su cabecera). Migración `037_sessions_valid_after.sql`: columna
+  `users.sessions_valid_after`.
+- Configuración de la hoja por club (`GET/PUT /clubs/{id}/sheet-settings`): puntos sí o no, puntualidad y hasta 6
+  marcas, con topes de 20 puntos por reunión y 50 por persona y semana. Se congela en cada reunión al primer guardado.
+- Guardado nuevo `PUT …/meetings/{mid}/sheet`: fusiona por miembro contra lo que el cliente veía, devuelve conflictos y
+  rechazos por entrada, y no borra a nadie por no venir. El `PUT …/attendance` anterior sigue, acepta `LATE` y ya no
+  borra las filas que quien guarda no podía enviar.
+- Los puntos de la hoja llegan al nivel personal, a la barra de buena conducta y a la puntuación del club; los puntos
+  manuales positivos que la hoja ya da se rechazan (409 `category_on_sheet`) cuando el club ya usa la hoja.
+- Detalle de la reunión con marcas, puntos, puntos por unidad y plan de cada unidad; programa de la reunión
+  (`PATCH …/meetings/{mid}`), reuniones hasta 180 días adelante y plan por unidad.
+- Sesión: 30 días para miembros y personal de club; administración sigue en 7.
+
+**Orden de publicación (obligatorio, `main` se despliega solo)**
+
+0. Antes de nada, cuándo: las dos migraciones se aplican en producción cuando ningún club está en reunión y a una hora
+   en que la fecha UTC del servidor sea la fecha local de los clubes (en México, antes de las 18:00). Es condición del
+   paso 2, no un paso posterior. Motivos: la 036 marca como «heredada» toda reunión con fecha anterior a
+   `CURRENT_DATE`, y pasada la medianoche UTC marcaría la reunión preparada para hoy que todavía no tiene lista; y una
+   lista que la app anterior guarde entre «036 aplicada» y «código nuevo desplegado» queda con la unidad vacía en sus
+   filas (el relleno de `unit_id` es de una sola vez) y se verá sin unidad en el detalle.
+1. Ensayo: aplicar `backend/migrations/036_meeting_sheet.sql` y `backend/migrations/037_sessions_valid_after.sql`
+   primero sobre una copia de la base de producción (una rama de Neon) y anotar cuántas reuniones quedan «heredadas» y
+   cuánto tarda.
+2. Aplicar en producción la 036 y después la 037, **antes** de fusionar, con `SET lock_timeout = '5s'` en la sesión: la
+   037 pide un bloqueo exclusivo breve sobre `users`, la tabla más consultada, y sin tope haría cola detrás de
+   cualquier transacción larga. Si vence, se reintenta; las dos son idempotentes.
+3. Fusionar y desplegar la API en cuanto termine el paso 2. Con el código nuevo sobre una base sin la 037 falla toda
+   lectura de cuentas (la API autenticada entera); sin la 036 fallan las reuniones.
+4. Desplegar la app web. Mientras tanto la app anterior sigue funcionando igual: sus listas no dan puntos de hoja
+   (quedan sin copia de configuración y los reciben la primera vez que la hoja nueva las guarde, si la reunión no tiene
+   más de 90 días), y los puntos manuales de puntualidad y uniforme siguen entrando hasta que el club guarde su primera
+   hoja con puntos en la app nueva.
+5. Nodos de evento: actualizarlos **después** de la nube, nunca antes (un nodo actualizado contra una nube sin
+   actualizar recibe 422 al subir cuentas). Un nodo en campo que use la sincronización manual necesita la 037 (se la
+   aplica su propia actualización); hasta entonces la exportación y la importación manuales se detienen con
+   `SchemaMismatch`, sin pérdida de datos. La 037 añade `users.sessions_valid_after`, que la lista `USER_COLUMNS` de
+   `nodo_egreso` ya incluye.
+6. Comprobar en el servicio de producción que `REFRESH_TOKEN_EXPIRE_DAYS` no está definida o vale 7: es la duración de
+   la sesión de las cuentas de administración.
+
+**Vuelta atrás.** Si hay que volver al código anterior después de que la app nueva haya guardado filas con estado
+«tarde», el código anterior falla al leer esas reuniones (su conteo no conoce `late`). La vuelta atrás de la 036 solo es
+segura con el código anterior ya desplegado y sin filas `LATE` (o convirtiéndolas antes a `PRESENT`).
+
+**Lo que se añadió sobre el diseño aprobado (decisiones tomadas al construir, para que el propietario las revise)**
+
+- Restablecer la contraseña cierra las sesiones anteriores (migración 037, `users.sessions_valid_after`;
+  `/auth/refresh` y la verificación del segundo factor rechazan lo anterior al restablecimiento). Motivo: la sesión
+  pasó de 7 a 30 días y antes nada cerraba una sesión abierta salvo desactivar la cuenta.
+  Además, cada sesión lleva una huella con clave de la contraseña con la que se abrió (`pwf`, nunca el hash) y se
+  rechaza cuando la contraseña ya es otra: el corte por fecha tiene resolución de un segundo y por sí solo dejaría
+  pasar una sesión abierta con la contraseña anterior en el mismo segundo del restablecimiento. Las sesiones
+  anteriores a la huella las juzga solo el corte por fecha.
+- `/auth/refresh` rechaza un token más viejo que lo permitido hoy para esa cuenta: una cuenta que pasa a
+  administración no sigue renovando una sesión de más de 7 días.
+- Los planes por unidad del detalle siguen el alcance de quien lee: un consejero recibe solo los de sus unidades, y
+  quien no puede ver menores recibe los conteos sin ellos.
+- El guardado anterior (`PUT …/attendance`), sobre una reunión que ya tiene la copia congelada, puntúa cada fila que
+  escribe con las mismas reglas y el mismo tope semanal que el guardado nuevo.
+- Añadir o quitar una marca no toca el registro de asistencia: el registro solo se crea o se borra cuando cambia
+  «asistió». Así un cambio de marca no reabre un registro que alguien rechazó a mano.
+- Un envío sin entradas (`entries: []`) no congela la reunión.
+- El tope semanal de 50 es por persona en el club, no por membresía.
+- `editable` no depende de la fecha de la reunión (la app guarda copias de los próximos días para pasar lista sin señal); una reunión posterior a mañana la rechaza entera el guardado.
+- Los puntos manuales de puntualidad y uniforme solo se rechazan cuando el club ya guardó una hoja con puntos; hasta
+  entonces entran como siempre y `covered_categories` es `[]`.
+- Una reunión con más de 90 días no da puntos de hoja (la misma ventana que los puntos manuales): se congela con los
+  puntos apagados y conserva sus marcas.
+- La app anterior puede volver a guardar una lista que contiene a alguien que ya salió del club: si su estado es el
+  mismo que hay guardado, esa fila se deja como está; cambiarlo se sigue rechazando.
+- Congelar la hoja deja una fila de auditoría (`MEETING_SHEET_FREEZE`) con la configuración copiada y cuántas filas se
+  recalcularon.
+
+**Anotado y fuera de este sprint**
+
+- [ ] Rechazar a mano el registro de horas de una reunión deja la hoja diciendo «presente».
+- [ ] Se puede registrar asistencia suelta, sin reunión.
+- [ ] El tope semanal de puntos manuales no cuenta los de la hoja.
+- [ ] Una fila que quedó recortada por el tope semanal no recupera puntos si después se baja otra reunión de esa
+      semana; hay que volver a cambiar la fila.
+- [ ] Una persona con filas de dos membresías en la **misma** reunión no se topa entre esas dos filas.
+- [ ] Las sentencias por fila del guardado corren con la reunión y la semana bloqueadas; con listas muy grandes
+      conviene agruparlas.
+- [ ] Los límites 24 / 10 / 10 de las marcas están escritos como literales en los esquemas y `MAX_MARK_POINTS` vive en
+      el servicio.
+- [ ] `update_settings` lee el «antes» sin bloqueo por club: dos guardados simultáneos de la configuración dejan el
+      último, con un «antes» de auditoría que puede ser viejo.
+- [ ] La caché de puntos personales se invalida antes del `commit` (patrón anterior a este trabajo).
+- [ ] `club_program` acepta clases de otro ministerio o archivadas para el plan por unidad; el selector del panel limita
+      la elección.
+- [ ] Ventana residual del restablecimiento: un inicio de sesión (o una verificación de segundo factor) que cae entre
+      el sello del restablecimiento y su `commit`, o en el mismo segundo, sobrevive. Cerrarla pide bloquear la fila o
+      llevar una versión de contraseña en el token.
+- [ ] Dos pruebas intermitentes ajenas a este trabajo:
+      `tests/test_nodo_api.py::test_incremental_then_final_and_idempotent_reuploads` y
+      `tests/test_event_history.py::test_coordination_sees_every_point_newest_first`.
+- [ ] La migración 036 no tiene prueba automática de la marca «heredada» ni del relleno de `unit_id` (se comprobaron
+      una vez a mano sobre filas reales, en una transacción revertida).
+- [ ] `unit_points` y los conteos (`counts`) de la reunión incluyen las filas de miembros que quien lee no puede ver: en
+      una unidad de un solo miembro, el total revela los puntos de ese menor.
+- [ ] Un consejero que puede crear una reunión fija su programa inicial; solo el `PATCH` está reservado a dirección y
+      secretaría.
+- [ ] `recording_scope` se calcula dos veces por petición en las rutas nuevas de escritura.
 
 ## Pendiente — backend
 

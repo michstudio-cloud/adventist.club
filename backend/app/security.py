@@ -1,6 +1,7 @@
 """Password hashing, JWT handling, TOTP and role constants."""
 import base64
 import hashlib
+import hmac
 import io
 import re
 import secrets
@@ -93,6 +94,8 @@ TEMP_MFA_TOKEN_MINUTES = 5
 # token minted before E1 and on tokens issued by plain password login.
 MFA_CLAIM = "mfa"
 AUTH_TIME_CLAIM = "auth_time"
+# Which password the session was opened with (a keyed fingerprint of its hash, never the hash).
+PASSWORD_CLAIM = "pwf"
 # «Recent authentication» for sensitive actions (preparing / uploading an event node, 030).
 RECENT_AUTH_SECONDS = 15 * 60
 
@@ -169,7 +172,7 @@ def require_auth_configured() -> None:
 
 def _create_token(
     subject: str, token_type: str, lifetime: timedelta, *, mfa: bool = False,
-    auth_time: int | None = None,
+    auth_time: int | None = None, password: str | None = None,
 ) -> str:
     require_auth_configured()
     now = utcnow()
@@ -181,6 +184,8 @@ def _create_token(
     if mfa:
         # Only ever added, never set to False: an old token must stay readable.
         claims[MFA_CLAIM] = True
+    if password:
+        claims[PASSWORD_CLAIM] = password
     return jwt.encode(claims, settings.JWT_SECRET, algorithm=settings.JWT_ALGORITHM)
 
 
@@ -191,15 +196,27 @@ def create_access_token(user_id, *, mfa: bool = False, auth_time: int | None = N
     )
 
 
-def create_refresh_token(user_id, *, mfa: bool = False, auth_time: int | None = None) -> str:
+def create_refresh_token(
+    user_id, *, mfa: bool = False, auth_time: int | None = None, days: int | None = None,
+    password: str | None = None,
+) -> str:
+    """Without `days`, the shorter lifetime (`REFRESH_TOKEN_EXPIRE_DAYS`). `password` is the
+    `password_fingerprint` of the hash the login verified: the session ends when it changes."""
+    if days is None:
+        days = settings.REFRESH_TOKEN_EXPIRE_DAYS
     return _create_token(
-        user_id, TOKEN_REFRESH, timedelta(days=settings.REFRESH_TOKEN_EXPIRE_DAYS), mfa=mfa,
-        auth_time=auth_time,
+        user_id, TOKEN_REFRESH, timedelta(days=days), mfa=mfa, auth_time=auth_time,
+        password=password,
     )
 
 
-def create_temp_mfa_token(user_id) -> str:
-    return _create_token(user_id, TOKEN_TEMP_MFA, timedelta(minutes=TEMP_MFA_TOKEN_MINUTES))
+def create_temp_mfa_token(
+    user_id, *, auth_time: int | None = None, password: str | None = None,
+) -> str:
+    return _create_token(
+        user_id, TOKEN_TEMP_MFA, timedelta(minutes=TEMP_MFA_TOKEN_MINUTES), auth_time=auth_time,
+        password=password,
+    )
 
 
 def decode_claims(token: str, expected_type: str) -> dict | None:
@@ -219,12 +236,6 @@ def decode_claims(token: str, expected_type: str) -> dict | None:
     return payload
 
 
-def decode_token(token: str, expected_type: str) -> str | None:
-    """Return the token subject, or None when the token is invalid for this use."""
-    claims = decode_claims(token, expected_type)
-    return claims.get("sub") if claims else None
-
-
 def born_of_mfa(claims: dict | None) -> bool:
     return bool(claims and claims.get(MFA_CLAIM) is True)
 
@@ -235,6 +246,33 @@ def auth_time_of(claims: dict | None) -> int:
         return int((claims or {}).get(AUTH_TIME_CLAIM) or 0)
     except (TypeError, ValueError):
         return 0
+
+
+def predates_cutoff(claims: dict | None, cut_off: datetime | None) -> bool:
+    """Is the login behind this token older than the account's `sessions_valid_after`?
+    A token without `auth_time` is, once there is a cut-off."""
+    return cut_off is not None and auth_time_of(claims) < int(cut_off.timestamp())
+
+
+def password_fingerprint(password_hash: str | None) -> str | None:
+    """What a session token carries to say which password opened it: keyed with the server's
+    secret, so it tells nothing about the hash. None for an account without a password."""
+    if not password_hash:
+        return None
+    require_auth_configured()
+    return hmac.new(
+        settings.JWT_SECRET.encode(), b"pwf:" + password_hash.encode(), hashlib.sha256
+    ).hexdigest()[:32]
+
+
+def password_changed(claims: dict | None, password_hash: str | None) -> bool:
+    """Was this token minted for a password the account no longer has? Exact, where the
+    cut-off of `predates_cutoff` is to the second. A token from before the claim says no:
+    the cut-off alone judges it."""
+    carried = (claims or {}).get(PASSWORD_CLAIM)
+    if carried is None:
+        return False
+    return not hmac.compare_digest(str(carried), password_fingerprint(password_hash) or "")
 
 
 # --------------------------------------------------------------------------

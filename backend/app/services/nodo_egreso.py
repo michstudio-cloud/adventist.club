@@ -64,7 +64,7 @@ USER_COLUMNS = frozenset((
     "verification_status child_protection_completed child_protection_completed_at status last_login "
     "legacy_mongo_id created_at updated_at club_approval club_approval_reason club_approval_at notify_progress "
     "leader_verified_until handle bio cover_url profile_visibility guardian_allows_avatar handle_changed_at "
-    "onboarding_completed_at signature_url active_ministry_id active_club_id").split())
+    "onboarding_completed_at signature_url active_ministry_id active_club_id sessions_valid_after").split())
 AUDIT_COLUMNS = frozenset((
     "id action entity_type entity_id user_id user_email user_role organization_id details metadata_json "
     "ip_address legacy_mongo_id created_at").split())

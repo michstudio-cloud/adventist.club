@@ -319,6 +319,9 @@ class User(Base):
     # force, so `rbac.is_verified_leader` is a pure function. Written ONLY by
     # app/services/church_letters.py and app/services/memberships.py.
     leader_verified_until: Mapped[date | None] = mapped_column(Date)
+    # 037_sessions_valid_after.sql: refresh tokens of logins before this are refused (set by a
+    # password reset).
+    sessions_valid_after: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     # 008g_notify_progress.sql (E9): switches OFF the portfolio progress e-mails.
     # Security, invitation, consent and membership decisions are never silenced.
     notify_progress: Mapped[bool] = mapped_column(Boolean, server_default="true")
@@ -1182,11 +1185,15 @@ class ClubMeeting(Base):
         UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL")
     )
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    # 036_meeting_sheet.sql: the frozen copy of the sheet settings (NULL until frozen).
+    # none_as_null: None is SQL NULL, not the JSON `null` that `sheet IS NULL` would miss.
+    sheet: Mapped[dict | None] = mapped_column(JSONB(none_as_null=True))
+    programme: Mapped[list] = mapped_column(JSONB, server_default="[]")
 
 
 class ClubAttendance(Base):
     """The status of one member in one meeting. What earns XP is the `activity_logs` row
-    that a PRESENT entry keeps in step (`app/services/attendance.py`)."""
+    that an attended (PRESENT or LATE) entry keeps in step (`app/services/attendance.py`)."""
 
     __tablename__ = "club_attendance"
 
@@ -1201,6 +1208,53 @@ class ClubAttendance(Base):
         UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL")
     )
     recorded_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    # 036_meeting_sheet.sql: what the sheet noted, the points it earned (computed by the
+    # API, never sent by the client) and the unit the member was in when recorded.
+    marks: Mapped[list] = mapped_column(JSONB, server_default="[]")
+    points: Mapped[int] = mapped_column(SmallInteger, server_default="0")
+    conduct_points: Mapped[int] = mapped_column(SmallInteger, server_default="0")
+    unit_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("club_units.id", ondelete="SET NULL")
+    )
+
+
+class ClubSheetSettings(Base):
+    """How one club scores its meeting sheet. No row: the built-in defaults apply."""
+
+    __tablename__ = "club_sheet_settings"
+
+    club_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("organizations.id", ondelete="CASCADE"), primary_key=True
+    )
+    points_enabled: Mapped[bool] = mapped_column(Boolean, server_default="true")
+    punctuality_points: Mapped[int] = mapped_column(SmallInteger, server_default="2")
+    marks: Mapped[list] = mapped_column(JSONB)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_by: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL")
+    )
+
+
+class ClubMeetingUnitPlan(Base):
+    """What one unit works on in one meeting."""
+
+    __tablename__ = "club_meeting_unit_plans"
+
+    meeting_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("club_meetings.id", ondelete="CASCADE"), primary_key=True
+    )
+    unit_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("club_units.id", ondelete="CASCADE"), primary_key=True
+    )
+    program_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("programs.id"))
+    requirement_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("program_requirements.id", ondelete="SET NULL")
+    )
+    note: Mapped[str | None] = mapped_column(String(120))
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_by: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL")
+    )
 
 
 # ----------------------------------------------------------------------------

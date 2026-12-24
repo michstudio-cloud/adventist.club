@@ -32,15 +32,24 @@ from app.schemas.secretaria import (
     MeetingCreate,
     MeetingDetail,
     MeetingOut,
+    MeetingUpdate,
     OfficerCreate,
     OfficerOut,
     OfficerUpdate,
     PublicOfficer,
     ServiceHoursSummary,
+    SheetSaveOut,
+    SheetSettingsOut,
+    SheetSettingsUpdate,
+    SheetUpdate,
+    UnitPlanIn,
+    UnitPlanOut,
 )
 from app.security import utcnow
 from app.services import attendance as attendance_service
 from app.services import club_score
+from app.services import meeting_plans
+from app.services import meeting_sheet
 from app.services import memberships as membership_service
 from app.services import ministries as ministry_service
 from app.services import officers as officer_service
@@ -183,6 +192,7 @@ async def create_meeting(
         kind=payload.kind,
         title=payload.title,
         notes=payload.notes,
+        programme=[line.model_dump() for line in payload.programme],
         request=request,
     )
     await db.commit()
@@ -215,6 +225,79 @@ async def get_meeting(
     return await attendance_service.meeting_detail(db, current_user, club, meeting)
 
 
+@router.patch("/{club_id}/meetings/{meeting_id}", response_model=MeetingOut)
+async def update_meeting(
+    club_id: uuid.UUID,
+    meeting_id: uuid.UUID,
+    payload: MeetingUpdate,
+    request: Request,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Any of `title`, `notes` and `programme`, for the director and the secretary."""
+    club = await membership_service.get_club(db, club_id)
+    await attendance_service.recording_scope(db, current_user, club)
+    meeting = await attendance_service.get_meeting(db, club, meeting_id)
+    changes = payload.model_dump(exclude_unset=True)
+    if not changes:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "No hay nada que actualizar")
+    if "programme" in changes:
+        # Whole lines: `exclude_unset` would also drop a time that did not come.
+        changes["programme"] = [line.model_dump() for line in payload.programme]
+    await attendance_service.update_meeting(
+        db, club=club, meeting=meeting, actor=current_user, changes=changes, request=request
+    )
+    await db.commit()
+    counts = await attendance_service.counts_by_meeting(db, [meeting.id])
+    return attendance_service.as_out(meeting, counts[meeting.id])
+
+
+@router.put(
+    "/{club_id}/meetings/{meeting_id}/units/{unit_id}/plan", response_model=UnitPlanOut
+)
+async def set_unit_plan(
+    club_id: uuid.UUID,
+    meeting_id: uuid.UUID,
+    unit_id: uuid.UUID,
+    payload: UnitPlanIn,
+    request: Request,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """What the unit works on in that meeting: the director, the secretary or its counselor."""
+    club = await membership_service.get_club(db, club_id)
+    await attendance_service.recording_scope(db, current_user, club)
+    meeting = await attendance_service.get_meeting(db, club, meeting_id)
+    plan = await meeting_plans.set_plan(
+        db, club=club, meeting=meeting, unit_id=unit_id, actor=current_user, payload=payload,
+        request=request,
+    )
+    await db.commit()
+    return plan
+
+
+@router.delete(
+    "/{club_id}/meetings/{meeting_id}/units/{unit_id}/plan",
+    status_code=status.HTTP_204_NO_CONTENT,
+)
+async def clear_unit_plan(
+    club_id: uuid.UUID,
+    meeting_id: uuid.UUID,
+    unit_id: uuid.UUID,
+    request: Request,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Idempotent: 204 also without a plan."""
+    club = await membership_service.get_club(db, club_id)
+    await attendance_service.recording_scope(db, current_user, club)
+    meeting = await attendance_service.get_meeting(db, club, meeting_id)
+    await meeting_plans.clear_plan(
+        db, club=club, meeting=meeting, unit_id=unit_id, actor=current_user, request=request
+    )
+    await db.commit()
+
+
 @router.put("/{club_id}/meetings/{meeting_id}/attendance", response_model=MeetingDetail)
 async def record_attendance(
     club_id: uuid.UUID,
@@ -239,6 +322,33 @@ async def record_attendance(
     )
     await db.commit()
     return await attendance_service.meeting_detail(db, current_user, club, meeting)
+
+
+@router.put("/{club_id}/meetings/{meeting_id}/sheet", response_model=SheetSaveOut)
+async def save_meeting_sheet(
+    club_id: uuid.UUID,
+    meeting_id: uuid.UUID,
+    payload: SheetUpdate,
+    request: Request,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Writes only the members that come. 200 even when some do not enter: they are listed in
+    `conflicts` and `rejected`. Sending the same body twice changes nothing."""
+    club = await membership_service.get_club(db, club_id)
+    await attendance_service.recording_scope(db, current_user, club)
+    meeting = await attendance_service.get_meeting(db, club, meeting_id)
+    conflicts, rejected = await attendance_service.save_sheet(
+        db,
+        club=club,
+        meeting=meeting,
+        actor=current_user,
+        entries=payload.entries,
+        request=request,
+    )
+    await db.commit()
+    detail = await attendance_service.meeting_detail(db, current_user, club, meeting)
+    return SheetSaveOut(**detail.model_dump(), conflicts=conflicts, rejected=rejected)
 
 
 @router.get("/{club_id}/attendance/summary", response_model=AttendanceSummary)
@@ -266,6 +376,40 @@ async def service_hours_summary(
     year so far, per member and per unit. Totals only; the same readers as the roster."""
     club = await _club_for_reader(db, current_user, club_id)
     return await service_hours.summary(db, current_user, club, month)
+
+
+# ----------------------------------------------------------------------------
+# Meeting sheet settings
+# ----------------------------------------------------------------------------
+@router.get("/{club_id}/sheet-settings", response_model=SheetSettingsOut)
+async def get_sheet_settings(
+    club_id: uuid.UUID,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    club = await _club_for_reader(db, current_user, club_id)
+    current, is_default = await meeting_sheet.settings_of(db, club)
+    covered = await meeting_sheet.covered_for(db, club, current)
+    return meeting_sheet.as_out(current, is_default, covered)
+
+
+@router.put("/{club_id}/sheet-settings", response_model=SheetSettingsOut)
+async def update_sheet_settings(
+    club_id: uuid.UUID,
+    payload: SheetSettingsUpdate,
+    request: Request,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """For whoever records the whole club (director and secretary), not a counselor."""
+    club = await membership_service.get_club(db, club_id)
+    if await attendance_service.recording_scope(db, current_user, club) is not None:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, attendance_service.FORBIDDEN)
+    saved = await meeting_sheet.update_settings(
+        db, club=club, actor=current_user, payload=payload, request=request
+    )
+    await db.commit()
+    return meeting_sheet.as_out(saved, False, await meeting_sheet.covered_for(db, club, saved))
 
 
 # ----------------------------------------------------------------------------

@@ -5,7 +5,7 @@ a birth date or a guardian: the roster's privacy rules (spec E §7) hold for eve
 """
 import uuid as uuid_module
 from datetime import date, datetime
-from typing import Literal
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
@@ -18,8 +18,12 @@ OfficerTitle = Literal[
 ]
 OTHER_TITLE = "OTRO"
 MeetingKind = Literal["REUNION", "CAMPAMENTO", "SERVICIO", "OTRO"]
-AttendanceStatus = Literal["PRESENT", "ABSENT", "JUSTIFIED"]
+AttendanceStatus = Literal["PRESENT", "LATE", "ABSENT", "JUSTIFIED"]
 MAX_ENTRIES = 500
+MAX_MARKS = 6
+# The key of a mark, as a client sends it.
+MarkKey = Annotated[str, Field(max_length=40)]
+MAX_PROGRAMME_LINES = 20
 
 CUSTOM_TITLE_RULE = "custom_title sólo se usa con el cargo OTRO, que siempre lo necesita"
 
@@ -29,6 +33,11 @@ def _squeeze(value: str | None) -> str | None:
         return None
     value = " ".join(value.split())
     return value or None
+
+
+def _squeeze_text(value):
+    """`_squeeze` before validation: what is not text is left for the type to refuse."""
+    return _squeeze(value) if isinstance(value, str) else value
 
 
 # ----------------------------------------------------------------------------
@@ -84,19 +93,45 @@ class PublicOfficer(BaseModel):
 # ----------------------------------------------------------------------------
 # 2. Reuniones y asistencia
 # ----------------------------------------------------------------------------
+class ProgrammeLine(BaseModel):
+    """One line of a meeting's programme."""
+
+    time: str | None = Field(default=None, pattern=r"^([01][0-9]|2[0-3]):[0-5][0-9]$")
+    title: str = Field(min_length=1, max_length=80)
+
+    model_config = {"extra": "forbid"}
+
+    _clean = field_validator("title", mode="before")(_squeeze_text)
+
+
 class MeetingCreate(BaseModel):
     held_on: date
     kind: MeetingKind = "REUNION"
     title: str | None = Field(default=None, max_length=120)
     notes: str | None = Field(default=None, max_length=500)
+    programme: list[ProgrammeLine] = Field(default_factory=list, max_length=MAX_PROGRAMME_LINES)
 
     model_config = {"extra": "forbid"}
 
     _clean = field_validator("title", "notes", mode="before")(_squeeze)
 
 
+class MeetingUpdate(BaseModel):
+    """Only what comes changes. A null `title` or `notes` empties it; the programme is emptied
+    with an empty list."""
+
+    title: str | None = Field(default=None, max_length=120)
+    notes: str | None = Field(default=None, max_length=500)
+    programme: list[ProgrammeLine] = Field(default_factory=list, max_length=MAX_PROGRAMME_LINES)
+
+    model_config = {"extra": "forbid"}
+
+    _clean = field_validator("title", "notes", mode="before")(_squeeze_text)
+
+
 class MeetingCounts(BaseModel):
     present: int = 0
+    late: int = 0
     absent: int = 0
     justified: int = 0
 
@@ -110,6 +145,57 @@ class MeetingOut(BaseModel):
     notes: str | None = None
     created_at: datetime
     counts: MeetingCounts
+    programme: list[ProgrammeLine] = []
+
+
+class MeetingSheetMark(BaseModel):
+    key: str
+    label: str
+    points: int
+    requires_attendance: bool
+
+
+class MeetingSheet(BaseModel):
+    """The sheet of one meeting: its frozen copy, or the club's settings in force until the
+    first save freezes them."""
+
+    points_enabled: bool
+    punctuality_points: int
+    attendance_points: int
+    marks: list[MeetingSheetMark]
+    frozen: bool
+    legacy: bool
+
+
+class UnitPoints(BaseModel):
+    """`unit_id` and `name` are null for the rows without a unit."""
+
+    unit_id: str | None = None
+    name: str | None = None
+    points: int
+
+
+class UnitPlanIn(BaseModel):
+    """What one unit works on in one meeting: a class, maybe one of its requirements."""
+
+    program_id: uuid_module.UUID
+    requirement_id: uuid_module.UUID | None = None
+    note: str | None = Field(default=None, max_length=120)
+
+    model_config = {"extra": "forbid"}
+
+    _clean = field_validator("note", mode="before")(_squeeze_text)
+
+
+class UnitPlanOut(BaseModel):
+    unit_id: str
+    program_id: str
+    program_name: str
+    requirement_id: str | None = None
+    requirement_label: str | None = None
+    note: str | None = None
+    signed: int
+    members: int
 
 
 class MeetingAttendee(BaseModel):
@@ -118,10 +204,26 @@ class MeetingAttendee(BaseModel):
     name: str
     unit: UnitRef | None = None
     status: AttendanceStatus | None = None
+    marks: list[str] = []
+    # On top of the points for attending.
+    points: int = 0
+    recorded_by_name: str | None = None
+    recorded_at: datetime | None = None
+    # Whether whoever asks may save this member's entry.
+    editable: bool
 
 
 class MeetingDetail(MeetingOut):
     attendees: list[MeetingAttendee]
+    sheet: MeetingSheet
+    unit_points: list[UnitPoints]
+    plans: list[UnitPlanOut] = []
+
+
+def _one_entry_per_member(entries: list) -> None:
+    ids = [entry.membership_id for entry in entries]
+    if len(ids) != len(set(ids)):
+        raise ValueError("Cada miembro aparece una sola vez en la lista")
 
 
 class AttendanceEntry(BaseModel):
@@ -139,11 +241,73 @@ class AttendanceUpdate(BaseModel):
     model_config = {"extra": "forbid"}
 
     @model_validator(mode="after")
-    def _one_entry_per_member(self):
-        ids = [entry.membership_id for entry in self.entries]
-        if len(ids) != len(set(ids)):
-            raise ValueError("Cada miembro aparece una sola vez en la lista")
+    def _unique_members(self):
+        _one_entry_per_member(self.entries)
         return self
+
+
+class SheetBase(BaseModel):
+    """What one row of the sheet says: what the client was looking at, or what there is now."""
+
+    status: AttendanceStatus
+    marks: list[MarkKey] = Field(max_length=MAX_MARKS)
+
+    model_config = {"extra": "forbid"}
+
+
+class SheetEntry(BaseModel):
+    """`base` null says «I saw no row»; without the key at all, the entry is written over
+    whatever there is. Tell them apart with `"base" in entry.model_fields_set`."""
+
+    membership_id: uuid_module.UUID
+    status: AttendanceStatus
+    marks: list[MarkKey] = Field(max_length=MAX_MARKS)
+    base: SheetBase | None = None
+
+    model_config = {"extra": "forbid"}
+
+    @field_validator("marks")
+    @classmethod
+    def _unique_marks(cls, value: list[str]) -> list[str]:
+        if len(value) != len(set(value)):
+            raise ValueError("Cada marca aparece una sola vez en la entrada")
+        return value
+
+
+class SheetUpdate(BaseModel):
+    """Only the members that come are written; nobody leaves the sheet for not coming."""
+
+    entries: list[SheetEntry] = Field(max_length=MAX_ENTRIES)
+
+    model_config = {"extra": "forbid"}
+
+    @model_validator(mode="after")
+    def _unique_members(self):
+        _one_entry_per_member(self.entries)
+        return self
+
+
+class SheetConflict(BaseModel):
+    """An entry not written: the row is neither what the client saw nor what it asks for.
+    `current` is null when there is no row any more."""
+
+    membership_id: str
+    current: SheetBase | None = None
+    recorded_by_name: str | None = None
+    recorded_at: datetime | None = None
+
+
+class SheetRejected(BaseModel):
+    membership_id: str
+    reason: Literal[
+        "not_found", "own_entry", "not_active", "outside_unit", "minor_without_letter",
+        "unknown_mark",
+    ]
+
+
+class SheetSaveOut(MeetingDetail):
+    conflicts: list[SheetConflict]
+    rejected: list[SheetRejected]
 
 
 class AttendanceSummaryMember(BaseModel):
@@ -200,6 +364,59 @@ class ServiceHoursSummary(BaseModel):
     service_month: float
     members: list[ServiceHoursMember]
     units: list[ServiceHoursUnit]
+
+
+# ----------------------------------------------------------------------------
+# Meeting sheet settings (the limits live in app/services/meeting_sheet.py)
+# ----------------------------------------------------------------------------
+class SheetMark(MeetingSheetMark):
+    enabled: bool
+    reserved: bool
+
+
+class SheetMarkIn(BaseModel):
+    """Without `key` it is a new mark."""
+
+    key: str | None = None
+    label: str = Field(min_length=1, max_length=24)
+    points: int = Field(ge=0, le=10)
+    requires_attendance: bool | None = None
+    enabled: bool
+
+    model_config = {"extra": "forbid"}
+
+    _clean = field_validator("label", mode="before")(_squeeze_text)
+
+
+class SheetSettingsUpdate(BaseModel):
+    """The whole configuration: `marks` IS the new list. Its size is checked by the service,
+    which answers with the code the web app reads."""
+
+    points_enabled: bool
+    punctuality_points: int = Field(ge=0, le=10)
+    marks: list[SheetMarkIn]
+
+    model_config = {"extra": "forbid"}
+
+    @model_validator(mode="after")
+    def _one_entry_per_mark(self):
+        keys = [mark.key for mark in self.marks if mark.key is not None]
+        if len(keys) != len(set(keys)):
+            raise ValueError("Cada marca aparece una sola vez en la lista")
+        return self
+
+
+class SheetSettingsOut(BaseModel):
+    points_enabled: bool
+    punctuality_points: int
+    marks: list[SheetMark]
+    attendance_points: int
+    max_marks: int
+    max_mark_points: int
+    max_meeting_points: int
+    weekly_cap: int
+    covered_categories: list[str]
+    is_default: bool
 
 
 # ----------------------------------------------------------------------------

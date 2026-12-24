@@ -339,10 +339,13 @@ async def build_profile(
     enrollments = await xp.fetch_enrollments(db, target.id)
     certificates = await xp.fetch_certificates(db, target.id)
     activity = await xp.fetch_activity(db, target.id)
-    awards_net, conduct_points = await xp.fetch_award_totals(db, target.id)
+    awards_net, award_conduct = await xp.fetch_award_totals(db, target.id)
+    sheet_points, sheet_conduct = await xp.fetch_sheet_points(db, target.id)
     breakdown = xp.cached(target.id)
     if breakdown is None:
-        breakdown = xp.breakdown(xp.facts_from(enrollments, certificates, activity, awards_net))
+        breakdown = xp.breakdown(
+            xp.facts_from(enrollments, certificates, activity, awards_net, sheet_points)
+        )
         xp.prime(target.id, breakdown)
     has_honors = any(row["honor_id"] is not None for row in certificates)
     categories = await _complete_categories(db, target.id) if has_honors else []
@@ -412,7 +415,7 @@ async def build_profile(
         return PublicProfile(**fields)
     # Spec §4.1: the bar is for the member, their guardians and the club's staff (and the
     # hierarchy above) — never for the public nor for `club`-visibility peers.
-    conduct = conduct_bar(xp.conduct_score(conduct_points))
+    conduct = conduct_bar(xp.conduct_score(award_conduct + sheet_conduct))
     if not as_owner:
         return ProfileWithConduct(**fields, conduct=conduct)
     return MyProfile(

@@ -8,12 +8,14 @@ Everything except the director's awards is DERIVED: there is no XP column anywhe
     class / program invested                 500
     approved service hour                    5   (at most 200 per calendar month)
     approved attendance                      5
+    meeting sheet points                     as stored on each attendance row
     course completed (COURSE certificate)    50
     director's awards (xp_awards)            their net sum, never below 0
 
 The facts are read with a handful of aggregate queries (`fetch_*`), turned into numbers by
 pure functions (`breakdown`, `level_for`, `conduct_score`) and the total is cached in
-process for 10 minutes per user (`xp_of`). Awards and certificates invalidate it.
+process for 10 minutes per user (`xp_of`). Awards, certificates and attendance
+invalidate it.
 """
 import math
 import re
@@ -26,7 +28,7 @@ from fastapi import HTTPException, Request, status
 from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models import ClubMembership, Organization, User, XpAward
+from app.models import ClubAttendance, ClubMeeting, ClubMembership, Organization, User, XpAward
 from app.security import utcnow
 
 # ----------------------------------------------------------------------------
@@ -146,6 +148,7 @@ class Facts:
     service_by_month: dict[tuple[int, int], float] = field(default_factory=dict)
     attendance: float = 0.0
     awards_net: int = 0
+    sheet_points: int = 0
 
 
 @dataclass(frozen=True)
@@ -183,7 +186,7 @@ def breakdown(facts: Facts) -> Breakdown:
         honors=sum(honor_xp(level) for level in facts.honor_skill_levels),
         investitures=facts.investitures * XP_INVESTITURE,
         service=service_xp(facts.service_by_month),
-        attendance=math.floor(facts.attendance * XP_ATTENDANCE),
+        attendance=math.floor(facts.attendance * XP_ATTENDANCE) + facts.sheet_points,
         courses=facts.courses * XP_COURSE,
         # A mistake is corrected with a negative row (§4.1), so the net sum counts; the
         # director's penalties never take the XP below what the member earned elsewhere.
@@ -272,8 +275,33 @@ async def fetch_award_totals(
     return int(total), int(window)
 
 
-def facts_from(enrollments: list, certificates: list, activity: list, awards_net: int) -> Facts:
-    facts = Facts(awards_net=awards_net)
+async def fetch_sheet_points(
+    db: AsyncSession, user_id: uuid.UUID, today: date | None = None
+) -> tuple[int, int]:
+    """(points of every meeting sheet row, conduct points of the bar's window)."""
+    today = today or utcnow().date()
+    conduct = func.coalesce(
+        func.sum(ClubAttendance.conduct_points).filter(*_sheet_in_window(today)), 0
+    )
+    stmt = (
+        select(func.coalesce(func.sum(ClubAttendance.points), 0), conduct)
+        .join(ClubMembership, ClubMembership.id == ClubAttendance.membership_id)
+        .join(ClubMeeting, ClubMeeting.id == ClubAttendance.meeting_id)
+        .where(ClubMembership.user_id == user_id)
+    )
+    total, window = (await db.execute(stmt)).one()
+    return int(total), int(window)
+
+
+def _sheet_in_window(today: date) -> tuple:
+    """The bar's window over the meetings, the same one as for the awards."""
+    return ClubMeeting.held_on >= conduct_window_start(today), ClubMeeting.held_on <= today
+
+
+def facts_from(
+    enrollments: list, certificates: list, activity: list, awards_net: int, sheet_points: int = 0
+) -> Facts:
+    facts = Facts(awards_net=awards_net, sheet_points=sheet_points)
     facts.requirements_complete = sum(int(row["complete"]) for row in enrollments)
     for row in certificates:
         if row["honor_id"] is not None:
@@ -316,7 +344,8 @@ def prime(user_id: uuid.UUID, value: Breakdown) -> None:
 
 
 def invalidate(user_id: uuid.UUID | None) -> None:
-    """Called when an award is created and when a certificate is issued or annulled."""
+    """Called when an award is created, a certificate is issued or annulled, or an attendance
+    row is written."""
     if user_id is not None:
         _cache.pop(user_id, None)
 
@@ -326,12 +355,14 @@ async def xp_of(db: AsyncSession, user_id: uuid.UUID) -> Breakdown:
     if value is not None:
         return value
     awards_net, _ = await fetch_award_totals(db, user_id)
+    sheet_points, _ = await fetch_sheet_points(db, user_id)
     value = breakdown(
         facts_from(
             await fetch_enrollments(db, user_id),
             await fetch_certificates(db, user_id),
             await fetch_activity(db, user_id),
             awards_net,
+            sheet_points,
         )
     )
     prime(user_id, value)
@@ -344,12 +375,12 @@ async def xp_of(db: AsyncSession, user_id: uuid.UUID) -> Breakdown:
 async def conduct_of(
     db: AsyncSession, user_ids: list[uuid.UUID], today: date | None = None
 ) -> dict[uuid.UUID, int]:
-    """The bar of each member (70 for whoever has no conduct award in the window)."""
+    """The bar of each member: their conduct awards and the conduct points of their meeting
+    sheets in the window (70 for whoever has neither)."""
     today = today or utcnow().date()
-    scores = {user_id: CONDUCT_START for user_id in user_ids}
     if not user_ids:
-        return scores
-    stmt = (
+        return {}
+    awards = (
         select(XpAward.user_id, func.sum(XpAward.points))
         .where(
             XpAward.user_id.in_(user_ids),
@@ -359,9 +390,18 @@ async def conduct_of(
         )
         .group_by(XpAward.user_id)
     )
-    for user_id, points in (await db.execute(stmt)).all():
-        scores[user_id] = conduct_score(int(points or 0))
-    return scores
+    sheets = (
+        select(ClubMembership.user_id, func.sum(ClubAttendance.conduct_points))
+        .join(ClubMembership, ClubMembership.id == ClubAttendance.membership_id)
+        .join(ClubMeeting, ClubMeeting.id == ClubAttendance.meeting_id)
+        .where(ClubMembership.user_id.in_(user_ids), *_sheet_in_window(today))
+        .group_by(ClubMembership.user_id)
+    )
+    totals = dict.fromkeys(user_ids, 0)
+    for stmt in (awards, sheets):
+        for user_id, points in (await db.execute(stmt)).all():
+            totals[user_id] += int(points or 0)
+    return {user_id: conduct_score(points) for user_id, points in totals.items()}
 
 
 async def week_points(
@@ -408,6 +448,8 @@ async def create_award(
     -> (award, positive points of that ISO week in this club, the new award included).
     The caller has already checked the permission (`rbac.can_award_xp`) and commits.
     """
+    # Imported here: `meeting_sheet` imports this module.
+    from app.services import meeting_sheet
     from app.services.audit import record_audit
 
     today = utcnow().date()
@@ -419,6 +461,13 @@ async def create_award(
     if occurred_on < today - timedelta(days=AWARD_MAX_DAYS_BACK):
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "occurred_on_too_old")
     note = (note or "").strip() or None
+    # What the meeting sheet already gives is not awarded twice by hand; a penalty goes in.
+    if points > 0:
+        settings, _ = await meeting_sheet.settings_of(db, club)
+        # The pure rule first: only then is it worth asking whether the club uses the sheet.
+        given = category in meeting_sheet.covered_categories(settings)
+        if given and category in await meeting_sheet.covered_for(db, club, settings):
+            raise HTTPException(status.HTTP_409_CONFLICT, "category_on_sheet")
 
     # Serializes the awards of this member: two directors pressing «+» at once cannot
     # both slip under the cap.
