@@ -37,8 +37,8 @@ from app.security import (
     sha256_hex,
     utcnow,
 )
+from app.services import join_rules, units
 from app.services import ministries as ministry_service
-from app.services import units
 from app.services.audit import record_audit
 
 CLUB_TYPE = "club"
@@ -336,6 +336,8 @@ def stage_membership(
     invitation_id: uuid.UUID | None = None,
     message: str | None = None,
     guardian_email: str | None = None,
+    ministry_id: uuid.UUID | None = None,
+    requested_post: str | None = None,
 ) -> ClubMembership:
     """Add a membership row to the session. The caller decides its state."""
     now = utcnow()
@@ -349,6 +351,8 @@ def stage_membership(
         invitation_id=invitation_id,
         message=message,
         guardian_email=guardian_email,
+        ministry_id=ministry_id,
+        requested_post=requested_post,
         created_at=now,
         updated_at=now,
     )
@@ -495,27 +499,37 @@ async def check_can_join(
 ) -> ClubMembership | None:
     """The refusals that are the same however somebody is trying to join."""
     if _is_administrative(member):
-        raise HTTPException(
+        raise join_rules.JoinRefused(
             status.HTTP_409_CONFLICT,
             "Las cuentas administrativas no pertenecen a un club; su organización es su jurisdicción.",
+            join_rules.OTHER,
         )
     if member.role == CLUB_DIRECTOR and member.club_approval is not None:
-        raise HTTPException(
-            status.HTTP_409_CONFLICT, "Ya tienes un club propio; no puedes unirte a otro."
+        raise join_rules.JoinRefused(
+            status.HTTP_409_CONFLICT,
+            "Ya tienes un club propio; no puedes unirte a otro.",
+            join_rules.OTHER,
         )
     current = await active_membership(db, member.id)
     if current is not None:
         if current.club_id == club.id:
-            raise HTTPException(status.HTTP_409_CONFLICT, "Ya eres miembro de este club.")
+            raise join_rules.JoinRefused(
+                status.HTTP_409_CONFLICT,
+                "Ya eres miembro de este club.",
+                join_rules.ALREADY_MEMBER,
+            )
         if not confirm_transfer:
-            raise HTTPException(
+            raise join_rules.JoinRefused(
                 status.HTTP_409_CONFLICT,
                 "Ya perteneces a otro club: confirma el traslado para cambiarte.",
+                join_rules.ALREADY_MEMBER,
             )
     existing = [row for row in await open_memberships(db, member.id) if row.club_id == club.id]
     if existing:
-        raise HTTPException(
-            status.HTTP_409_CONFLICT, "Ya tienes una solicitud pendiente en este club."
+        raise join_rules.JoinRefused(
+            status.HTTP_409_CONFLICT,
+            "Ya tienes una solicitud pendiente en este club.",
+            join_rules.OTHER,
         )
     return current
 
@@ -556,6 +570,8 @@ async def start_membership(
     actor: User | None = None,
     request: Request | None = None,
     audit_action: str,
+    ministry_id: uuid.UUID | None = None,
+    requested_post: str | None = None,
 ) -> tuple[ClubMembership, str | None]:
     """
     Create the membership in the state its origin and the member's age dictate.
@@ -586,6 +602,8 @@ async def start_membership(
         invitation_id=invitation_id,
         message=message,
         guardian_email=guardian_email,
+        ministry_id=ministry_id,
+        requested_post=requested_post,
     )
     consent_token = stage_consent_token(membership) if minor else None
     await db.flush()
@@ -841,34 +859,52 @@ async def request_to_join(
     guardian_email: str | None = None,
     confirm_transfer: bool = False,
     request: Request | None = None,
+    ministry: str | None = None,
+    post: str | None = None,
+    strict_ministry: bool = True,
 ) -> tuple[ClubMembership, str | None]:
     """`POST /memberships/requests`. Returns the row and, for a minor, the
-    consent token to e-mail."""
+    consent token to e-mail. `ministry` is a slug; see `join_rules.choose`."""
     if member.verification_status != "VERIFIED":
-        raise HTTPException(
+        raise join_rules.JoinRefused(
             status.HTTP_403_FORBIDDEN,
             "Verifica tu correo antes de solicitar unirte a un club.",
+            join_rules.OTHER,
         )
     if club.status != "active":
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "Club no encontrado")
+        raise join_rules.JoinRefused(
+            status.HTTP_404_NOT_FOUND, "Club no encontrado", join_rules.CLUB_NOT_FOUND
+        )
     if not accepts_requests(club):
-        raise HTTPException(
-            status.HTTP_409_CONFLICT, "Este club no recibe solicitudes por ahora."
+        raise join_rules.JoinRefused(
+            status.HTTP_409_CONFLICT,
+            "Este club no recibe solicitudes por ahora.",
+            join_rules.CLUB_CLOSED,
         )
     await check_can_join(db, member, club, confirm_transfer=confirm_transfer)
 
     await expire_stale_requests(db, user_id=member.id)
     if len(await open_memberships(db, member.id)) >= MAX_OPEN_REQUESTS:
-        raise HTTPException(
+        raise join_rules.JoinRefused(
             status.HTTP_409_CONFLICT,
             f"Ya tienes {MAX_OPEN_REQUESTS} solicitudes abiertas; espera una respuesta o cancela alguna.",
+            join_rules.TOO_MANY_REQUESTS,
         )
     if await _recent_rejection(db, member, club.id):
-        raise HTTPException(
+        raise join_rules.JoinRefused(
             status.HTTP_409_CONFLICT,
             f"Este club rechazó tu solicitud hace poco; puedes volver a pedirlo {REJECTION_COOLDOWN_DAYS} días después.",
+            join_rules.RECENT_REJECTION,
         )
 
+    chosen = await join_rules.choose(
+        db,
+        club,
+        ministry=ministry,
+        post=post,
+        minor=is_minor_user(member),
+        strict=strict_ministry,
+    )
     return await start_membership(
         db,
         member=member,
@@ -880,6 +916,8 @@ async def request_to_join(
         message=message,
         request=request,
         audit_action="MEMBERSHIP_REQUEST",
+        ministry_id=uuid.UUID(chosen.id) if chosen else None,
+        requested_post=post,
     )
 
 

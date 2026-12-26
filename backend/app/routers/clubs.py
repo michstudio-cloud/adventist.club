@@ -467,6 +467,7 @@ async def list_requests(
     rows = await membership_service.pending_requests(db, club.id)
     # `pending_requests` gives up on stale ones; that write belongs to this read.
     await db.commit()
+    ministries = await ministry_service.refs_by_id(db, [row.ministry_id for row in rows])
 
     out = []
     for membership in rows:
@@ -494,6 +495,8 @@ async def list_requests(
                     if minor
                     else None
                 ),
+                ministry=ministries.get(membership.ministry_id),
+                requested_post=membership.requested_post,
             )
         )
     return out

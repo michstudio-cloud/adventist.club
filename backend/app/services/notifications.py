@@ -446,6 +446,26 @@ async def queue_pending_requests_notice(
         )
 
 
+async def queue_join_request(
+    db: AsyncSession, background, *, membership, member, club, consent_token: str | None
+) -> None:
+    """Who hears about a new request: the guardian when there is a consent token (a minor is
+    not announced to the club until authorized), the club's directors otherwise."""
+    if consent_token:
+        await queue_consent_request(
+            db,
+            background,
+            membership=membership,
+            member=member,
+            club=club,
+            token=consent_token,
+            recipients=await consent_recipients(db, membership, member),
+        )
+    else:
+        pending = await memberships.pending_requests(db, club.id)
+        await queue_pending_requests_notice(db, background, club=club, pending=len(pending))
+
+
 # ----------------------------------------------------------------------------
 # The church letter of a club leader (E7)
 # ----------------------------------------------------------------------------

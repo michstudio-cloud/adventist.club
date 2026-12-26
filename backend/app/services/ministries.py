@@ -11,6 +11,7 @@ back to the slug it declared in `metadata_json.ministry` — the only place it l
 Nothing here ever GUESSES a ministry (rule 3 of ESTADO.md): a club that declared none has none.
 """
 import uuid
+from collections.abc import Iterable
 from datetime import timedelta
 
 from fastapi import HTTPException, status
@@ -88,6 +89,18 @@ async def of_club(db: AsyncSession, club: Organization) -> tuple[bool, Ministry 
     if not slug:
         return False, None
     return True, await db.scalar(select(Ministry).where(Ministry.slug == slug))
+
+
+async def refs_by_id(
+    db: AsyncSession, ids: Iterable[uuid.UUID | None]
+) -> dict[uuid.UUID, MinistryRef]:
+    """The ministries with those ids, in one query (none when there are no ids). `None`s,
+    the rows without a ministry, are ignored."""
+    wanted = {ministry_id for ministry_id in ids if ministry_id is not None}
+    if not wanted:
+        return {}
+    rows = (await db.execute(select(Ministry).where(Ministry.id.in_(wanted)))).scalars()
+    return {row.id: as_ref(row) for row in rows}
 
 
 async def refs_for(db: AsyncSession, nodes: list[Organization]) -> dict[uuid.UUID, MinistryRef]:

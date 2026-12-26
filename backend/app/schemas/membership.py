@@ -22,6 +22,9 @@ MembershipStatus = Literal[
 # is decided in `rbac.can_grant_club_role`, never here: asking for
 # CLUB_DIRECTOR has to come back as a 403 that says the association appoints it.
 ClubRole = Literal["STUDENT", "COUNSELOR", "INSTRUCTOR", "CLUB_SECRETARY", "CLUB_DIRECTOR"]
+# What an adult says they come to serve as when asking to join. A hint for whoever approves:
+# no permission check reads it.
+RequestedPost = Literal["COUNSELOR", "INSTRUCTOR", "CLUB_SECRETARY", "OTHER"]
 
 
 class ClubRef(BaseModel):
@@ -316,6 +319,9 @@ class JoinRequestCreate(BaseModel):
     guardian_email: EmailStr | None = None
     # Leaving another club is never a side effect: the person says so.
     confirm_transfer: bool = False
+    # A slug. No pattern, so that an odd value answers with `ministry_not_in_club`.
+    ministry: str | None = Field(default=None, max_length=60)
+    post: RequestedPost | None = None
 
     model_config = {"extra": "forbid"}
 
@@ -337,6 +343,8 @@ class JoinRequestOut(BaseModel):
     status: str
     message: str | None = None
     created_at: datetime
+    ministry: MinistryRef | None = None
+    requested_post: RequestedPost | None = None
 
 
 class RequestRow(BaseModel):
@@ -354,6 +362,8 @@ class RequestRow(BaseModel):
     source: str
     created_at: datetime
     consent: ConsentSummary | None = None
+    ministry: MinistryRef | None = None
+    requested_post: RequestedPost | None = None
 
 
 class RequestDecision(BaseModel):

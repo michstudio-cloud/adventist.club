@@ -37,9 +37,11 @@ from app.schemas.membership import (
     TokenIn,
     as_club_ref,
 )
+from app.schemas.ministry import MinistryRef
 from app.security import CLUB_DIRECTOR
 from app.services import invitations as invitation_service
 from app.services import memberships as membership_service
+from app.services import ministries as ministry_service
 from app.services import notifications
 from app.services import units as unit_service
 
@@ -174,25 +176,23 @@ async def request_to_join(
         guardian_email=payload.guardian_email,
         confirm_transfer=payload.confirm_transfer,
         request=request,
+        ministry=payload.ministry,
+        post=payload.post,
+        # The previous web app sends no `ministry` key at all and must keep working: only a
+        # client that names it (even as null) is asked to choose.
+        strict_ministry="ministry" in payload.model_fields_set,
     )
-    if consent_token:
-        await notifications.queue_consent_request(
-            db,
-            background,
-            membership=membership,
-            member=current_user,
-            club=club,
-            token=consent_token,
-            recipients=await notifications.consent_recipients(db, membership, current_user),
-        )
-    else:
-        # A minor is not announced to the club until a guardian authorizes.
-        pending = await membership_service.pending_requests(db, club.id)
-        await notifications.queue_pending_requests_notice(
-            db, background, club=club, pending=len(pending)
-        )
+    await notifications.queue_join_request(
+        db,
+        background,
+        membership=membership,
+        member=current_user,
+        club=club,
+        consent_token=consent_token,
+    )
+    refs = await ministry_service.refs_by_id(db, [membership.ministry_id])
     await db.commit()
-    return _as_request_out(membership, club)
+    return _as_request_out(membership, club, refs.get(membership.ministry_id))
 
 
 @router.delete("/requests/{membership_id}", response_model=MembershipEnded)
@@ -218,7 +218,7 @@ async def cancel_request(
     )
 
 
-def _as_request_out(membership, club) -> JoinRequestOut:
+def _as_request_out(membership, club, ministry: MinistryRef | None) -> JoinRequestOut:
     return JoinRequestOut(
         membership_id=str(membership.id),
         club=as_club_ref(club),
@@ -226,6 +226,8 @@ def _as_request_out(membership, club) -> JoinRequestOut:
         status=membership.status,
         message=membership.message,
         created_at=membership.created_at,
+        ministry=ministry,
+        requested_post=membership.requested_post,
     )
 
 
