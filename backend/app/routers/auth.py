@@ -40,6 +40,7 @@ from app.schemas.auth import (
     RegisterRequest,
     RegisterResponse,
     ResetPasswordRequest,
+    SignupJoinOut,
     TokenPairResponse,
     VerifyEmailCodeRequest,
     VerifyEmailTokenRequest,
@@ -78,6 +79,7 @@ from app.services import email as email_service
 from app.services import clubs as club_service
 from app.services import director_requests as director_request_service
 from app.services import invitations as invitation_service
+from app.services import join_intents
 from app.services import ministries as ministry_service
 from app.services import ministry_context
 from app.services import notifications
@@ -156,6 +158,11 @@ async def register(
     is_minor = people.is_minor(payload.birth_date, payload.is_minor)
     if is_minor and payload.role != STUDENT:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "Minors can only register as STUDENT")
+
+    # Before the checks of `club` and of the director requests, which would answer with their own.
+    planned_join = None
+    if payload.join is not None:
+        planned_join = await join_intents.check(db, payload, minor=is_minor)
 
     if payload.club is not None:
         if payload.role != CLUB_DIRECTOR:
@@ -295,6 +302,8 @@ async def register(
                 token=consent_token,
                 recipients=await notifications.consent_recipients(db, membership, user),
             )
+    if planned_join is not None:
+        await join_intents.stage(db, user, planned_join, request)
     token_row = verification.stage_token(db, user.id, verification.EMAIL_VERIFICATION)
     record_audit(
         db,
@@ -361,6 +370,15 @@ async def register(
                 status=membership.status,
             )
             if membership is not None
+            else None
+        ),
+        join=(
+            SignupJoinOut(
+                club_id=str(planned_join.club_id),
+                club_name=planned_join.club_name,
+                status="AWAITING_VERIFICATION",
+            )
+            if planned_join is not None
             else None
         ),
         access_token=create_access_token(user.id, auth_time=started),
