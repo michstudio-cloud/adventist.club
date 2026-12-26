@@ -71,6 +71,27 @@ class SignupJoinOut(BaseModel):
     status: Literal["AWAITING_VERIFICATION"]
 
 
+class JoinOutcome(BaseModel):
+    """What became of the sign-up intent when the e-mail was verified."""
+
+    club_id: str
+    club_name: str
+    membership_id: str | None
+    status: Literal["PENDING_CONSENT", "PENDING_APPROVAL", "FAILED"]
+    # Why there is no request; null when there is one.
+    reason: (
+        Literal[
+            "club_closed",
+            "club_not_found",
+            "too_many_requests",
+            "recent_rejection",
+            "already_member",
+            "other",
+        ]
+        | None
+    ) = None
+
+
 class RegisterRequest(BaseModel):
     email: EmailStr
     password: str = Field(max_length=256)
@@ -201,6 +222,19 @@ class VerifyEmailCodeRequest(BaseModel):
 
 class VerifyEmailTokenRequest(BaseModel):
     token: str = Field(min_length=10, max_length=512)
+
+
+class VerifyEmailCodeResponse(BaseModel):
+    message: str
+    status: str
+    join: JoinOutcome | None = None
+
+
+class VerifyEmailLinkResponse(BaseModel):
+    message: str
+    email: str
+    already_verified: bool
+    join: JoinOutcome | None = None
 
 
 class ForgotPasswordRequest(BaseModel):

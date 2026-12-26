@@ -1,28 +1,41 @@
 """The club somebody asked to enter while signing up (C2): checked before the account exists and
-stored with it, one row per user, until the e-mail is verified. Nobody is told anything here: a
-join request never comes from an unverified e-mail.
+stored with it, one row per user, until the e-mail is verified, and turned into a join request then
+(C3). Nobody is told anything before that: a join request never comes from an unverified e-mail.
 
-Like every service here, `stage` only stages; the caller commits.
+Like every service here, `stage` and `consume` only stage; the caller commits.
 """
+import logging
 import uuid
 from dataclasses import dataclass
 from datetime import timedelta
 
-from fastapi import Request, status
+from fastapi import BackgroundTasks, Request, status
 from sqlalchemy import delete
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import Organization, SignupJoinIntent, User
-from app.schemas.auth import RegisterRequest
+from app.schemas.auth import JoinOutcome, RegisterRequest
 from app.schemas.ministry import MinistryRef
 from app.security import INSTRUCTOR, STUDENT, utcnow
-from app.services import join_rules, memberships
+from app.services import join_rules, memberships, notifications
+from app.services import ministries as ministry_service
 from app.services.audit import record_audit
+
+logger = logging.getLogger(__name__)
 
 # An intent is good for this long; past it, it is ignored and deleted.
 INTENT_LIFETIME = timedelta(days=30)
 
 _JOINING_ROLES = (STUDENT, INSTRUCTOR)
+
+# What the answer may say about a request that was not made; any other refusal is `other`.
+_REPORTED_REASONS = (
+    join_rules.CLUB_CLOSED,
+    join_rules.CLUB_NOT_FOUND,
+    join_rules.TOO_MANY_REQUESTS,
+    join_rules.RECENT_REJECTION,
+    join_rules.ALREADY_MEMBER,
+)
 
 
 @dataclass(frozen=True)
@@ -107,4 +120,90 @@ async def stage(
             "post": planned.post,
         },
         request=request,
+    )
+
+
+async def consume(
+    db: AsyncSession, background: BackgroundTasks, *, user: User, request: Request | None
+) -> JoinOutcome | None:
+    """Turn the intent of `user`, whose e-mail has just been verified, into a join request with
+    the rules, e-mails and notices of any other. `None` when there was no intent to act on.
+
+    The request is made inside a savepoint: one that cannot be made leaves no trace and sends
+    nothing, and never undoes the verification. The intent is deleted either way.
+    """
+    intent = (
+        await db.execute(
+            delete(SignupJoinIntent)
+            .where(SignupJoinIntent.user_id == user.id)
+            .returning(
+                SignupJoinIntent.club_id,
+                SignupJoinIntent.ministry_id,
+                SignupJoinIntent.requested_post,
+                SignupJoinIntent.guardian_email,
+                SignupJoinIntent.message,
+                SignupJoinIntent.created_at,
+            )
+        )
+    ).first()
+    if intent is None or intent.created_at < utcnow() - INTENT_LIFETIME:
+        return None
+    club = await db.get(Organization, intent.club_id)
+    # Plain values: a rollback may expire the object.
+    club_id, club_name = str(club.id), club.name
+    queued = BackgroundTasks()  # its mails leave only if the savepoint holds
+    try:
+        async with db.begin_nested():
+            if user.status != "ACTIVE":
+                raise _refusal(status.HTTP_403_FORBIDDEN, join_rules.OTHER)
+            refs = await ministry_service.refs_by_id(db, [intent.ministry_id])
+            ministry = refs.get(intent.ministry_id)
+            membership, consent_token = await memberships.request_to_join(
+                db,
+                member=user,
+                club=club,
+                message=intent.message,
+                guardian_email=intent.guardian_email,
+                confirm_transfer=False,
+                request=request,
+                ministry=ministry.slug if ministry else None,
+                post=intent.requested_post,
+                # The club may have changed its ministries since: that never stops the request.
+                strict_ministry=False,
+            )
+            await notifications.queue_join_request(
+                db,
+                queued,
+                membership=membership,
+                member=user,
+                club=club,
+                consent_token=consent_token,
+            )
+            outcome = JoinOutcome(
+                club_id=club_id,
+                club_name=club_name,
+                membership_id=str(membership.id),
+                status=membership.status,
+            )
+    except Exception as exc:
+        reason = getattr(exc, "reason", None)  # only a `JoinRefused` has one
+        if reason not in _REPORTED_REASONS:
+            reason = join_rules.OTHER
+        if not isinstance(exc, join_rules.JoinRefused):
+            # The type only: the text of a database error carries the guardian's address.
+            logger.warning("Sign-up join to club %s failed: %s", club_id, type(exc).__name__)
+    else:
+        background.tasks.extend(queued.tasks)
+        return outcome
+    record_audit(
+        db,
+        action="SIGNUP_JOIN_FAILED",
+        entity_type="USER",
+        entity_id=user.id,
+        actor=user,
+        metadata={"club_id": club_id, "reason": reason},
+        request=request,
+    )
+    return JoinOutcome(
+        club_id=club_id, club_name=club_name, membership_id=None, status="FAILED", reason=reason
     )

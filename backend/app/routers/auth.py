@@ -43,6 +43,8 @@ from app.schemas.auth import (
     SignupJoinOut,
     TokenPairResponse,
     VerifyEmailCodeRequest,
+    VerifyEmailCodeResponse,
+    VerifyEmailLinkResponse,
     VerifyEmailTokenRequest,
 )
 from app.schemas.user import MeResponse, UserResponse
@@ -715,7 +717,7 @@ async def _mark_verified(db: AsyncSession, user_id: uuid.UUID) -> User | None:
     return user
 
 
-@router.post("/verify-email")
+@router.post("/verify-email", response_model=VerifyEmailCodeResponse)
 @limiter.limit("10/minute", key_func=account_or_ip)
 async def verify_email_with_code(
     request: Request,
@@ -738,19 +740,26 @@ async def verify_email_with_code(
 
     code_attempts.reset(attempts_key)
     brand = await site_context.email_brand_for_request(request, db)
-    await _mark_verified(db, current_user.id)
+    user = await _mark_verified(db, current_user.id)
+    join = await join_intents.consume(db, background, user=user, request=request)
     await db.commit()
 
     background.add_task(
         email_service.send_welcome_email, current_user.email, current_user.name, current_user.role,
         **site_context.brand_kwargs(brand),
     )
-    return {"message": "Email verified successfully", "status": "VERIFIED"}
+    return VerifyEmailCodeResponse(
+        message="Email verified successfully", status="VERIFIED", join=join
+    )
 
 
 async def _verify_email_by_token(
-    token: str, background: BackgroundTasks, db: AsyncSession, brand: email_service.EmailBrand | None
-) -> dict:
+    token: str,
+    background: BackgroundTasks,
+    db: AsyncSession,
+    brand: email_service.EmailBrand | None,
+    request: Request,
+) -> VerifyEmailLinkResponse:
     user_id = await verification.claim_by_token(db, token, verification.EMAIL_VERIFICATION)
 
     if user_id is None:
@@ -768,31 +777,33 @@ async def _verify_email_by_token(
         )
         user = (await db.execute(stmt)).scalar_one_or_none()
         if user is not None:
-            return {
-                "message": "Email already verified. You can now login.",
-                "email": user.email,
-                "already_verified": True,
-            }
+            return VerifyEmailLinkResponse(
+                message="Email already verified. You can now login.",
+                email=user.email,
+                already_verified=True,
+            )
         raise HTTPException(
             status.HTTP_400_BAD_REQUEST,
             "El link de verificación es inválido o ha expirado. Solicita uno nuevo.",
         )
 
     user = await _mark_verified(db, user_id)
+    join = await join_intents.consume(db, background, user=user, request=request)
     await db.commit()
 
     background.add_task(
         email_service.send_welcome_email, user.email, user.name, user.role,
         **site_context.brand_kwargs(brand),
     )
-    return {
-        "message": "Email verified successfully. You can now login.",
-        "email": user.email,
-        "already_verified": False,
-    }
+    return VerifyEmailLinkResponse(
+        message="Email verified successfully. You can now login.",
+        email=user.email,
+        already_verified=False,
+        join=join,
+    )
 
 
-@router.post("/verify-email-link")
+@router.post("/verify-email-link", response_model=VerifyEmailLinkResponse)
 async def verify_email_link_post(
     request: Request,
     payload: VerifyEmailTokenRequest,
@@ -805,7 +816,7 @@ async def verify_email_link_post(
     (URLs end up in access logs, browser history and Referer headers).
     """
     brand = await site_context.email_brand_for_request(request, db)
-    return await _verify_email_by_token(payload.token, background, db, brand)
+    return await _verify_email_by_token(payload.token, background, db, brand, request)
 
 
 # ----------------------------------------------------------------------------
