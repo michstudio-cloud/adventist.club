@@ -57,6 +57,8 @@ class MembershipOut(BaseModel):
     # family will deal with week after week.
     unit: UnitRef | None = None
     counselor: PersonRef | None = None
+    # The person's own ministry in this club (`club.ministry` is the club's principal one).
+    ministry: MinistryRef | None = None
 
 
 class MyMembership(BaseModel):
@@ -91,6 +93,7 @@ class MemberRow(BaseModel):
     officer_titles: list[str] = Field(default_factory=list)
     completeness: Completeness | None = None
     attendance_pct_90d: float | None = None
+    ministry: MinistryRef | None = None
 
 
 class ManagedMemberRow(MemberRow):
@@ -103,6 +106,15 @@ class ManagedMemberRow(MemberRow):
 
 class MemberRoleUpdate(BaseModel):
     role: ClubRole
+
+    model_config = {"extra": "forbid"}
+
+
+class MemberMinistryUpdate(BaseModel):
+    """The key is required: `null` clears the ministry."""
+
+    # A slug. No pattern, so that an odd value answers with `ministry_not_in_club`.
+    ministry: str | None = Field(max_length=60)
 
     model_config = {"extra": "forbid"}
 
@@ -371,6 +383,8 @@ class RequestDecision(BaseModel):
 
     role: ClubRole | None = None
     reason: str | None = Field(default=None, max_length=1000)
+    # A slug that corrects the requested ministry on approval; absent or null keeps it.
+    ministry: str | None = Field(default=None, max_length=60)
 
     model_config = {"extra": "forbid"}
 
@@ -417,7 +431,13 @@ def as_invitation_out(invitation, *, state: str, requires_approval: bool) -> Inv
 
 
 def as_membership_out(
-    membership, club, *, unit=None, counselor=None, ministries: list[MinistryRef] | None = None
+    membership,
+    club,
+    *,
+    unit=None,
+    counselor=None,
+    ministries: list[MinistryRef] | None = None,
+    ministry: MinistryRef | None = None,
 ) -> MembershipOut:
     """`ministries`: the club's, principal first (`services.ministries.list_of`); the async
     `services.memberships.membership_out` fills them."""
@@ -435,6 +455,7 @@ def as_membership_out(
         counselor=(
             PersonRef(id=str(counselor.id), name=counselor.name) if counselor is not None else None
         ),
+        ministry=ministry,
     )
 
 
@@ -461,6 +482,7 @@ __all__ = [
     "InvitationOut",
     "InvitationPreview",
     "ManagedMemberRow",
+    "MemberMinistryUpdate",
     "MemberRemoval",
     "MemberRoleUpdate",
     "MemberRow",

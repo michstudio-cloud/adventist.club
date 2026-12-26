@@ -35,7 +35,8 @@ class MinistryContext(BaseModel):
     * `ministries_available`: the ministries of their clubs plus Conquistadores (the public
       default); MASTER_GC and the administration (zone and above): every active ministry.
     * `active_ministry`: the slug in use — their saved choice while it is still available;
-      otherwise the principal ministry of the active club; otherwise `pathfinders`.
+      otherwise the ministry of their active membership; otherwise the principal ministry of
+      the active club; otherwise `pathfinders`.
     * `clubs_available` / `active_club_id`: the club switcher (a preference, never a permission).
     """
 

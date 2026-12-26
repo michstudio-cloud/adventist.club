@@ -37,6 +37,7 @@ from app.security import (
     sha256_hex,
     utcnow,
 )
+from app.schemas.ministry import MinistryRef
 from app.services import join_rules, units
 from app.services import ministries as ministry_service
 from app.services.audit import record_audit
@@ -943,6 +944,63 @@ async def cancel_request(
     return membership
 
 
+async def _set_ministry(
+    db: AsyncSession,
+    membership: ClubMembership,
+    ministry: MinistryRef | None,
+    *,
+    actor: User,
+    request: Request | None = None,
+) -> None:
+    """Write the membership's ministry, with its audit row, when it changes."""
+    ministry_id = uuid.UUID(ministry.id) if ministry else None
+    if ministry_id == membership.ministry_id:
+        return
+    previous = (await ministry_service.refs_by_id(db, [membership.ministry_id])).get(
+        membership.ministry_id
+    )
+    membership.ministry_id = ministry_id
+    membership.updated_at = utcnow()
+    record_audit(
+        db,
+        action="MEMBERSHIP_MINISTRY",
+        entity_type=MEMBERSHIP,
+        entity_id=membership.id,
+        actor=actor,
+        metadata={
+            "club_id": str(membership.club_id),
+            "from": previous.slug if previous else None,
+            "to": ministry.slug if ministry else None,
+        },
+        request=request,
+    )
+
+
+async def change_ministry(
+    db: AsyncSession,
+    membership: ClubMembership,
+    *,
+    club: Organization,
+    slug: str | None,
+    actor: User,
+    request: Request | None = None,
+) -> ClubMembership:
+    """`PATCH /clubs/{club_id}/members/{id}/ministry`: a fact about an ACTIVE member, so it
+    takes no role check; `None` clears it."""
+    if membership.status != ACTIVE:
+        member = await db.get(User, membership.user_id)
+        unauthorized_minor = membership.status == PENDING_CONSENT or (
+            member is not None and is_minor_user(member) and membership.consent_at is None
+        )
+        if member is None or unauthorized_minor:
+            # §7: the club does not get to know this row exists. Same answer as an unknown id.
+            raise HTTPException(status.HTTP_404_NOT_FOUND, "Membresía no encontrada en este club")
+        raise HTTPException(status.HTTP_409_CONFLICT, "Esta persona no es miembro activo del club.")
+    ministry = None if slug is None else await join_rules.club_ministry(db, club, slug)
+    await _set_ministry(db, membership, ministry, actor=actor, request=request)
+    return membership
+
+
 async def decide_request(
     db: AsyncSession,
     membership: ClubMembership,
@@ -952,9 +1010,11 @@ async def decide_request(
     role: str | None = None,
     reason: str | None = None,
     request: Request | None = None,
+    ministry: str | None = None,
 ) -> tuple[ClubMembership, User]:
     """Approve or reject what is waiting. A minor whose guardian has not
-    answered yet is not in this queue at all, so approving cannot bypass rule 2."""
+    answered yet is not in this queue at all, so approving cannot bypass rule 2.
+    `ministry`, a slug, corrects the requested one on approval; `None` keeps it."""
     member = await db.get(User, membership.user_id)
     if member is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Membresía no encontrada en este club")
@@ -987,7 +1047,15 @@ async def decide_request(
         )
         return membership, member
 
+    # Checked before anything is written: a refusal leaves the request as it was.
+    corrected = None
+    if ministry is not None:
+        club = await get_club(db, membership.club_id)
+        corrected = await join_rules.club_ministry(db, club, ministry)
+
     membership.role = new_role
+    if corrected is not None:
+        await _set_ministry(db, membership, corrected, actor=actor, request=request)
     await activate(db, membership, actor=actor, member=member, request=request)
     return membership, member
 
@@ -1108,8 +1176,17 @@ async def apply_admin_change(
 
 async def membership_out(db: AsyncSession, membership, club, *, unit=None, counselor=None):
     """`MembershipOut` with the club's ministries (019/022), principal first: what the
-    selector of the desk shell and every «my club» screen show instead of assuming one."""
+    selector of the desk shell and every «my club» screen show instead of assuming one.
+    `ministry` is the membership's own."""
     from app.schemas.membership import as_membership_out
 
     ministries = await ministry_service.list_of(db, club) if club is not None else []
-    return as_membership_out(membership, club, unit=unit, counselor=counselor, ministries=ministries)
+    own = await ministry_service.refs_by_id(db, [membership.ministry_id])
+    return as_membership_out(
+        membership,
+        club,
+        unit=unit,
+        counselor=counselor,
+        ministries=ministries,
+        ministry=own.get(membership.ministry_id),
+    )

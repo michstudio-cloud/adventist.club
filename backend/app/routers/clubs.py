@@ -41,6 +41,7 @@ from app.schemas.membership import (
     InvitationCreated,
     InvitationOut,
     ManagedMemberRow,
+    MemberMinistryUpdate,
     MemberRemoval,
     MemberRoleUpdate,
     MemberRow,
@@ -146,6 +147,7 @@ async def list_members(
     rows = [row for row in rows if not (hide_minors and is_minor_user(row[1]))]
     # Bloque H: cargos and attendance for the whole page in two queries, never one per row.
     extras = await _roster_extras(db, club.id, [row[0].id for row in rows])
+    ministries = await ministry_service.refs_by_id(db, [row[0].ministry_id for row in rows])
 
     return [
         await _member_row(
@@ -157,6 +159,7 @@ async def list_members(
             has_guardian=has_guardian,
             has_approved_guardian=has_approved_guardian,
             extras=extras,
+            ministries=ministries,
         )
         for membership, member, has_guardian, has_approved_guardian in rows
     ]
@@ -206,6 +209,7 @@ async def _member_row(
     has_guardian: bool | None = None,
     has_approved_guardian: bool | None = None,
     extras: tuple[dict, dict] | None = None,
+    ministries: dict | None = None,
 ) -> MemberRow | ManagedMemberRow:
     minor = is_minor_user(member)
     if extras is None:
@@ -238,6 +242,8 @@ async def _member_row(
         )
     if units is None:
         units = await unit_service.units_by_id(db, membership.club_id)
+    if ministries is None:
+        ministries = await ministry_service.refs_by_id(db, [membership.ministry_id])
     fields = dict(
         membership_id=str(membership.id),
         user_id=str(member.id),
@@ -257,6 +263,7 @@ async def _member_row(
             membership, member, minor=minor, has_approved_guardian=has_approved_guardian
         ),
         attendance_pct_90d=attendance.get(membership.id),
+        ministry=ministries.get(membership.ministry_id),
     )
     if not include_guardian_email:
         return MemberRow(**fields)
@@ -413,8 +420,35 @@ async def change_member_role(
         db, membership, new_role=payload.role, actor=current_user, request=request
     )
     await db.commit()
+    return await _changed_member_row(db, current_user, club, membership)
+
+
+@router.patch("/{club_id}/members/{membership_id}/ministry", response_model=None)
+async def change_member_ministry(
+    club_id: uuid.UUID,
+    membership_id: uuid.UUID,
+    payload: MemberMinistryUpdate,
+    request: Request,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> MemberRow | ManagedMemberRow:
+    """Which of the club's ministries a member belongs to. It gives no authority, so whoever
+    manages the club may set it, for anybody."""
+    club = await _club_for_manager(db, current_user, club_id)
+    membership = await membership_service.get_membership_of_club(db, club, membership_id)
+    await membership_service.change_ministry(
+        db, membership, club=club, slug=payload.ministry, actor=current_user, request=request
+    )
+    await db.commit()
+    return await _changed_member_row(db, current_user, club, membership)
+
+
+async def _changed_member_row(
+    db: AsyncSession, actor: User, club: Organization, membership: ClubMembership
+) -> MemberRow | ManagedMemberRow:
+    """The roster row of a membership just changed, as `actor` may see it."""
     member = await db.get(User, membership.user_id)
-    sees_guardians = await can_view_guardian_contact(db, current_user, club)
+    sees_guardians = await can_view_guardian_contact(db, actor, club)
     return await _member_row(db, membership, member, include_guardian_email=sees_guardians)
 
 
@@ -513,6 +547,7 @@ async def _decide(
     role: str | None,
     reason: str | None,
     request: Request,
+    ministry: str | None = None,
 ) -> ClubMembership:
     membership = await membership_service.get_membership_of_club(db, club, membership_id)
     membership, member = await membership_service.decide_request(
@@ -523,6 +558,7 @@ async def _decide(
         role=role,
         reason=reason,
         request=request,
+        ministry=ministry,
     )
     await notifications.queue_membership_decision(
         db,
@@ -548,7 +584,8 @@ async def approve_request(
     db: AsyncSession = Depends(get_db),
 ):
     """Let somebody in, with the role they asked for or another the actor may
-    grant. If they belonged to another club, this is the transfer."""
+    grant, and the requested ministry unless the body corrects it. If they belonged
+    to another club, this is the transfer."""
     club = await _club_for_manager(db, current_user, club_id)
     membership = await _decide(
         db,
@@ -560,6 +597,7 @@ async def approve_request(
         role=payload.role,
         reason=None,
         request=request,
+        ministry=payload.ministry,
     )
     return await membership_service.membership_out(db, membership, club)
 
@@ -598,11 +636,12 @@ async def approve_all_requests(
     db: AsyncSession = Depends(get_db),
 ):
     """One touch per intake (decision D2). Only STUDENT requests: a role that
-    carries authority over minors is always decided one by one."""
+    carries authority over minors is always decided one by one, and so is somebody
+    who says they come to serve (`requested_post`)."""
     club = await _club_for_manager(db, current_user, club_id)
     approved = 0
     for membership in await membership_service.pending_requests(db, club.id):
-        if membership.role != STUDENT:
+        if membership.role != STUDENT or membership.requested_post is not None:
             continue
         membership, member = await membership_service.decide_request(
             db, membership, actor=current_user, approve=True, request=request
