@@ -86,9 +86,12 @@ cambia cualquiera de las dos. Nada más del club sale por aquí.
 - Solo con `role` `STUDENT` o `INSTRUCTOR`, y sin `invitation_token`, `club`,
   `club_director_request` ni `event_director_request`: si no, 422 `join_not_allowed`.
 - Club inexistente o no activo: 404 `club_not_found`. No recibe solicitudes: 409 `club_closed`.
+- Sin `birth_date`: 422 `birth_date_required` (después de los códigos anteriores y antes de los de
+  ministerio y cargo). De la fecha sale si la persona es menor, diga lo que diga `is_minor`.
+  `POST /memberships/requests` no la exige: las cuentas que ya existen pueden no tenerla.
 - `ministry` debe ser del club: 422 `ministry_not_in_club`. Si el club tiene más de un ministerio
   es obligatorio: 422 `ministry_required`. Con uno solo, se toma ese.
-- `post` con `is_minor` verdadero: 422 `post_not_for_minors`.
+- `post` de un menor (por la fecha o por `is_minor`): 422 `post_not_for_minors`.
 - Menor sin `guardian_email`: 422 `guardian_email_required`.
 - Todo se valida antes de crear la cuenta; cuenta e intención van en una transacción.
 - La respuesta añade `join: { club_id, club_name, status: "AWAITING_VERIFICATION" }` (nulo sin `join`).
@@ -114,7 +117,8 @@ con las reglas de C2 (mismos códigos). `JoinRequestOut` añade `ministry: Minis
 
 **C6. Decidir una solicitud** — el cuerpo de aprobar acepta `ministry?: slug` (422
 `ministry_not_in_club`). Sin él se conserva el de la solicitud. El `role` que ya acepta no cambia.
-«Aprobar todas» conserva ministerio y rol pedidos.
+«Aprobar todas» conserva ministerio y rol pedidos, y deja en la cola toda solicitud que lleve
+`requested_post`: a quien viene a servir se le decide una por una.
 
 **C7. Miembros** — las filas del padrón y `GET /memberships/me` añaden
 `ministry: MinistryRef | null`. Cambiar el ministerio de un miembro activo:
@@ -130,6 +134,11 @@ nodos de tipo club, `address`, `latitude`, `longitude`, `location`, `place_id` y
 nulos. Las claves se conservan. Con sesión no cambia nada en esta vuelta. Antes de cambiarlo se
 revisa qué pantallas sin sesión de la interfaz leen esos campos; si alguna necesita una clave de
 `metadata` que no sea personal, se nombra una por una en una lista cerrada.
+Un token presentado que no se puede leer (caducado, mal formado, de otro tipo o de una cuenta que no
+existe) contesta 401 en estas cuatro lecturas, para que la interfaz lo renueve en vez de tomar el
+nodo recortado por el completo. Una cuenta suspendida, o a la que le falta el segundo factor, cuenta
+como sin sesión. Las cuatro llevan `Vary: Authorization` y, con sesión,
+`Cache-Control: private, no-store`.
 
 ## Interfaz
 
@@ -145,10 +154,15 @@ revisa qué pantallas sin sesión de la interfaz leen esos campos; si alguna nec
   ( ) Sirvo en el club     La dirección confirma tu cargo
         ¿En qué sirves?    Consejero(a) · Instructor(a) · Secretaría · Otro cargo
         ¿Con qué ministerio?  (solo si el club tiene más de uno)
-[ ] Soy menor de edad      → «Sirvo en el club» y «Padre…» se desactivan; pide el correo del tutor
+Fecha de nacimiento        → si es menor, «Sirvo en el club» y «Padre…» se desactivan
+                             y pide el correo del tutor
 ```
 
-- Envío: miembro → `role: STUDENT` + `join{club_id, ministry}`; servir → `role: INSTRUCTOR` si eligió
+- La fecha de nacimiento sustituye a la casilla «Soy menor de edad» en el sitio del club: de ella sale
+  si la persona es menor o adulta. El club solo ve la edad, nunca la fecha.
+
+- Envío: con `join` va siempre `birth_date`.
+  Miembro → `role: STUDENT` + `join{club_id, ministry}`; servir → `role: INSTRUCTOR` si eligió
   Instructor(a), si no `STUDENT`, + `join{club_id, ministry, post}`; tutor → como hoy, sin `join`.
 - Si `accepts_requests` es falso: el formulario de hoy más «Este club no recibe solicitudes por
   ahora. Puedes crear tu cuenta y pedirlo después.», sin `join`.
