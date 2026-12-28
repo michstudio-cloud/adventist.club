@@ -385,6 +385,33 @@ async def test_a_database_error_does_not_undo_the_verification(
     assert await _memberships(account) == []
 
 
+async def test_an_unexpected_error_says_where_and_never_what(
+    client, factory, mails, monkeypatch, caplog
+):
+    """The log names the file and line; the text may hold a guardian's address. And the
+    `reason` of an error that is not a refusal is not one of ours, whatever it says."""
+    club = await club_with(factory, "where", [])
+    account = await _register(client, factory, "where-new", club)
+    secret = factory.email("where-guardian")
+
+    class Unexpected(Exception):
+        reason = "club_closed"
+
+    async def broken(db, **kwargs):
+        raise Unexpected(secret)
+
+    monkeypatch.setattr(membership_service, "request_to_join", broken)
+
+    with caplog.at_level("WARNING", logger="app.services.join_intents"):
+        await _assert_refused(client, factory, account, "where", club, "other")
+
+    [record] = [r for r in caplog.records if r.name == "app.services.join_intents"]
+    line = broken.__code__.co_firstlineno + 1
+    assert "Unexpected" in record.getMessage()
+    assert f"{broken.__code__.co_filename}:{line}" in record.getMessage()
+    assert secret not in caplog.text
+
+
 async def test_no_mail_for_a_request_that_was_rolled_back(client, factory, mails, monkeypatch):
     club = await club_with(factory, "rolledback", [])
     account = await _register(

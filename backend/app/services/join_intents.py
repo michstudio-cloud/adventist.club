@@ -6,6 +6,7 @@ An administrator who verifies the account does the same; one who rejects it disc
 Like every service here, these functions only stage; the caller commits.
 """
 import logging
+import traceback
 import uuid
 from dataclasses import dataclass
 from datetime import timedelta
@@ -187,12 +188,20 @@ async def consume(
                 status=membership.status,
             )
     except Exception as exc:
-        reason = getattr(exc, "reason", None)  # only a `JoinRefused` has one
-        if reason not in _REPORTED_REASONS:
-            reason = join_rules.OTHER
-        if not isinstance(exc, join_rules.JoinRefused):
-            # The type only: the text of a database error carries the guardian's address.
-            logger.warning("Sign-up join to club %s failed: %s", club_id, type(exc).__name__)
+        reason = join_rules.OTHER
+        if isinstance(exc, join_rules.JoinRefused):
+            if exc.reason in _REPORTED_REASONS:
+                reason = exc.reason
+        else:
+            # Its type and where, never its text: a database error carries the guardian's address.
+            frame = traceback.extract_tb(exc.__traceback__)[-1]
+            logger.warning(
+                "Sign-up join to club %s failed: %s at %s:%s",
+                club_id,
+                type(exc).__name__,
+                frame.filename,
+                frame.lineno,
+            )
     else:
         background.tasks.extend(queued.tasks)
         return outcome
