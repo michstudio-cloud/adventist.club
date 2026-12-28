@@ -113,6 +113,24 @@ async def get_membership_of_club(
     return membership
 
 
+async def member_known_to_club(db: AsyncSession, membership: ClubMembership) -> User:
+    """The person behind a membership the club may act on.
+
+    A minor nobody has authorized answers like an unknown id (§7): the club does not get to
+    know the row exists, neither while the guardian decides nor once the request is over.
+    """
+    member = await db.get(User, membership.user_id)
+    unauthorized_minor = membership.status == PENDING_CONSENT or (
+        membership.status != ACTIVE
+        and membership.consent_at is None
+        and member is not None
+        and is_minor_user(member)
+    )
+    if member is None or unauthorized_minor:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Membresía no encontrada en este club")
+    return member
+
+
 async def count_active_directors(db: AsyncSession, club_id: uuid.UUID) -> int:
     stmt = select(ClubMembership.id).where(
         ClubMembership.club_id == club_id,
@@ -407,9 +425,7 @@ async def change_role(
 ) -> ClubMembership:
     """`PATCH /clubs/{club_id}/members/{id}`: the role inside the club, which
     is also the account's role while the membership lasts."""
-    member = await db.get(User, membership.user_id)
-    if member is None:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "Membresía no encontrada en este club")
+    member = await member_known_to_club(db, membership)
     if member.id == actor.id:
         raise HTTPException(status.HTTP_403_FORBIDDEN, "No puedes cambiar tu propio rol.")
     if is_minor_user(member) and new_role != STUDENT:
@@ -987,14 +1003,8 @@ async def change_ministry(
 ) -> ClubMembership:
     """`PATCH /clubs/{club_id}/members/{id}/ministry`: a fact about an ACTIVE member, so it
     takes no role check; `None` clears it."""
+    await member_known_to_club(db, membership)
     if membership.status != ACTIVE:
-        member = await db.get(User, membership.user_id)
-        unauthorized_minor = membership.status == PENDING_CONSENT or (
-            member is not None and is_minor_user(member) and membership.consent_at is None
-        )
-        if member is None or unauthorized_minor:
-            # §7: the club does not get to know this row exists. Same answer as an unknown id.
-            raise HTTPException(status.HTTP_404_NOT_FOUND, "Membresía no encontrada en este club")
         raise HTTPException(status.HTTP_409_CONFLICT, "Esta persona no es miembro activo del club.")
     ministry = None if slug is None else await join_rules.club_ministry(db, club, slug)
     await _set_ministry(db, membership, ministry, actor=actor, request=request)

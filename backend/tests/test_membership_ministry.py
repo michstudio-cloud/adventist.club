@@ -323,3 +323,58 @@ async def test_change_refusals(client, factory, mails):
     gone = await _change(client, club, waiting, director, {"ministry": "pathfinders"})
     assert gone.status_code == 404 and gone.json() == unknown.json()
     assert (await _row(waiting))["ministry"] == "adventurers"
+
+
+# ----------------------------------------------------------------------------
+# Changing a member's role hides the same people
+# ----------------------------------------------------------------------------
+async def test_the_role_of_a_hidden_minor_is_not_found(client, factory, mails):
+    club = await club_with(factory, "role", TWO)
+    minor = await verified(factory, "role-minor", birth_date=MINOR_BIRTH_DATE)
+    waiting = await _ask(
+        client, club, minor, ministry="adventurers",
+        guardian_email=factory.email("role-guardian"),
+    )
+
+    async def change_role(membership_id):
+        return await client.patch(
+            f"{CLUBS}/{club['id']}/members/{membership_id}",
+            json={"role": "STUDENT"},
+            headers=club["director"]["headers"],
+        )
+
+    unknown = await change_role(str(uuid.uuid4()))
+    hidden = await change_role(waiting)
+    assert unknown.status_code == hidden.status_code == 404, hidden.text
+    assert hidden.json() == unknown.json()
+
+    # Nor after they withdraw the request: the club never got to know about them.
+    withdrawn = await client.delete(f"{REQUESTS}/{waiting}", headers=minor["headers"])
+    assert withdrawn.status_code == 200, withdrawn.text
+    gone = await change_role(waiting)
+    assert gone.status_code == 404 and gone.json() == unknown.json()
+
+    assert (await _row(waiting))["role"] == "STUDENT"
+    assert (
+        await fetch_all(
+            "SELECT 1 FROM audit_log WHERE action = 'MEMBERSHIP_ROLE_CHANGE' AND entity_id = :id",
+            id=waiting,
+        )
+        == []
+    )
+
+
+async def test_the_role_of_a_waiting_request_can_still_change(client, factory, mails):
+    club = await club_with(factory, "rolewait", TWO)
+    person = await verified(factory, "rolewait-asker")
+    membership_id = await _ask(client, club, person, ministry="adventurers")
+
+    changed = await client.patch(
+        f"{CLUBS}/{club['id']}/members/{membership_id}",
+        json={"role": "COUNSELOR"},
+        headers=club["director"]["headers"],
+    )
+    assert changed.status_code == 200, changed.text
+    assert await _row(membership_id) == {
+        "status": "PENDING_APPROVAL", "role": "COUNSELOR", "ministry": "adventurers"
+    }
