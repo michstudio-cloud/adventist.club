@@ -42,7 +42,8 @@ async def resolve_site(
     (422 `club_site_query_invalid`); 404 `site_not_found` for anything that does not resolve.
     `slug` is a preview, answered only to the web app's server (`X-Proxy-Auth`), which is
     also the only caller without a rate limit. 304 when `If-None-Match` has the ETag; a
-    preview is never cached and has no ETag."""
+    preview is never cached and has no ETag. `surface` says whether the host is the club's
+    door or one of its spaces (`admin`, `dash`); a preview is always the door, without spaces."""
     trusted = proxy_authenticated(request)
     if not trusted:
         SITE_RESOLVE_LIMIT.hit(client_ip(request))

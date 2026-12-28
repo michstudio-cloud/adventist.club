@@ -148,6 +148,12 @@ class SiteBrandOut(BaseModel):
     contact_email: str | None
 
 
+class SiteSurfacesOut(BaseModel):
+    door: str  # the primary's host, as `host`
+    admin: str | None  # null unless the club has that space active
+    dash: str | None
+
+
 class ClubSiteOut(BaseModel):
     club: SiteClubOut
     ministry: MinistryRef | None  # the principal one
@@ -160,3 +166,6 @@ class ClubSiteOut(BaseModel):
     preview: bool
     version: str
     brand: SiteBrandOut
+    surface: Literal["door", "admin", "dash"]  # the one of `requested_host`
+    surfaces: SiteSurfacesOut
+    session_domain: str | None  # the primary domain while the club has an active space
