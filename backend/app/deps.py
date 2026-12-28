@@ -95,6 +95,22 @@ async def get_optional_user(
     return user
 
 
+async def get_viewer_or_401(
+    credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
+    db: AsyncSession = Depends(get_db),
+) -> User | None:
+    """`get_optional_user` for reads that hold data back from strangers and whose answer a
+    client may later save: a token that no longer names anybody (expired, malformed, of another
+    type, of an unknown account) is refused, so that the client renews it instead of taking the
+    reduced answer for the whole one. No token, or an account that does not count, is `None`."""
+    if credentials is None or not settings.auth_configured:
+        return None
+    claims = decode_claims(credentials.credentials, TOKEN_ACCESS)
+    if await load_user_by_subject(db, claims.get("sub") if claims else None) is None:
+        raise credentials_error()
+    return await get_optional_user(credentials, db)
+
+
 def require_roles(*roles: str):
     """Dependency factory: the current user must hold one of `roles`."""
 

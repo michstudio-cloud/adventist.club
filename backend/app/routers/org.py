@@ -1,5 +1,6 @@
 """Organization tree. Reads are public; every write needs an admin in scope. Without a
-session the reads hold back `metadata` and where a club meets (`for_strangers`).
+session the reads hold back `metadata` and where a club meets (`for_strangers`); a session that
+has expired is refused, not taken for none.
 
 Club sign-up lives here too: a CLUB_DIRECTOR requests a club (`pending`), a
 coordinator of the association approves or rejects it. Pending and rejected
@@ -26,7 +27,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
 from app.db import get_db, violated_constraint
-from app.deps import get_current_user, get_optional_user, require_roles
+from app.deps import get_current_user, get_viewer_or_401, require_roles
 from app.models import ClubMembership, Ministry, Organization, User
 from app.rbac import can_decide_club, club_scope_paths, get_org_path, is_master, org_in_subtree
 from app.schemas.org import (
@@ -78,18 +79,27 @@ async def _get_node_or_404(db: AsyncSession, node_id: uuid.UUID) -> Organization
     return node
 
 
-async def _out(
-    db: AsyncSession, node: Organization, *, anonymous: bool = False
-) -> OrgNodeResponse:
+async def _node_viewer(
+    response: Response, viewer: User | None = Depends(get_viewer_or_401)
+) -> User | None:
+    """Who asks for a public read of nodes. The answer depends on it, so no cache may give one
+    caller what another one saw."""
+    response.headers["Vary"] = "Authorization"
+    if viewer is not None:
+        response.headers["Cache-Control"] = "private, no-store"
+    return viewer
+
+
+async def _out(db: AsyncSession, node: Organization, *, anonymous: bool) -> OrgNodeResponse:
     """A node as the API answers it, with the ministries when it is a club.
-    `anonymous`: the caller of a public read has no session."""
+    `anonymous`: the caller of a public read has no session. No default: every read says it."""
     ministries = await ministry_service.list_of(db, node)
     out = OrgNodeResponse.from_model(node, ministries[0] if ministries else None, ministries)
     return out.for_strangers() if anonymous else out
 
 
 async def _outs(
-    db: AsyncSession, nodes: list[Organization], *, anonymous: bool = False
+    db: AsyncSession, nodes: list[Organization], *, anonymous: bool
 ) -> list[OrgNodeResponse]:
     """A page of nodes: the ministries of its clubs come in two queries."""
     lists = await ministry_service.lists_for(db, nodes)
@@ -176,7 +186,7 @@ async def list_org_nodes(
     q: str | None = Query(None, max_length=100),
     limit: int = Query(200, ge=1, le=500),
     offset: int = Query(0, ge=0),
-    viewer: User | None = Depends(get_optional_user),
+    viewer: User | None = Depends(_node_viewer),
     db: AsyncSession = Depends(get_db),
 ):
     stmt = select(Organization).where(await _visible_to(db, viewer))
@@ -319,7 +329,7 @@ async def request_club(
         background, director_requests.NOTICE_CLUB_REQUEST, club, person_name=current_user.name,
         person_email=current_user.email, link=director_requests.admin_pending_clubs_url(),
     )
-    return await _out(db, club)
+    return await _out(db, club, anonymous=False)
 
 
 # ----------------------------------------------------------------------------
@@ -609,7 +619,7 @@ async def set_club_location(
                  details=f"Location of {club.name} set", metadata={key: changes[key] for key in sorted(changes)},
                  request=request)
     await db.commit()
-    return await _out(db, club)
+    return await _out(db, club, anonymous=False)
 
 
 # ----------------------------------------------------------------------------
@@ -709,7 +719,7 @@ async def propose_placement(
         request=request,
     )
     await db.commit()
-    return await _out(db, club)
+    return await _out(db, club, anonymous=False)
 
 
 @router.post("/clubs/{club_id}/place", response_model=PendingClubResponse)
@@ -780,7 +790,7 @@ async def place_church(
         db, church, zone, actor=current_user, action="CHURCH_PLACE", request=request
     )
     await db.commit()
-    return await _out(db, church)
+    return await _out(db, church, anonymous=False)
 
 
 async def _get_club_or_404(db: AsyncSession, club_id: uuid.UUID) -> Organization:
@@ -795,7 +805,7 @@ async def get_org_nodes_by_type(
     node_type: str,
     limit: int = Query(500, ge=1, le=1000),
     offset: int = Query(0, ge=0),
-    viewer: User | None = Depends(get_optional_user),
+    viewer: User | None = Depends(_node_viewer),
     db: AsyncSession = Depends(get_db),
 ):
     stmt = (
@@ -812,7 +822,7 @@ async def get_org_nodes_by_type(
 @router.get("/{node_id}", response_model=OrgNodeResponse)
 async def get_org_node(
     node_id: uuid.UUID,
-    viewer: User | None = Depends(get_optional_user),
+    viewer: User | None = Depends(_node_viewer),
     db: AsyncSession = Depends(get_db),
 ):
     stmt = select(Organization).where(Organization.id == node_id, await _visible_to(db, viewer))
@@ -826,7 +836,7 @@ async def get_org_node(
 @router.get("/{node_id}/children", response_model=list[OrgNodeResponse])
 async def get_org_node_children(
     node_id: uuid.UUID,
-    viewer: User | None = Depends(get_optional_user),
+    viewer: User | None = Depends(_node_viewer),
     db: AsyncSession = Depends(get_db),
 ):
     await _get_node_or_404(db, node_id)
@@ -926,7 +936,7 @@ async def create_org_node(
         request=request,
     )
     await db.commit()
-    return await _out(db, node)
+    return await _out(db, node, anonymous=False)
 
 
 async def _require_no_active_children(db: AsyncSession, node: Organization) -> None:
@@ -1008,7 +1018,7 @@ async def update_org_node(
         request=request,
     )
     await db.commit()
-    return await _out(db, node)
+    return await _out(db, node, anonymous=False)
 
 
 async def _new_club_ministries(
