@@ -45,6 +45,7 @@ from app.schemas.user import (
 )
 from app.security import INSTRUCTOR, MASTER_GC, PARENT_GUARDIAN, STUDENT, utcnow
 from app.services import email as email_service
+from app.services import join_intents
 from app.services import memberships as membership_service
 from app.services import ministry_context
 from app.services import mfa as mfa_service
@@ -510,6 +511,7 @@ async def update_user(
     user_id: uuid.UUID,
     payload: UserUpdate,
     request: Request,
+    background: BackgroundTasks,
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
@@ -578,6 +580,7 @@ async def update_user(
     )
     skip = {"organization_id", "role"} if delegated else set()
 
+    previous_verification = target.verification_status
     for field in (SELF_EDITABLE_FIELDS | ADMIN_ONLY_FIELDS | {"guardian_allows_avatar"}) - skip:
         if field in changes:
             value = changes[field]
@@ -593,6 +596,15 @@ async def update_user(
         metadata={"fields": sorted(changes)},
         request=request,
     )
+    if "verification_status" in changes:
+        await join_intents.follow_admin_decision(
+            db,
+            background,
+            user=target,
+            previous_status=previous_verification,
+            actor=current_user,
+            request=request,
+        )
     await db.commit()
     await db.refresh(target)
     return UserResponse.from_model(target)
@@ -667,6 +679,7 @@ async def delete_user(
 async def verify_user(
     user_id: uuid.UUID,
     request: Request,
+    background: BackgroundTasks,
     approved: bool = Query(..., description="True to approve, False to reject"),
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
@@ -677,6 +690,7 @@ async def verify_user(
     if not await can_manage_user(db, current_user, target):
         raise HTTPException(status.HTTP_403_FORBIDDEN, "This user is outside your scope")
 
+    previous_verification = target.verification_status
     target.verification_status = "VERIFIED" if approved else "REJECTED"
     record_audit(
         db,
@@ -685,6 +699,14 @@ async def verify_user(
         entity_id=target.id,
         actor=current_user,
         details=f"verification_status -> {target.verification_status}",
+        request=request,
+    )
+    await join_intents.follow_admin_decision(
+        db,
+        background,
+        user=target,
+        previous_status=previous_verification,
+        actor=current_user,
         request=request,
     )
     await db.commit()

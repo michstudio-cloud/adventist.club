@@ -1,8 +1,9 @@
 """The club somebody asked to enter while signing up (C2): checked before the account exists and
 stored with it, one row per user, until the e-mail is verified, and turned into a join request then
 (C3). Nobody is told anything before that: a join request never comes from an unverified e-mail.
+An administrator who verifies the account does the same; one who rejects it discards the intent.
 
-Like every service here, `stage` and `consume` only stage; the caller commits.
+Like every service here, these functions only stage; the caller commits.
 """
 import logging
 import uuid
@@ -206,4 +207,44 @@ async def consume(
     )
     return JoinOutcome(
         club_id=club_id, club_name=club_name, membership_id=None, status="FAILED", reason=reason
+    )
+
+
+async def follow_admin_decision(
+    db: AsyncSession,
+    background: BackgroundTasks,
+    *,
+    user: User,
+    previous_status: str,
+    actor: User,
+    request: Request | None,
+) -> None:
+    """An administrator set the `verification_status` of `user`: act on the intent as the
+    e-mail link would. Called before the commit, with the new status already on `user`."""
+    if user.verification_status == "VERIFIED" and previous_status != "VERIFIED":
+        # No `request`: its audit rows are the member's, and the address is the administrator's.
+        await consume(db, background, user=user, request=None)
+    elif user.verification_status == "REJECTED":
+        await _discard(db, user=user, actor=actor, request=request)
+
+
+async def _discard(
+    db: AsyncSession, *, user: User, actor: User, request: Request | None
+) -> None:
+    """Delete the intent of a rejected account: it may hold a third party's address."""
+    club_id = await db.scalar(
+        delete(SignupJoinIntent)
+        .where(SignupJoinIntent.user_id == user.id)
+        .returning(SignupJoinIntent.club_id)
+    )
+    if club_id is None:
+        return
+    record_audit(
+        db,
+        action="SIGNUP_JOIN_DISCARDED",
+        entity_type="USER",
+        entity_id=user.id,
+        actor=actor,
+        metadata={"club_id": str(club_id)},
+        request=request,
     )

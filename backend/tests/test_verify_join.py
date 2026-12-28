@@ -417,3 +417,169 @@ async def test_no_mail_for_a_request_that_was_rolled_back(client, factory, mails
         )
         == []
     )
+
+
+# ----------------------------------------------------------------------------
+# An administrator decides on the account instead: both doors do the same
+# ----------------------------------------------------------------------------
+USERS = "/api/v1/users"
+DOORS = ["verify", "patch"]
+
+
+async def _decide(client, factory, account: dict, door: str, status: str = "VERIFIED") -> None:
+    admin = await factory.user(f"admin-{uuid.uuid4().hex[:8]}", "MASTER_GC")
+    if door == "verify":
+        response = await client.post(
+            f"{USERS}/{account['id']}/verify",
+            params={"approved": status == "VERIFIED"},
+            headers=admin["headers"],
+        )
+    else:
+        response = await client.patch(
+            f"{USERS}/{account['id']}",
+            json={"verification_status": status},
+            headers=admin["headers"],
+        )
+    assert response.status_code == 200, response.text
+    assert response.json()["verification_status"] == status
+
+
+async def _intents(account: dict) -> int:
+    return len(
+        await fetch_all("SELECT 1 FROM signup_join_intents WHERE user_id = :u", u=account["id"])
+    )
+
+
+async def _queue(client, club: dict) -> list:
+    response = await client.get(
+        f"{CLUBS}/{club['id']}/requests", headers=club["director"]["headers"]
+    )
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+@pytest.mark.parametrize("door", DOORS)
+async def test_an_administrator_verifying_makes_the_request(client, factory, mails, door):
+    club = await club_with(factory, f"admin-{door}", TWO)
+    account = await _register(
+        client, factory, f"admin-{door}-new", club, {"ministry": "adventurers"}
+    )
+
+    await _decide(client, factory, account, door)
+
+    await _assert_verified_and_consumed(account)
+    [membership] = await _memberships(account)
+    assert (membership["status"], membership["source"]) == ("PENDING_APPROVAL", "REQUEST")
+    assert [(mail["kind"], mail["to"]) for mail in mails] == [("queue", club["director"]["email"])]
+    [row] = await _queue(client, club)
+    assert row["ministry"]["slug"] == "adventurers"
+    # The member's own row: it must not carry the address the administrator connected from.
+    audit = await fetch_one(
+        "SELECT user_id, ip_address FROM audit_log"
+        " WHERE action = 'MEMBERSHIP_REQUEST' AND entity_id = :i",
+        i=str(membership["id"]),
+    )
+    assert (audit["user_id"], audit["ip_address"]) == (account["id"], None)
+
+    # The link of the original mail still works, and asks for nothing twice.
+    assert await _verified_join(client, account) is None
+    assert len(await _memberships(account)) == 1
+    assert len(mails) == 1
+
+
+@pytest.mark.parametrize("door", DOORS)
+async def test_an_administrator_verifying_a_minor_asks_the_guardian(client, factory, mails, door):
+    club = await club_with(factory, f"adminminor-{door}", [])
+    guardian = factory.email(f"adminminor-{door}-guardian")
+    account = await _register(
+        client,
+        factory,
+        f"adminminor-{door}-new",
+        club,
+        birth_date=MINOR_BIRTH_DATE,
+        guardian_email=guardian,
+    )
+
+    await _decide(client, factory, account, door)
+
+    [membership] = await _memberships(account)
+    assert membership["status"] == "PENDING_CONSENT"
+    assert [(mail["kind"], mail["to"]) for mail in mails] == [("consent", guardian)]
+    assert await _queue(client, club) == []
+
+
+@pytest.mark.parametrize("door", DOORS)
+async def test_an_account_already_verified_is_left_alone(client, factory, mails, door):
+    club = await club_with(factory, f"adminagain-{door}", [])
+    account = await _register(client, factory, f"adminagain-{door}-new", club)
+    await execute(
+        "UPDATE users SET verification_status = 'VERIFIED' WHERE id = :u", u=account["id"]
+    )
+
+    await _decide(client, factory, account, door)
+
+    assert await _memberships(account) == []
+    assert await _intents(account) == 1
+    assert mails == []
+
+
+@pytest.mark.parametrize("door", DOORS)
+async def test_a_rejected_account_keeps_no_intent(client, factory, mails, door):
+    club = await club_with(factory, f"adminno-{door}", [])
+    account = await _register(
+        client,
+        factory,
+        f"adminno-{door}-new",
+        club,
+        birth_date=MINOR_BIRTH_DATE,
+        guardian_email=factory.email(f"adminno-{door}-guardian"),
+    )
+
+    await _decide(client, factory, account, door, "REJECTED")
+
+    assert await _intents(account) == 0
+    assert await _memberships(account) == []
+    assert mails == []
+    audits = await fetch_all(
+        "SELECT metadata_json FROM audit_log"
+        " WHERE action = 'SIGNUP_JOIN_DISCARDED' AND entity_id = :i",
+        i=str(account["id"]),
+    )
+    assert [row["metadata_json"] for row in audits] == [{"club_id": club["id"]}]
+
+
+async def test_another_edit_of_the_account_leaves_the_intent(client, factory, mails):
+    club = await club_with(factory, "adminother", [])
+    account = await _register(client, factory, "adminother-new", club)
+    admin = await factory.user("adminother-admin", "MASTER_GC")
+
+    response = await client.patch(
+        f"{USERS}/{account['id']}",
+        json={"name": factory.name("adminother-renamed")},
+        headers=admin["headers"],
+    )
+
+    assert response.status_code == 200, response.text
+    assert await _intents(account) == 1
+    assert mails == []
+
+
+@pytest.mark.parametrize("door", DOORS)
+async def test_a_failed_request_does_not_undo_the_administrators_decision(
+    client, factory, mails, monkeypatch, door
+):
+    club = await club_with(factory, f"adminerror-{door}", [])
+    account = await _register(client, factory, f"adminerror-{door}-new", club)
+
+    async def broken(db, **kwargs):
+        await db.execute(text("SELECT 1/0"))
+
+    monkeypatch.setattr(membership_service, "request_to_join", broken)
+
+    await _decide(client, factory, account, door)
+
+    await _assert_verified_and_consumed(account)
+    assert await _failure_audit(account) == [
+        ("USER", {"club_id": club["id"], "reason": "other"})
+    ]
+    assert mails == []
