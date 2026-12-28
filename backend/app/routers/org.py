@@ -1,4 +1,5 @@
-"""Organization tree. Reads are public; every write needs an admin in scope.
+"""Organization tree. Reads are public; every write needs an admin in scope. Without a
+session the reads hold back `metadata` and where a club meets (`for_strangers`).
 
 Club sign-up lives here too: a CLUB_DIRECTOR requests a club (`pending`), a
 coordinator of the association approves or rejects it. Pending and rejected
@@ -77,20 +78,26 @@ async def _get_node_or_404(db: AsyncSession, node_id: uuid.UUID) -> Organization
     return node
 
 
-async def _out(db: AsyncSession, node: Organization) -> OrgNodeResponse:
-    """A node as the API answers it, with the ministries when it is a club."""
+async def _out(
+    db: AsyncSession, node: Organization, *, anonymous: bool = False
+) -> OrgNodeResponse:
+    """A node as the API answers it, with the ministries when it is a club.
+    `anonymous`: the caller of a public read has no session."""
     ministries = await ministry_service.list_of(db, node)
-    return OrgNodeResponse.from_model(node, ministries[0] if ministries else None, ministries)
+    out = OrgNodeResponse.from_model(node, ministries[0] if ministries else None, ministries)
+    return out.for_strangers() if anonymous else out
 
 
-async def _outs(db: AsyncSession, nodes: list[Organization]) -> list[OrgNodeResponse]:
+async def _outs(
+    db: AsyncSession, nodes: list[Organization], *, anonymous: bool = False
+) -> list[OrgNodeResponse]:
     """A page of nodes: the ministries of its clubs come in two queries."""
     lists = await ministry_service.lists_for(db, nodes)
     out = []
     for node in nodes:
         ministries = lists.get(node.id, [])
         out.append(OrgNodeResponse.from_model(node, ministries[0] if ministries else None, ministries))
-    return out
+    return [row.for_strangers() for row in out] if anonymous else out
 
 
 async def _club_ministries(db: AsyncSession, club: Organization) -> dict:
@@ -181,7 +188,7 @@ async def list_org_nodes(
         stmt = stmt.where(Organization.name.icontains(q, autoescape=True))
     stmt = stmt.order_by(Organization.name, Organization.id).limit(limit).offset(offset)
     rows = list((await db.execute(stmt)).scalars().all())
-    return await _outs(db, rows)
+    return await _outs(db, rows, anonymous=viewer is None)
 
 
 @router.get("/search", response_model=list[OrgSearchResult])
@@ -799,7 +806,7 @@ async def get_org_nodes_by_type(
         .offset(offset)
     )
     rows = list((await db.execute(stmt)).scalars().all())
-    return await _outs(db, rows)
+    return await _outs(db, rows, anonymous=viewer is None)
 
 
 @router.get("/{node_id}", response_model=OrgNodeResponse)
@@ -813,7 +820,7 @@ async def get_org_node(
     if node is None:
         # Same answer for "does not exist" and "not yours to see".
         raise HTTPException(status.HTTP_404_NOT_FOUND, f"Org node not found: {node_id}")
-    return await _out(db, node)
+    return await _out(db, node, anonymous=viewer is None)
 
 
 @router.get("/{node_id}/children", response_model=list[OrgNodeResponse])
@@ -829,7 +836,7 @@ async def get_org_node_children(
         .order_by(Organization.name, Organization.id)
     )
     rows = list((await db.execute(stmt)).scalars().all())
-    return await _outs(db, rows)
+    return await _outs(db, rows, anonymous=viewer is None)
 
 
 # ----------------------------------------------------------------------------
