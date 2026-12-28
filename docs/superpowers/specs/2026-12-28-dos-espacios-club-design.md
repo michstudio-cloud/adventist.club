@@ -161,8 +161,9 @@ Los códigos de error son la cadena tal cual: `{"detail": "<código>"}`. Las rut
   - `is_canonical` es `true` para la fila activa de `admin` o `dash` (no se redirige al principal).
   - `host` sigue siendo el principal. `version` y el ETag cambian cuando cambian estos campos.
   - En una vista previa por `slug`: `surface: "door"`, `session_domain: null`.
-- **C2. Dominios.** `POST /clubs/{id}/sites` y `PATCH /club-sites/{site_id}` aceptan `surface`
-  (por omisión `door`). Sigue siendo solo MASTER_GC. Reglas nuevas:
+- **C2. Dominios.** `POST /clubs/{id}/sites` acepta `surface` (por omisión `door`). La superficie
+  se fija al crear y no cambia: para cambiarla se borra la fila y se crea otra. Sigue siendo solo
+  MASTER_GC. Reglas nuevas:
   - 422 `club_site_surface_invalid`: valor desconocido, o `admin`/`dash` con `kind` distinto de `custom`.
   - 422 `club_site_surface_host`: el host no es `<una etiqueta>.<dominio principal activo>`, o el
     club no tiene principal activo.
@@ -176,8 +177,10 @@ Los códigos de error son la cadena tal cual: `{"detail": "<código>"}`. Las rut
   administra la estructura del club: 403 `club_brand_field_forbidden`, sin cambiar nada. El resto de
   campos, como hoy.
 - **C5. `GET /users/guardianships/my-children`:**
-  - Un vínculo que no está APPROVED devuelve solo `id`, `relationship`, `consent_status` y
-    `created_at`. Hoy un vínculo declarado y sin aprobar ya enseña nombre, edad y club del menor.
+  - Un vínculo que no está APPROVED conserva las claves de siempre, pero sin datos del menor:
+    `child_name`, `handle`, `child_age`, `club`, `membership_status` y `membership_id` van en `null`,
+    `guardian_allows_avatar` en `false` y `pending_consents` vacío. Hoy un vínculo declarado y sin
+    aprobar ya enseña nombre, edad y club del menor.
   - En los APPROVED, `club` y `membership_status` salen también de una membresía PENDING_CONSENT o
     PENDING_APPROVAL (hoy solo de la ACTIVE; si hay varias manda la ACTIVE, luego la
     PENDING_APPROVAL), y se añaden `unit {id, name} | null`, `counselor {id, name} | null` y
@@ -186,7 +189,9 @@ Los códigos de error son la cadena tal cual: `{"detail": "<código>"}`. Las rut
   pasa `can_view_portfolio`, tal como está hoy (entre otros, la propia persona y su tutor aprobado);
   no se le añade a nadie. Solo reuniones ya pasadas de ese club en las que la persona estaba en la
   lista. Devuelve `{"meetings": [{"meeting_id", "held_on", "title", "status"}], "totals":
-  {"present", "late", "absent", "justified"}, "pct"}`; `status` es uno de esos cuatro. A quien no
+  {"present", "late", "absent", "justified"}, "pct"}`; `status` es el valor guardado en la hoja:
+  `PRESENT`, `LATE`, `ABSENT` o `JUSTIFIED`. Un club en el que la persona nunca estuvo en una lista
+  da una historia vacía, no un error. A quien no
   pasa, 404 `user_not_found`, igual que si la cuenta no existiera: no se revela que un menor existe.
 - **C7. `GET /users/{user_id}/xp`**: lo que hoy da `GET /profiles/me/xp` (total, nivel, por origen),
   sin la lista de premios. La misma puerta y el mismo 404 que C6.
@@ -247,8 +252,8 @@ se decide donde la sesión ya se lee: el layout de `(app)`, el de `/dash` y el f
 - La comprobación de origen no cambia: cada dirección envía a su propio origen.
 - `safeReturnTo` acepta además las direcciones de `surfaces` del sitio actual. `next` sigue siendo
   solo relativo; para volver a otro espacio se usa `return_to` con esa regla.
-- Tras entrar: `landingSurface`. Sustituye al `/panel` fijo en inicio de sesión, registro, MFA,
-  restablecer contraseña e invitación.
+- Tras entrar, el destino por omisión sigue siendo `/panel`. En una puerta con espacios, `/panel`
+  reparte a cada cuenta según `landingSurface`; así no cambia ninguna de las pantallas de acceso.
 
 ### Admin
 
@@ -270,8 +275,8 @@ se decide donde la sesión ya se lee: el layout de `(app)`, el de `/dash` y el f
 
 ### Dash
 
-- El menú de siempre de la app del miembro, menos «Clubes» (ya oculto) y «Crear». El inicio enseña
-  club, ministerio, unidad y consejero (de `GET /memberships/me`).
+- El menú de siempre de la app del miembro (sin «Clubes», ya oculto). El inicio enseña club,
+  ministerio, unidad y consejero (de `GET /memberships/me`).
 - Lo demás, las pantallas de hoy. Lo nuevo llega con los sprints siguientes.
 
 ### Sin señal e instalación
