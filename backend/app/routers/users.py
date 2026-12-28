@@ -51,6 +51,7 @@ from app.services import ministry_context
 from app.services import mfa as mfa_service
 from app.services import profiles as profile_service
 from app.services import storage
+from app.services import units as unit_service
 from app.services.audit import record_audit
 
 router = APIRouter(prefix="/api/v1/users", tags=["users"])
@@ -317,12 +318,50 @@ async def create_guardianship(
     return GuardianshipResponse.from_model(row)
 
 
+async def _child_row(db: AsyncSession, guardianship: Guardianship, child: User) -> ChildGuardianship:
+    """One link of `my-children`. Declaring a link proves nothing: until it is
+    APPROVED the answer carries the link and nothing of the minor."""
+    link = GuardianshipResponse.from_model(guardianship).model_dump()
+    if guardianship.consent_status != CONSENT_GRANTED:
+        return ChildGuardianship(**link, child_name=None)
+
+    active = await membership_service.active_membership(db, child.id)
+    pending = await membership_service.open_memberships(db, child.id)
+    awaiting_consent = [m for m in pending if m.status == membership_service.PENDING_CONSENT]
+    awaiting_club = [m for m in pending if m.status == membership_service.PENDING_APPROVAL]
+    # The membership the row describes: the active one, else the club's queue, else mine.
+    shown = active or next(iter(awaiting_club + awaiting_consent), None)
+
+    club, out = None, None
+    if shown is not None:
+        club = await db.get(Organization, shown.club_id)
+        unit, counselor = await unit_service.membership_context(db, shown)
+        out = await membership_service.membership_out(
+            db, shown, club, unit=unit, counselor=counselor
+        )
+
+    return ChildGuardianship(
+        **link,
+        child_name=child.name,
+        handle=child.handle,
+        guardian_allows_avatar=bool(child.guardian_allows_avatar),
+        child_age=age_in_years(child.birth_date),
+        club=as_club_ref(club) if club is not None else None,
+        membership_status=shown.status if shown else None,
+        membership_id=str(active.id) if active else None,
+        pending_consents=[str(m.id) for m in awaiting_consent],
+        unit=out.unit if out else None,
+        counselor=out.counselor if out else None,
+        ministry=out.ministry if out else None,
+    )
+
+
 @router.get("/guardianships/my-children", response_model=list[ChildGuardianship])
 async def my_children(
     current_user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)
 ):
-    """My minors: name, age, their club and whatever of theirs is waiting for
-    me. Any adult may hold a guardianship (D9)."""
+    """My minors: name, age, their club, unit and whatever of theirs is waiting
+    for me. Any adult may hold a guardianship (D9)."""
     if is_minor_user(current_user):
         raise HTTPException(
             status.HTTP_403_FORBIDDEN, "Sólo una persona adulta puede tener menores a cargo."
@@ -334,28 +373,7 @@ async def my_children(
         .order_by(Guardianship.created_at)
     )
     rows = (await db.execute(stmt)).all()
-
-    children = []
-    for guardianship, child in rows:
-        membership = await membership_service.active_membership(db, child.id)
-        pending = await membership_service.open_memberships(db, child.id)
-        club = await db.get(Organization, membership.club_id) if membership else None
-        children.append(
-            ChildGuardianship(
-                **GuardianshipResponse.from_model(guardianship).model_dump(),
-                child_name=child.name,
-                handle=child.handle,
-                guardian_allows_avatar=bool(child.guardian_allows_avatar),
-                child_age=age_in_years(child.birth_date),
-                club=as_club_ref(club) if club is not None else None,
-                membership_status=membership.status if membership else None,
-                membership_id=str(membership.id) if membership else None,
-                pending_consents=[
-                    str(row.id) for row in pending if row.status == membership_service.PENDING_CONSENT
-                ],
-            )
-        )
-    return children
+    return [await _child_row(db, guardianship, child) for guardianship, child in rows]
 
 
 @router.get("/guardianships/my-guardians", response_model=list[GuardianshipResponse])
