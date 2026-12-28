@@ -115,6 +115,8 @@ class ClubSite(Base):
     kind: Mapped[str]=mapped_column(String(10))
     status: Mapped[str]=mapped_column(String(10),server_default="pending")
     is_primary: Mapped[bool]=mapped_column(Boolean,server_default="false")
+    # 039_club_site_surface.sql: door, or one of the club's two spaces (admin, dash).
+    surface: Mapped[str]=mapped_column(String(10),server_default="door")
     created_at: Mapped[datetime]=mapped_column(DateTime(timezone=True),server_default=func.now())
     created_by: Mapped[uuid.UUID|None]=mapped_column(UUID(as_uuid=True),ForeignKey("users.id",ondelete="SET NULL"))
     activated_by: Mapped[uuid.UUID|None]=mapped_column(UUID(as_uuid=True),ForeignKey("users.id",ondelete="SET NULL"))
