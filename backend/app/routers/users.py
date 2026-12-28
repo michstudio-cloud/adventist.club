@@ -21,6 +21,7 @@ from app.rbac import (
     club_staff_in_good_standing,
     member_club,
     can_manage_user,
+    can_view_portfolio,
     can_view_user,
     director_blocked,
     get_org_path,
@@ -33,7 +34,8 @@ from app.rbac import (
 from app.schemas.auth import MFAResetRequest, RoleName
 from app.schemas.membership import as_club_ref
 from app.schemas.ministry import PreferencesUpdate
-from app.schemas.profile import MyProfile, ProfileUpdate
+from app.schemas.profile import MyProfile, PersonXp, ProfileUpdate
+from app.schemas.secretaria import PersonAttendance
 from app.schemas.user import (
     ChildGuardianship,
     GuardianshipCreate,
@@ -44,6 +46,7 @@ from app.schemas.user import (
     UserUpdate,
 )
 from app.security import INSTRUCTOR, MASTER_GC, PARENT_GUARDIAN, STUDENT, utcnow
+from app.services import attendance as attendance_service
 from app.services import email as email_service
 from app.services import join_intents
 from app.services import memberships as membership_service
@@ -69,6 +72,8 @@ ADMIN_ONLY_FIELDS = {
 # as for anyone they manage: never a role at or above their own, never an
 # organization outside their subtree. Nobody else can touch these on themselves.
 SELF_ADMIN_FIELDS = {"role", "organization_id", "status"}
+# One answer for a person who does not exist and for one the caller may not see.
+USER_NOT_FOUND = "user_not_found"
 # Columns that may be set to NULL through the API.
 NULLABLE_FIELDS = {"avatar_url", "organization_id", "birth_date"}
 
@@ -510,6 +515,35 @@ async def list_users(
         # (or a director out of grace) read no record of a minor, e-mail and birth date included.
         rows = [row for row in rows if row.id == current_user.id or not is_minor_user(row)]
     return [UserResponse.from_model(row) for row in rows]
+
+
+async def _get_portfolio_user_or_404(db: AsyncSession, actor: User, user_id: uuid.UUID) -> User:
+    target = await db.get(User, user_id)
+    if target is None or not await can_view_portfolio(db, actor, target):
+        raise HTTPException(status.HTTP_404_NOT_FOUND, USER_NOT_FOUND)
+    return target
+
+
+@router.get("/{user_id}/attendance", response_model=PersonAttendance)
+async def get_user_attendance(
+    user_id: uuid.UUID,
+    club_id: uuid.UUID,
+    days: int = Query(90, ge=1, le=365),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    target = await _get_portfolio_user_or_404(db, current_user, user_id)
+    return await attendance_service.person_history(db, target.id, club_id, days)
+
+
+@router.get("/{user_id}/xp", response_model=PersonXp)
+async def get_user_xp(
+    user_id: uuid.UUID,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    target = await _get_portfolio_user_or_404(db, current_user, user_id)
+    return await profile_service.xp_standing(db, target.id)
 
 
 @router.get("/{user_id}", response_model=UserResponse)

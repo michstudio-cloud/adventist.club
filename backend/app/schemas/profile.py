@@ -191,10 +191,15 @@ class XpAwardPage(BaseModel):
     offset: int
 
 
-class MyXp(BaseModel):
+class PersonXp(BaseModel):
+    """Where one person stands, as whoever may see their portfolio reads it."""
+
     xp: ProfileXp
     by_source: XpBySource
     conduct: ConductBar
+
+
+class MyXp(PersonXp):
     awards: XpAwardPage
 
 

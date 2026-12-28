@@ -44,6 +44,9 @@ from app.schemas.secretaria import (
     MeetingDetail,
     MeetingOut,
     MeetingSheet,
+    PersonAttendance,
+    PersonAttendanceTotals,
+    PersonMeeting,
     SheetBase,
     SheetConflict,
     SheetEntry,
@@ -908,6 +911,47 @@ async def pct_90d(
         meetings, present = counted.get(membership_id, (0, 0))
         out[membership_id] = pct(present, meetings)
     return out
+
+
+async def person_history(
+    db: AsyncSession, user_id: uuid.UUID, club_id: uuid.UUID, days: int
+) -> PersonAttendance:
+    """The person's rows in this club's meetings of the last `days` days, newest first,
+    whichever of their memberships each row belongs to. The caller decides who may read it."""
+    today = _today()
+    rows = (
+        await db.execute(
+            select(
+                ClubMeeting.id, ClubMeeting.held_on, ClubMeeting.title, ClubAttendance.status
+            )
+            .join(ClubAttendance, ClubAttendance.meeting_id == ClubMeeting.id)
+            .join(ClubMembership, ClubMembership.id == ClubAttendance.membership_id)
+            .where(
+                ClubMembership.user_id == user_id,
+                ClubMembership.club_id == club_id,
+                ClubMeeting.club_id == club_id,
+                ClubMeeting.held_on >= today - timedelta(days=days),
+                ClubMeeting.held_on <= today,
+            )
+            .order_by(ClubMeeting.held_on.desc(), ClubMeeting.created_at.desc())
+        )
+    ).all()
+    statuses = [row.status for row in rows]
+    return PersonAttendance(
+        meetings=[
+            PersonMeeting(
+                meeting_id=str(row.id), held_on=row.held_on, title=row.title, status=row.status
+            )
+            for row in rows
+        ],
+        totals=PersonAttendanceTotals(
+            present=statuses.count("PRESENT"),
+            late=statuses.count("LATE"),
+            absent=statuses.count("ABSENT"),
+            justified=statuses.count("JUSTIFIED"),
+        ),
+        pct=pct(sum(value in ATTENDED for value in statuses), len(rows)),
+    )
 
 
 async def summary(
