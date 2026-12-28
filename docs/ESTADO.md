@@ -238,8 +238,10 @@ desplegado. Sin una marca creada, todo sigue como hasta hoy.
 - Dominios: `GET /clubs/{id}/sites` (quien puede cambiar el logo); alta, activación, principal y borrado **sólo
   `MASTER_GC`**. Un dominio nace `pending`; hasta 5 por club. El API sólo lo registra: conectar el dominio a la web
   (DNS, Vercel) es un paso aparte que este código no hace.
-- `GET /sites/resolve?host=` (público, sin sesión): devuelve sólo la marca, si el dominio está `active`, la marca
-  publicada y el club activo o pendiente. `?slug=` es una vista previa que sólo se le responde al servidor de la web.
+- `GET /sites/resolve?host=` (público, sin sesión): devuelve la marca y lo que pide el registro del sitio (los
+  ministerios del club y si recibe solicitudes, ver «Entrada al club»), y nada más del club; sólo si el dominio está
+  `active`, la marca publicada y el club activo o pendiente. `?slug=` es una vista previa que sólo se le responde al
+  servidor de la web.
 - Cabecera `X-Site-Host` (junto con `X-Proxy-Auth`): dice desde qué dominio de club llega la petición; de ella
   depende la marca de los correos de cuenta (tabla de abajo). La dirección que envía el correo es siempre la de la
   plataforma; con marca sólo cambia el nombre visible.
@@ -431,6 +433,76 @@ segura con el código anterior ya desplegado y sin filas `LATE` (o convirtiéndo
 - [ ] Un consejero que puede crear una reunión fija su programa inicial; solo el `PATCH` está reservado a dirección y
       secretaría.
 - [ ] `recording_scope` se calcula dos veces por petición en las rutas nuevas de escritura.
+
+## Entrada al club — backend implementado y probado en local, sin desplegar
+
+Spec: `docs/superpowers/specs/2026-12-26-entrada-club-design.md` (los puntos C1–C9 son su «Contrato del API», el
+acuerdo con la app web). Plan: `docs/superpowers/plans/2026-12-26-entrada-club-backend.md`. Rama `feat/entrada-club`:
+**la 038 no se ha aplicado en producción y nada se ha desplegado**. La brecha que cierra C9 sigue abierta en producción
+hasta que se publique esta API.
+
+Registrarse en el sitio de un club acaba, al verificar el correo, en una solicitud de ingreso a ese club con el
+ministerio de la persona; la dirección lo ve y lo corrige.
+
+**Qué hay**
+
+- Migración `038_membership_ministry.sql` (aditiva, idempotente): columnas `ministry_id` y `requested_post` en
+  `club_memberships` y tabla `signup_join_intents` (la intención de entrar, una por persona).
+- C1. `GET /sites/resolve` añade `ministries` (todos los del club) y `accepts_requests` (falso si el club no está
+  activo).
+- C2. `POST /auth/register` acepta `join` (club, ministerio, en qué quiere servir y mensaje): todo se valida antes de
+  crear la cuenta, y cuenta e intención van en una sola transacción. Nadie recibe aviso todavía.
+- C3. Verificar el correo, por código o por enlace, convierte la intención en solicitud con las reglas de siempre
+  (consentimiento del tutor y aviso al club incluidos) y contesta qué pasó en `join`.
+- C4. `POST /memberships/requests` acepta `ministry` y `post`, y los devuelve.
+- C5. La cola de solicitudes del club enseña el ministerio y en qué quiere servir cada persona.
+- C6. Al aprobar se puede corregir el ministerio (`ministry`).
+- C7. El padrón y `GET /memberships/me` traen el ministerio; dirección, secretaría y la administración con alcance lo
+  cambian con `PATCH /clubs/{id}/members/{membership_id}/ministry` (auditoría `MEMBERSHIP_MINISTRY`).
+- C8. El ministerio activo de una persona toma por defecto el de su membresía.
+- C9. Sin sesión, `GET /org-nodes`, `/type/{t}`, `/{id}` y `/{id}/children` contestan `metadata` como `{}` y, en los
+  clubes, sin dirección, coordenadas, `place_id` ni `maps_url` (las claves siguen, en nulo). Una sesión caducada, una
+  cuenta desactivada o una a la que le falta el segundo factor cuentan como sin sesión. Con sesión no cambia nada.
+
+`requested_post` es solo una pista para quien aprueba: no da cargo ni permiso.
+
+**Orden de publicación (obligatorio, `main` se despliega solo)**
+
+1. Aplicar en producción `backend/migrations/038_membership_ministry.sql`, después de la 036 y la 037 y **antes** de
+   fusionar, a mano y en una transacción con `SET LOCAL lock_timeout = '5s'`: pide un bloqueo exclusivo breve sobre
+   `club_memberships`. Si vence, se reintenta; es idempotente.
+2. Fusionar y desplegar la API. Con el código nuevo sobre una base sin la 038 falla toda lectura de membresías y la
+   verificación del correo.
+3. Desplegar la app web. La app anterior sigue funcionando con la API nueva, y la nueva tolera la API anterior.
+4. Nodos de evento: actualizarlos **después** de la nube. La sincronización manual compara las columnas de
+   `club_memberships` y se detiene con `SchemaMismatch`, sin pérdida de datos, hasta que el nodo tenga la 038.
+
+**Vuelta atrás.** Primero el código anterior; después, si hace falta, borrar la tabla `signup_join_intents` y las
+columnas `requested_post` y `ministry_id` (las sentencias están en la cabecera de la 038). Borrarlas pierde lo que
+guarden.
+
+**Decisiones tomadas al construir, para que el propietario las revise**
+
+- «Aprobar todas» deja en la cola a quien viene a servir (pidió un cargo): se decide una por una.
+- La app anterior puede seguir pidiendo entrar sin la clave `ministry`: se toma el ministerio del club si solo tiene
+  uno y, si tiene varios, la solicitud queda sin él. Mandar `ministry: null` en un club con varios, y el registro con
+  `join`, sí lo exigen.
+- Si al verificar no se puede crear la solicitud (el club dejó de recibir, tope de solicitudes, rechazo reciente, la
+  persona ya es miembro), el correo queda verificado igual y la respuesta dice por qué. `already_member` vale también
+  para quien ya es miembro de otro club: no se le traslada.
+- Si el club quitó entre tanto el ministerio elegido, la solicitud se crea sin ministerio.
+- La intención vale 30 días; las caducadas se borran cuando alguien más se registra pidiendo entrar.
+
+**Anotado al construir, sin corregir: queda para el propietario**
+
+- [ ] Un menor puede poner su propio correo como el del tutor (registro, solicitud e invitación): nada comprueba que
+      sea distinto del de la cuenta.
+- [ ] Cuando un administrador verifica una cuenta a mano, la intención del registro no se convierte en solicitud.
+- [ ] El `PATCH` del rol de un miembro no comprueba el estado de la membresía.
+- [ ] Los rechazos generales del registro contestan antes de mirar `join` (403 o 400, no 422 `join_not_allowed`).
+
+**Queda fuera de este sprint:** la página pública del club, las invitaciones con ministerio, el alta de un menor por su
+tutor sin correo, las unidades por ministerio y la columna de ministerio en el CSV.
 
 ## Pendiente — backend
 
