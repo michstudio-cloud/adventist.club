@@ -55,11 +55,12 @@ async def test_the_request_carries_ministry_and_post(client, factory, mails):
     assert row["requested_post"] == "COUNSELOR"
 
 
-async def test_the_only_ministry_is_taken(client, factory, mails):
-    club = await club_with(factory, "only", ["adventurers"])
-    person = await verified(factory, "only-asker")
+@pytest.mark.parametrize("case,extra", [("null", {"ministry": None}), ("absent", {})])
+async def test_the_only_ministry_is_taken(client, factory, mails, case, extra):
+    club = await club_with(factory, f"only-{case}", ["adventurers"])
+    person = await verified(factory, f"only-{case}-asker")
 
-    created = await _request(client, club, person, ministry=None)
+    created = await _request(client, club, person, **extra)
     assert created.status_code == 201, created.text
     assert created.json()["ministry"]["slug"] == "adventurers"
     assert created.json()["requested_post"] is None

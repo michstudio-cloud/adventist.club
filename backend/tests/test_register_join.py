@@ -104,6 +104,24 @@ async def test_the_intent_is_saved_with_the_account(client, factory, mails):
     }
 
 
+async def test_an_instructor_who_comes_to_serve(client, factory):
+    club = await club_with(factory, "instructor", TWO)
+
+    response = await _register(
+        client,
+        factory,
+        "instructor-new",
+        _join(club, ministry="pathfinders", post="INSTRUCTOR"),
+        role="INSTRUCTOR",
+    )
+    assert response.status_code == 201, response.text
+    account = await _account(factory, "instructor-new")
+    assert (account["role"], account["organization_id"]) == ("INSTRUCTOR", None)
+    intent = await _intent(response.json()["id"])
+    assert str(intent["club_id"]) == club["id"]
+    assert (intent["ministry"], intent["requested_post"]) == ("pathfinders", "INSTRUCTOR")
+
+
 async def test_without_join_nothing_changes(client, factory):
     response = await _register(client, factory, "plain-new")
     assert response.status_code == 201, response.text
