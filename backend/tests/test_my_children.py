@@ -200,6 +200,48 @@ async def test_the_club_queue_goes_before_my_consent(client, factory, world):
     assert row["pending_consents"] == [consent_id]
 
 
+async def test_a_grown_child_shows_nothing(client, factory, world):
+    adult, child = await _adult(factory, "parent-grown"), await _child(factory, "grown")
+    # Without the stored minor flag: `app.people.is_minor` counts it whatever the birth date says.
+    await execute(
+        "UPDATE users SET birth_date = :born, is_minor = false WHERE id = :id",
+        born=date(2000, 5, 4),
+        id=uuid.UUID(child["id"]),
+    )
+    await _membership(
+        child, world["club"], "ACTIVE",
+        unit_id=world["unit_id"], ministry_id=world["ministry_id"],
+    )
+    await _membership(child, world["other_club"], "PENDING_APPROVAL")
+    await _approved_link(adult, child)
+
+    row = await _only_row(client, adult)
+    assert set(row) == set(ChildGuardianship.model_fields)
+    assert row["consent_status"] == "APPROVED"
+    assert row["id"] and row["guardian_id"] == adult["id"] and row["child_id"] == child["id"]
+    for key in (
+        "child_name", "handle", "child_age", "club", "membership_status", "membership_id",
+        "unit", "counselor", "ministry",
+    ):
+        assert row[key] is None, key
+    assert row["guardian_allows_avatar"] is False
+    assert row["pending_consents"] == []
+
+
+async def test_a_child_without_a_birth_date_is_still_a_minor(client, factory, world):
+    adult = await _adult(factory, "parent-undated")
+    # No birth date and no minor flag: having a guardian is what makes them a minor.
+    child = await factory.user("undated")
+    membership_id = await _membership(child, world["club"], "ACTIVE")
+    await _approved_link(adult, child)
+
+    row = await _only_row(client, adult)
+    assert row["child_name"] == factory.name("undated")
+    assert row["child_age"] is None
+    assert row["club"]["id"] == world["club"]["id"]
+    assert row["membership_id"] == membership_id
+
+
 async def test_the_keys_are_closed(client, factory, world):
     adult, child = await _adult(factory, "parent-keys"), await _child(factory, "keys")
     await _approved_link(adult, child)

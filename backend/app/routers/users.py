@@ -319,10 +319,12 @@ async def create_guardianship(
 
 
 async def _child_row(db: AsyncSession, guardianship: Guardianship, child: User) -> ChildGuardianship:
-    """One link of `my-children`. Declaring a link proves nothing: until it is
-    APPROVED the answer carries the link and nothing of the minor."""
+    """One link of `my-children`. Declaring a link proves nothing and an approved
+    one ends with childhood: unless it is APPROVED and over a minor (the test of
+    `can_view_portfolio`), the answer carries the link and nothing of the person."""
     link = GuardianshipResponse.from_model(guardianship).model_dump()
-    if guardianship.consent_status != CONSENT_GRANTED:
+    approved = guardianship.consent_status == CONSENT_GRANTED
+    if not (approved and profile_is_minor(child, has_guardian=True)):
         return ChildGuardianship(**link, child_name=None)
 
     active = await membership_service.active_membership(db, child.id)

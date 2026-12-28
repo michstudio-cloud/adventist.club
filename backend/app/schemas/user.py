@@ -134,7 +134,7 @@ class GuardianshipCreate(BaseModel):
 class ChildGuardianship(BaseModel):
     """A guardianship as the adult sees it on their panel: the minor, their
     club, and what is waiting for a decision. No e-mail, no birth date. A link
-    that is not APPROVED carries the link alone, nothing of the minor."""
+    that is not APPROVED, or whose child is no longer a minor, carries the link alone."""
 
     id: str
     guardian_id: str
