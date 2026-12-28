@@ -363,7 +363,7 @@ async def test_the_address_the_place_and_the_link_are_saved_and_exposed(client, 
     assert body["place_id"] == "ChIJ_direccion-42"
     assert body["maps_url"] == "https://www.google.com/maps/place/?q=place_id:ChIJ_direccion-42"
     assert (body["latitude"], body["longitude"]) == (26.0508, -98.2979)
-    node = (await client.get(f"{ORG}/{club_id}")).json()
+    node = (await client.get(f"{ORG}/{club_id}", headers=world["assoc_admin"]["headers"])).json()
     assert node["address"] == body["address"] and node["maps_url"] == body["maps_url"]
     row = next(r for r in (await client.get(ADMIN_CLUBS, params={"q": factory.name("direccion")},
                                             headers=world["assoc_admin"]["headers"])).json() if r["id"] == club_id)

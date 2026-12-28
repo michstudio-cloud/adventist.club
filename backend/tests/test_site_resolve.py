@@ -15,8 +15,10 @@ from app import security
 from app.config import settings
 from app.db import SessionLocal
 from app.rate_limit import PROXY_AUTH_HEADER, limiter, reset_account_limits
-from app.services import club_sites, site_context
+from app.schemas.ministry import MinistryRef
+from app.services import club_sites, ministries, site_context
 from tests.conftest import module_factory, requires_db
+from tests.join_helpers import club_with
 
 factory = module_factory("siteresolve")
 
@@ -24,7 +26,7 @@ RESOLVE = "/api/v1/sites/resolve"
 SECRET = "s" * 40
 BODY_FIELDS = {
     "club", "ministry", "slug", "host", "requested_host", "is_canonical", "preview", "version",
-    "brand",
+    "brand", "ministries", "accepts_requests",
 }
 BRAND_FIELDS = {
     "name", "short_name", "color", "accent", "font", "scheme", "logo_url", "wordmark_url",
@@ -99,10 +101,21 @@ async def _site(client, world, club: dict, host: str, activate: bool = True) -> 
 async def _live_club(client, factory, world, label: str, **brand) -> tuple[dict, str]:
     """A published club with one active host."""
     club = await factory.org(label, "club", world["association"])
+    return club, await _publish(client, factory, world, club, label, **brand)
+
+
+async def _publish(client, factory, world, club: dict, label: str, **brand) -> str:
+    """Publish the brand of an existing club and give it one active host."""
     await _brand(client, world, club, color="#1D4ED8", published=True, **brand)
     host = _host(factory, label)
     await _site(client, world, club, host)
-    return club, host
+    return host
+
+
+async def _close_requests(club: dict) -> None:
+    await _sql("UPDATE organizations SET metadata_json ="
+               " '{\"profile\": {\"accepts_requests\": false}}' WHERE id = :id",
+               id=uuid.UUID(club["id"]))
 
 
 def _not_found(response, cache: str = MISSING) -> None:
@@ -168,7 +181,11 @@ async def test_brand_values_and_ministry(client, factory, world):
 
 @requires_db
 async def test_never_leaks_club_data(client, factory, world):
-    club, host = await _live_club(client, factory, world, "leak")
+    club = await club_with(factory, "leak", ["pathfinders"], world["association"])
+    host = await _publish(client, factory, world, club, "leak")
+    await _sql("UPDATE organizations SET metadata_json ="
+               " '{\"profile\": {\"accepts_requests\": true, \"about\": \"PERFIL-SECRETO\"}}'"
+               " WHERE id = :id", id=uuid.UUID(club["id"]))
     private = {
         "address": "Calle Secreta 123", "city": "Ciudadoculta", "state": "Provinciaoculta",
         "country": "Paisoculto", "maps_url": "https://maps.example/secreto",
@@ -184,8 +201,79 @@ async def test_never_leaks_club_data(client, factory, world):
     assert response.status_code == 200, response.text
     for key in (*private, "latitude", "longitude", "published", "updated_by", "path"):
         assert f'"{key}"' not in response.text, key
-    for value in (*private.values(), "18.987654", "69.123456", world["association"]["id"]):
+    for value in (*private.values(), "18.987654", "69.123456", world["association"]["id"],
+                  "PERFIL-SECRETO", club["director"]["id"]):
         assert value not in response.text, value
+    body = response.json()
+    assert set(body) == BODY_FIELDS
+    assert set(body["club"]) == {"id", "name"}
+    assert [set(ref) for ref in body["ministries"]] == [{"id", "slug", "name"}]
+
+
+def test_sorted_refs():
+    slugs = ["youth", "zz-one", "master-guides", "pathfinders", "aa-two", "adventurers"]
+    names = {"zz-one": "Alfa", "aa-two": "Beta"}
+    refs = [MinistryRef(id=slug, slug=slug, name=names.get(slug, slug)) for slug in slugs]
+    assert [ref.slug for ref in ministries.sorted_refs(refs)] == [
+        "pathfinders", "adventurers", "master-guides", "youth", "zz-one", "aa-two"]
+
+
+@requires_db
+async def test_ministries_and_requests(client, factory, world):
+    club = await club_with(factory, "three", ["master-guides", "pathfinders", "adventurers"],
+                           world["association"])
+    host = await _publish(client, factory, world, club, "three")
+    body = (await client.get(RESOLVE, params={"host": host})).json()
+    assert [ref["slug"] for ref in body["ministries"]] == [
+        "pathfinders", "adventurers", "master-guides"]
+    assert body["ministry"]["slug"] == "master-guides"  # still the principal one
+    assert body["ministry"] in body["ministries"]
+    assert body["accepts_requests"] is True
+
+    _, bare = await _live_club(client, factory, world, "bare")
+    body = (await client.get(RESOLVE, params={"host": bare})).json()
+    assert (body["ministry"], body["ministries"], body["accepts_requests"]) == (None, [], True)
+
+
+@requires_db
+async def test_the_version_follows_them(client, factory, world):
+    club = await club_with(factory, "follow", ["pathfinders"], world["association"])
+    host = await _publish(client, factory, world, club, "follow")
+
+    async def ask(etag: str = ""):
+        return await client.get(RESOLVE, params={"host": host},
+                                headers={"If-None-Match": etag})
+
+    async def changed(previous):
+        response = await ask(previous.headers["etag"])
+        assert response.status_code == 200, response.text
+        assert response.json()["version"] != previous.json()["version"]
+        assert response.headers["etag"] != previous.headers["etag"]
+        return response
+
+    first = await ask()
+    assert (await ask(first.headers["etag"])).status_code == 304
+
+    await _close_requests(club)
+    closed = await changed(first)
+    assert closed.json()["accepts_requests"] is False
+
+    await _sql("INSERT INTO organization_ministries (organization_id, ministry_id)"
+               " SELECT :id, id FROM ministries WHERE slug = 'adventurers'",
+               id=uuid.UUID(club["id"]))
+    added = await changed(closed)
+    assert [ref["slug"] for ref in added.json()["ministries"]] == ["pathfinders", "adventurers"]
+    assert (await ask(added.headers["etag"])).status_code == 304
+
+
+@requires_db
+async def test_a_pending_club_takes_no_requests(client, factory, world):
+    club, host = await _live_club(client, factory, world, "waiting")
+    await _sql("UPDATE organizations SET status = 'pending' WHERE id = :id",
+               id=uuid.UUID(club["id"]))
+    response = await client.get(RESOLVE, params={"host": host})
+    assert response.status_code == 200, response.text
+    assert response.json()["accepts_requests"] is False
 
 
 @requires_db

@@ -8,8 +8,9 @@ selector decides which catalogue, classes and certifications the screens show. R
   already sees without an account. MASTER_GC and the administration (ADMIN_ROLES: zone and
   above) oversee clubs of every ministry: every active one.
 * The active ministry: the saved choice (`users.active_ministry_id`) while it is still
-  available; otherwise the principal ministry of the active club; otherwise `pathfinders`.
-  A choice that stops being available (the person left the club) is ignored, never an error.
+  available; otherwise the ministry of the active membership (`club_memberships.ministry_id`);
+  otherwise the principal ministry of the active club; otherwise `pathfinders`. One that stops
+  being available (the person left the club, the club dropped it) is ignored, never an error.
 * The club switcher: the clubs above, each once. Today a person has at most one ACTIVE
   membership (`club_memberships_one_active_key`), so this is a saved preference that the screens
   read; it never grants anything (permissions keep coming from memberships and roles).
@@ -22,7 +23,7 @@ from fastapi import HTTPException, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models import Ministry, Organization, User
+from app.models import ClubMembership, Ministry, Organization, User
 from app.schemas.ministry import ClubContext, MinistryContext, MinistryRef, PreferencesUpdate
 from app.security import ADMIN_ROLES
 from app.services import memberships as membership_service
@@ -31,27 +32,16 @@ from app.services import ministries as ministry_service
 DEFAULT_MINISTRY = "pathfinders"
 ACTIVE = "active"
 CLUB_TYPE = "club"
-# The order the selector offers them in; unknown ones go last, by name.
-ORDER = ("pathfinders", "adventurers", "master-guides", "youth")
 
 MINISTRY_NOT_AVAILABLE = "ministry_not_available"
 CLUB_NOT_AVAILABLE = "club_not_available"
 
 
-def _sorted(refs: list[MinistryRef]) -> list[MinistryRef]:
-    def rank(ref: MinistryRef) -> tuple[int, str]:
-        return (ORDER.index(ref.slug) if ref.slug in ORDER else len(ORDER), ref.name)
-
-    unique: dict[str, MinistryRef] = {}
-    for ref in refs:
-        unique.setdefault(ref.slug, ref)
-    return sorted(unique.values(), key=rank)
-
-
-async def _clubs(db: AsyncSession, user: User) -> list[tuple[Organization, str | None]]:
+async def _clubs(
+    db: AsyncSession, user: User, membership: ClubMembership | None
+) -> list[tuple[Organization, str | None]]:
     """(club, role) for the active membership's club and the account's club, each once."""
     found: list[tuple[Organization, str | None]] = []
-    membership = await membership_service.active_membership(db, user.id)
     if membership is not None:
         club = await db.get(Organization, membership.club_id)
         if club is not None and club.type == CLUB_TYPE and club.status == ACTIVE:
@@ -69,7 +59,8 @@ async def _all_active(db: AsyncSession) -> list[MinistryRef]:
 
 
 async def context_for(db: AsyncSession, user: User) -> MinistryContext:
-    clubs = await _clubs(db, user)
+    membership = await membership_service.active_membership(db, user.id)
+    clubs = await _clubs(db, user, membership)
     lists = await ministry_service.lists_for(db, [club for club, _ in clubs])
     clubs_available = [
         ClubContext(id=str(club.id), name=club.name, role=role, ministries=lists.get(club.id, []))
@@ -85,17 +76,19 @@ async def context_for(db: AsyncSession, user: User) -> MinistryContext:
         )
         if default is not None:
             available.append(ministry_service.as_ref(default))
-    available = _sorted(available)
+    available = ministry_service.sorted_refs(available)
     slugs = [ref.slug for ref in available]
 
     active_club = next((club for club in clubs_available if club.id == str(user.active_club_id)), None)
     if active_club is None and clubs_available:
         active_club = clubs_available[0]
 
-    active: str | None = None
-    if user.active_ministry_id is not None:
-        chosen = next((ref for ref in available if ref.id == str(user.active_ministry_id)), None)
-        active = chosen.slug if chosen else None
+    def offered(ministry_id: uuid.UUID | None) -> str | None:
+        return next((ref.slug for ref in available if ref.id == str(ministry_id)), None)
+
+    active = offered(user.active_ministry_id)
+    if active is None and membership is not None:
+        active = offered(membership.ministry_id)
     if active is None and active_club is not None and active_club.ministries:
         principal = active_club.ministries[0].slug
         active = principal if principal in slugs else None

@@ -22,6 +22,9 @@ MembershipStatus = Literal[
 # is decided in `rbac.can_grant_club_role`, never here: asking for
 # CLUB_DIRECTOR has to come back as a 403 that says the association appoints it.
 ClubRole = Literal["STUDENT", "COUNSELOR", "INSTRUCTOR", "CLUB_SECRETARY", "CLUB_DIRECTOR"]
+# What an adult says they come to serve as when asking to join. A hint for whoever approves:
+# no permission check reads it.
+RequestedPost = Literal["COUNSELOR", "INSTRUCTOR", "CLUB_SECRETARY", "OTHER"]
 
 
 class ClubRef(BaseModel):
@@ -54,6 +57,8 @@ class MembershipOut(BaseModel):
     # family will deal with week after week.
     unit: UnitRef | None = None
     counselor: PersonRef | None = None
+    # The person's own ministry in this club (`club.ministry` is the club's principal one).
+    ministry: MinistryRef | None = None
 
 
 class MyMembership(BaseModel):
@@ -88,6 +93,7 @@ class MemberRow(BaseModel):
     officer_titles: list[str] = Field(default_factory=list)
     completeness: Completeness | None = None
     attendance_pct_90d: float | None = None
+    ministry: MinistryRef | None = None
 
 
 class ManagedMemberRow(MemberRow):
@@ -100,6 +106,15 @@ class ManagedMemberRow(MemberRow):
 
 class MemberRoleUpdate(BaseModel):
     role: ClubRole
+
+    model_config = {"extra": "forbid"}
+
+
+class MemberMinistryUpdate(BaseModel):
+    """The key is required: `null` clears the ministry."""
+
+    # A slug. No pattern, so that an odd value answers with `ministry_not_in_club`.
+    ministry: str | None = Field(max_length=60)
 
     model_config = {"extra": "forbid"}
 
@@ -316,6 +331,9 @@ class JoinRequestCreate(BaseModel):
     guardian_email: EmailStr | None = None
     # Leaving another club is never a side effect: the person says so.
     confirm_transfer: bool = False
+    # A slug. No pattern, so that an odd value answers with `ministry_not_in_club`.
+    ministry: str | None = Field(default=None, max_length=60)
+    post: RequestedPost | None = None
 
     model_config = {"extra": "forbid"}
 
@@ -337,6 +355,8 @@ class JoinRequestOut(BaseModel):
     status: str
     message: str | None = None
     created_at: datetime
+    ministry: MinistryRef | None = None
+    requested_post: RequestedPost | None = None
 
 
 class RequestRow(BaseModel):
@@ -354,6 +374,8 @@ class RequestRow(BaseModel):
     source: str
     created_at: datetime
     consent: ConsentSummary | None = None
+    ministry: MinistryRef | None = None
+    requested_post: RequestedPost | None = None
 
 
 class RequestDecision(BaseModel):
@@ -361,6 +383,8 @@ class RequestDecision(BaseModel):
 
     role: ClubRole | None = None
     reason: str | None = Field(default=None, max_length=1000)
+    # A slug that corrects the requested ministry on approval; absent or null keeps it.
+    ministry: str | None = Field(default=None, max_length=60)
 
     model_config = {"extra": "forbid"}
 
@@ -407,7 +431,13 @@ def as_invitation_out(invitation, *, state: str, requires_approval: bool) -> Inv
 
 
 def as_membership_out(
-    membership, club, *, unit=None, counselor=None, ministries: list[MinistryRef] | None = None
+    membership,
+    club,
+    *,
+    unit=None,
+    counselor=None,
+    ministries: list[MinistryRef] | None = None,
+    ministry: MinistryRef | None = None,
 ) -> MembershipOut:
     """`ministries`: the club's, principal first (`services.ministries.list_of`); the async
     `services.memberships.membership_out` fills them."""
@@ -425,6 +455,7 @@ def as_membership_out(
         counselor=(
             PersonRef(id=str(counselor.id), name=counselor.name) if counselor is not None else None
         ),
+        ministry=ministry,
     )
 
 
@@ -451,6 +482,7 @@ __all__ = [
     "InvitationOut",
     "InvitationPreview",
     "ManagedMemberRow",
+    "MemberMinistryUpdate",
     "MemberRemoval",
     "MemberRoleUpdate",
     "MemberRow",

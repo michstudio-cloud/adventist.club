@@ -37,8 +37,9 @@ from app.security import (
     sha256_hex,
     utcnow,
 )
+from app.schemas.ministry import MinistryRef
+from app.services import join_rules, units
 from app.services import ministries as ministry_service
-from app.services import units
 from app.services.audit import record_audit
 
 CLUB_TYPE = "club"
@@ -110,6 +111,24 @@ async def get_membership_of_club(
     if membership is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Membresía no encontrada en este club")
     return membership
+
+
+async def member_known_to_club(db: AsyncSession, membership: ClubMembership) -> User:
+    """The person behind a membership the club may act on.
+
+    A minor nobody has authorized answers like an unknown id (§7): the club does not get to
+    know the row exists, neither while the guardian decides nor once the request is over.
+    """
+    member = await db.get(User, membership.user_id)
+    unauthorized_minor = membership.status == PENDING_CONSENT or (
+        membership.status != ACTIVE
+        and membership.consent_at is None
+        and member is not None
+        and is_minor_user(member)
+    )
+    if member is None or unauthorized_minor:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Membresía no encontrada en este club")
+    return member
 
 
 async def count_active_directors(db: AsyncSession, club_id: uuid.UUID) -> int:
@@ -336,6 +355,8 @@ def stage_membership(
     invitation_id: uuid.UUID | None = None,
     message: str | None = None,
     guardian_email: str | None = None,
+    ministry_id: uuid.UUID | None = None,
+    requested_post: str | None = None,
 ) -> ClubMembership:
     """Add a membership row to the session. The caller decides its state."""
     now = utcnow()
@@ -349,6 +370,8 @@ def stage_membership(
         invitation_id=invitation_id,
         message=message,
         guardian_email=guardian_email,
+        ministry_id=ministry_id,
+        requested_post=requested_post,
         created_at=now,
         updated_at=now,
     )
@@ -402,9 +425,7 @@ async def change_role(
 ) -> ClubMembership:
     """`PATCH /clubs/{club_id}/members/{id}`: the role inside the club, which
     is also the account's role while the membership lasts."""
-    member = await db.get(User, membership.user_id)
-    if member is None:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "Membresía no encontrada en este club")
+    member = await member_known_to_club(db, membership)
     if member.id == actor.id:
         raise HTTPException(status.HTTP_403_FORBIDDEN, "No puedes cambiar tu propio rol.")
     if is_minor_user(member) and new_role != STUDENT:
@@ -495,27 +516,37 @@ async def check_can_join(
 ) -> ClubMembership | None:
     """The refusals that are the same however somebody is trying to join."""
     if _is_administrative(member):
-        raise HTTPException(
+        raise join_rules.JoinRefused(
             status.HTTP_409_CONFLICT,
             "Las cuentas administrativas no pertenecen a un club; su organización es su jurisdicción.",
+            join_rules.OTHER,
         )
     if member.role == CLUB_DIRECTOR and member.club_approval is not None:
-        raise HTTPException(
-            status.HTTP_409_CONFLICT, "Ya tienes un club propio; no puedes unirte a otro."
+        raise join_rules.JoinRefused(
+            status.HTTP_409_CONFLICT,
+            "Ya tienes un club propio; no puedes unirte a otro.",
+            join_rules.OTHER,
         )
     current = await active_membership(db, member.id)
     if current is not None:
         if current.club_id == club.id:
-            raise HTTPException(status.HTTP_409_CONFLICT, "Ya eres miembro de este club.")
+            raise join_rules.JoinRefused(
+                status.HTTP_409_CONFLICT,
+                "Ya eres miembro de este club.",
+                join_rules.ALREADY_MEMBER,
+            )
         if not confirm_transfer:
-            raise HTTPException(
+            raise join_rules.JoinRefused(
                 status.HTTP_409_CONFLICT,
                 "Ya perteneces a otro club: confirma el traslado para cambiarte.",
+                join_rules.ALREADY_MEMBER,
             )
     existing = [row for row in await open_memberships(db, member.id) if row.club_id == club.id]
     if existing:
-        raise HTTPException(
-            status.HTTP_409_CONFLICT, "Ya tienes una solicitud pendiente en este club."
+        raise join_rules.JoinRefused(
+            status.HTTP_409_CONFLICT,
+            "Ya tienes una solicitud pendiente en este club.",
+            join_rules.OTHER,
         )
     return current
 
@@ -556,6 +587,8 @@ async def start_membership(
     actor: User | None = None,
     request: Request | None = None,
     audit_action: str,
+    ministry_id: uuid.UUID | None = None,
+    requested_post: str | None = None,
 ) -> tuple[ClubMembership, str | None]:
     """
     Create the membership in the state its origin and the member's age dictate.
@@ -586,6 +619,8 @@ async def start_membership(
         invitation_id=invitation_id,
         message=message,
         guardian_email=guardian_email,
+        ministry_id=ministry_id,
+        requested_post=requested_post,
     )
     consent_token = stage_consent_token(membership) if minor else None
     await db.flush()
@@ -788,6 +823,13 @@ def accepts_requests(club: Organization) -> bool:
     return profile.get("accepts_requests", True) is not False
 
 
+def is_stale_request(membership: ClubMembership) -> bool:
+    """Is it one that `expire_stale_requests` gives up the next time the queue is read?"""
+    return membership.source == REQUEST and membership.created_at < utcnow() - timedelta(
+        days=REQUEST_STALE_DAYS
+    )
+
+
 async def expire_stale_requests(
     db: AsyncSession, *, club_id: uuid.UUID | None = None, user_id: uuid.UUID | None = None
 ) -> None:
@@ -841,34 +883,52 @@ async def request_to_join(
     guardian_email: str | None = None,
     confirm_transfer: bool = False,
     request: Request | None = None,
+    ministry: str | None = None,
+    post: str | None = None,
+    strict_ministry: bool = True,
 ) -> tuple[ClubMembership, str | None]:
     """`POST /memberships/requests`. Returns the row and, for a minor, the
-    consent token to e-mail."""
+    consent token to e-mail. `ministry` is a slug; see `join_rules.choose`."""
     if member.verification_status != "VERIFIED":
-        raise HTTPException(
+        raise join_rules.JoinRefused(
             status.HTTP_403_FORBIDDEN,
             "Verifica tu correo antes de solicitar unirte a un club.",
+            join_rules.OTHER,
         )
     if club.status != "active":
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "Club no encontrado")
+        raise join_rules.JoinRefused(
+            status.HTTP_404_NOT_FOUND, "Club no encontrado", join_rules.CLUB_NOT_FOUND
+        )
     if not accepts_requests(club):
-        raise HTTPException(
-            status.HTTP_409_CONFLICT, "Este club no recibe solicitudes por ahora."
+        raise join_rules.JoinRefused(
+            status.HTTP_409_CONFLICT,
+            "Este club no recibe solicitudes por ahora.",
+            join_rules.CLUB_CLOSED,
         )
     await check_can_join(db, member, club, confirm_transfer=confirm_transfer)
 
     await expire_stale_requests(db, user_id=member.id)
     if len(await open_memberships(db, member.id)) >= MAX_OPEN_REQUESTS:
-        raise HTTPException(
+        raise join_rules.JoinRefused(
             status.HTTP_409_CONFLICT,
             f"Ya tienes {MAX_OPEN_REQUESTS} solicitudes abiertas; espera una respuesta o cancela alguna.",
+            join_rules.TOO_MANY_REQUESTS,
         )
     if await _recent_rejection(db, member, club.id):
-        raise HTTPException(
+        raise join_rules.JoinRefused(
             status.HTTP_409_CONFLICT,
             f"Este club rechazó tu solicitud hace poco; puedes volver a pedirlo {REJECTION_COOLDOWN_DAYS} días después.",
+            join_rules.RECENT_REJECTION,
         )
 
+    chosen = await join_rules.choose(
+        db,
+        club,
+        ministry=ministry,
+        post=post,
+        minor=is_minor_user(member),
+        strict=strict_ministry,
+    )
     return await start_membership(
         db,
         member=member,
@@ -880,6 +940,8 @@ async def request_to_join(
         message=message,
         request=request,
         audit_action="MEMBERSHIP_REQUEST",
+        ministry_id=uuid.UUID(chosen.id) if chosen else None,
+        requested_post=post,
     )
 
 
@@ -905,6 +967,57 @@ async def cancel_request(
     return membership
 
 
+async def _set_ministry(
+    db: AsyncSession,
+    membership: ClubMembership,
+    ministry: MinistryRef | None,
+    *,
+    actor: User,
+    request: Request | None = None,
+) -> None:
+    """Write the membership's ministry, with its audit row, when it changes."""
+    ministry_id = uuid.UUID(ministry.id) if ministry else None
+    if ministry_id == membership.ministry_id:
+        return
+    previous = (await ministry_service.refs_by_id(db, [membership.ministry_id])).get(
+        membership.ministry_id
+    )
+    membership.ministry_id = ministry_id
+    membership.updated_at = utcnow()
+    record_audit(
+        db,
+        action="MEMBERSHIP_MINISTRY",
+        entity_type=MEMBERSHIP,
+        entity_id=membership.id,
+        actor=actor,
+        metadata={
+            "club_id": str(membership.club_id),
+            "from": previous.slug if previous else None,
+            "to": ministry.slug if ministry else None,
+        },
+        request=request,
+    )
+
+
+async def change_ministry(
+    db: AsyncSession,
+    membership: ClubMembership,
+    *,
+    club: Organization,
+    slug: str | None,
+    actor: User,
+    request: Request | None = None,
+) -> ClubMembership:
+    """`PATCH /clubs/{club_id}/members/{id}/ministry`: a fact about an ACTIVE member, so it
+    takes no role check; `None` clears it."""
+    await member_known_to_club(db, membership)
+    if membership.status != ACTIVE:
+        raise HTTPException(status.HTTP_409_CONFLICT, "Esta persona no es miembro activo del club.")
+    ministry = None if slug is None else await join_rules.club_ministry(db, club, slug)
+    await _set_ministry(db, membership, ministry, actor=actor, request=request)
+    return membership
+
+
 async def decide_request(
     db: AsyncSession,
     membership: ClubMembership,
@@ -914,9 +1027,11 @@ async def decide_request(
     role: str | None = None,
     reason: str | None = None,
     request: Request | None = None,
+    ministry: str | None = None,
 ) -> tuple[ClubMembership, User]:
     """Approve or reject what is waiting. A minor whose guardian has not
-    answered yet is not in this queue at all, so approving cannot bypass rule 2."""
+    answered yet is not in this queue at all, so approving cannot bypass rule 2.
+    `ministry`, a slug, corrects the requested one on approval; `None` keeps it."""
     member = await db.get(User, membership.user_id)
     if member is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Membresía no encontrada en este club")
@@ -949,7 +1064,15 @@ async def decide_request(
         )
         return membership, member
 
+    # Checked before anything is written: a refusal leaves the request as it was.
+    corrected = None
+    if ministry is not None:
+        club = await get_club(db, membership.club_id)
+        corrected = await join_rules.club_ministry(db, club, ministry)
+
     membership.role = new_role
+    if corrected is not None:
+        await _set_ministry(db, membership, corrected, actor=actor, request=request)
     await activate(db, membership, actor=actor, member=member, request=request)
     return membership, member
 
@@ -1070,8 +1193,17 @@ async def apply_admin_change(
 
 async def membership_out(db: AsyncSession, membership, club, *, unit=None, counselor=None):
     """`MembershipOut` with the club's ministries (019/022), principal first: what the
-    selector of the desk shell and every «my club» screen show instead of assuming one."""
+    selector of the desk shell and every «my club» screen show instead of assuming one.
+    `ministry` is the membership's own."""
     from app.schemas.membership import as_membership_out
 
     ministries = await ministry_service.list_of(db, club) if club is not None else []
-    return as_membership_out(membership, club, unit=unit, counselor=counselor, ministries=ministries)
+    own = await ministry_service.refs_by_id(db, [membership.ministry_id])
+    return as_membership_out(
+        membership,
+        club,
+        unit=unit,
+        counselor=counselor,
+        ministries=ministries,
+        ministry=own.get(membership.ministry_id),
+    )

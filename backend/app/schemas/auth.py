@@ -3,8 +3,16 @@ import uuid
 from datetime import date
 from typing import Literal
 
-from pydantic import AliasChoices, BaseModel, EmailStr, Field, model_validator
+from pydantic import (
+    AliasChoices,
+    BaseModel,
+    EmailStr,
+    Field,
+    field_validator,
+    model_validator,
+)
 
+from app.schemas.membership import RequestedPost
 from app.schemas.org import ClubSignup
 
 RoleName = Literal[
@@ -38,6 +46,52 @@ class ClubDirectorRequest(BaseModel):
     club_id: uuid.UUID
 
 
+class SignupJoin(BaseModel):
+    """The club one wants to enter. It becomes a join request once the e-mail is verified."""
+    club_id: uuid.UUID
+    # A slug. No pattern, so that an odd value answers with `ministry_not_in_club`.
+    ministry: str | None = Field(default=None, max_length=60)
+    post: RequestedPost | None = None
+    message: str | None = Field(default=None, max_length=500)
+
+    model_config = {"extra": "forbid"}
+
+    @field_validator("message")
+    @classmethod
+    def _trimmed(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        value = " ".join(value.split())
+        return value or None
+
+
+class SignupJoinOut(BaseModel):
+    club_id: str
+    club_name: str
+    status: Literal["AWAITING_VERIFICATION"]
+
+
+class JoinOutcome(BaseModel):
+    """What became of the sign-up intent when the e-mail was verified."""
+
+    club_id: str
+    club_name: str
+    membership_id: str | None
+    status: Literal["PENDING_CONSENT", "PENDING_APPROVAL", "FAILED"]
+    # Why there is no request; null when there is one.
+    reason: (
+        Literal[
+            "club_closed",
+            "club_not_found",
+            "too_many_requests",
+            "recent_rejection",
+            "already_member",
+            "other",
+        ]
+        | None
+    ) = None
+
+
 class RegisterRequest(BaseModel):
     email: EmailStr
     password: str = Field(max_length=256)
@@ -60,6 +114,9 @@ class RegisterRequest(BaseModel):
     # open event. The account is created now; the event's administration approves it.
     event_director_request: EventDirectorRequest | None = None
     club_director_request: ClubDirectorRequest | None = None
+    # The club the person wants to enter (STUDENT or INSTRUCTOR, with none of the above).
+    # It needs `birth_date`.
+    join: SignupJoin | None = None
     # The site the verification link opens on (default: the member app).
     host: LinkHost | None = None
 
@@ -85,6 +142,7 @@ class RegisterResponse(BaseModel):
     organization_id: str | None = None
     club_approval: str | None = None
     membership: RegisteredMembership | None = None
+    join: SignupJoinOut | None = None
     access_token: str
     refresh_token: str
     token_type: str = "bearer"
@@ -165,6 +223,19 @@ class VerifyEmailCodeRequest(BaseModel):
 
 class VerifyEmailTokenRequest(BaseModel):
     token: str = Field(min_length=10, max_length=512)
+
+
+class VerifyEmailCodeResponse(BaseModel):
+    message: str
+    status: str
+    join: JoinOutcome | None = None
+
+
+class VerifyEmailLinkResponse(BaseModel):
+    message: str
+    email: str
+    already_verified: bool
+    join: JoinOutcome | None = None
 
 
 class ForgotPasswordRequest(BaseModel):

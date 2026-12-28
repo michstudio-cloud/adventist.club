@@ -460,6 +460,17 @@ class OrgNodeResponse(BaseModel):
             logo_url=node.logo_url,
         )
 
+    def for_strangers(self) -> "OrgNodeResponse":
+        """The node as a caller without a session reads it (C9): the directory of clubs is not
+        public. The keys stay; `metadata` comes out empty and a club gives away neither its
+        address nor where it meets."""
+        hidden: dict[str, Any] = {"metadata": {}}
+        if self.type == "CLUB":
+            hidden.update(dict.fromkeys(
+                ("address", "latitude", "longitude", "location", "place_id", "maps_url")
+            ))
+        return self.model_copy(update=hidden)
+
 
 class OrgRef(BaseModel):
     id: str

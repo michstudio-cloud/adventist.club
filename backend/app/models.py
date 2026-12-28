@@ -721,6 +721,12 @@ class ClubMembership(Base):
     invitation_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
     unit_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
     message: Mapped[str | None] = mapped_column(String(500))
+    # 038: the person's ministry in this club. NULL on older memberships.
+    ministry_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("ministries.id")
+    )
+    # 038: what they said they come to serve as. A hint for whoever decides, never a permission.
+    requested_post: Mapped[str | None] = mapped_column(String(20))
     # Minors only: who was asked for consent for THIS club.
     guardian_email: Mapped[str | None] = mapped_column(CITEXT)
     consent_token_hash: Mapped[str | None] = mapped_column(String(64))
@@ -742,6 +748,26 @@ class ClubMembership(Base):
     )
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class SignupJoinIntent(Base):
+    """038: the club somebody asked to join while signing up, until their e-mail is verified."""
+
+    __tablename__ = "signup_join_intents"
+
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), primary_key=True
+    )
+    club_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("organizations.id", ondelete="CASCADE")
+    )
+    ministry_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("ministries.id")
+    )
+    requested_post: Mapped[str | None] = mapped_column(String(20))
+    guardian_email: Mapped[str | None] = mapped_column(CITEXT)
+    message: Mapped[str | None] = mapped_column(String(500))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
 # ---------------------------------------------------------------------------

@@ -308,6 +308,39 @@ async def test_a_director_attached_to_a_club_sees_its_ministries(client, factory
     assert body["active_ministry"] == "adventurers"
 
 
+async def test_the_membership_ministry_is_the_default(client, factory):
+    club = await _club(factory, "club-propio", ["adventurers", "master-guides"])
+    member = await _member(factory, "miembro-propio", club)
+    headers = member["headers"]
+    ids = await _ministry_ids()
+
+    async def theirs(slug: str) -> None:
+        await _exec(
+            "UPDATE club_memberships SET ministry_id = :m WHERE user_id = :u",
+            m=ids[slug], u=uuid.UUID(member["id"]),
+        )
+
+    async def active() -> str:
+        return (await client.get(ME, headers=headers)).json()["active_ministry"]
+
+    await theirs("master-guides")
+    assert await active() == "master-guides"
+
+    # The saved choice wins; resetting it gives back the membership's.
+    saved = await client.patch(PREFS, json={"ministry": "adventurers"}, headers=headers)
+    assert saved.status_code == 200, saved.text
+    assert await active() == "adventurers"
+    reset = await client.patch(PREFS, json={"ministry": None}, headers=headers)
+    assert reset.json()["active_ministry"] == "master-guides"
+
+    # One the club no longer works with is ignored: the principal.
+    await _exec(
+        "DELETE FROM organization_ministries WHERE organization_id = :c AND ministry_id = :m",
+        c=uuid.UUID(club["id"]), m=ids["master-guides"],
+    )
+    assert await active() == "adventurers"
+
+
 # ----------------------------------------------------------------------------
 # 6. Filtros por ministerio y sin sesión
 # ----------------------------------------------------------------------------
