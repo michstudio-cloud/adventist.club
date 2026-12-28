@@ -110,7 +110,8 @@ async def update_club_brand(
     db: AsyncSession = Depends(get_db),
 ):
     """Changes the fields sent (creating the brand if the club had none). Same rights as the
-    club logo (403 `club_logo_forbidden`, 409 `club_not_active`). 422
+    club logo (403 `club_logo_forbidden`, 409 `club_not_active`); `slug` and `published` only
+    for the platform and the structure (403 `club_brand_field_forbidden`, nothing applied). 422
     `club_brand_slug_invalid` / `club_brand_slug_reserved` / `club_brand_color_required`,
     409 `club_brand_slug_taken`."""
     club = await club_logo.get_club(db, club_id)
