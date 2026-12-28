@@ -95,6 +95,7 @@ class ClubSiteRow(BaseModel):
     club_id: uuid.UUID
     host: str
     kind: str
+    surface: str
     status: str
     is_primary: bool
     created_at: datetime
@@ -108,6 +109,8 @@ class ClubSiteCreate(BaseModel):
     # No length or pattern here: `club_sites.clean_host` answers with a code.
     host: str
     kind: Literal["custom", "platform"] = "custom"
+    # A plain `str` too: the service answers `club_site_surface_invalid`.
+    surface: str = "door"
 
 
 class ClubSitePatch(BaseModel):

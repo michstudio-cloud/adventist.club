@@ -19,8 +19,8 @@ from tests.conftest import fetch_all, fetch_one, module_factory, requires_db
 factory = module_factory("clubsites")
 
 SITE_FIELDS = {
-    "id", "club_id", "host", "kind", "status", "is_primary", "created_at", "activated_at",
-    "disabled_at",
+    "id", "club_id", "host", "kind", "surface", "status", "is_primary", "created_at",
+    "activated_at", "disabled_at",
 }
 
 
@@ -282,7 +282,7 @@ async def test_lifecycle(client, factory, world):
     # nothing says which of the two comes first.
     entries[5:7] = sorted(entries[5:7], key=lambda entry: entry[0])
     assert entries == [
-        (action, {"host": host}) for action, host in (
+        (action, {"host": host, "surface": "door"}) for action, host in (
             ("CREATE", one), ("ACTIVATE", one), ("CREATE", two), ("ACTIVATE", two),
             ("PRIMARY", two), ("DISABLE", two), ("PRIMARY", one), ("DELETE", one),
             ("DELETE", two))

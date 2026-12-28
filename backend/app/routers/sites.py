@@ -151,11 +151,13 @@ async def add_club_site(
     current_user: User = Depends(_master),
     db: AsyncSession = Depends(get_db),
 ):
-    """A new domain, `pending` until activated. MASTER_GC (403 `club_site_forbidden`). 422
-    `club_site_host_invalid` / `club_site_host_reserved`, 409 `club_site_host_taken` /
-    `club_site_limit`."""
+    """A new domain, `pending` until activated; `surface` (`door`, `admin`, `dash`) is set
+    here for good. MASTER_GC (403 `club_site_forbidden`). 422 `club_site_host_invalid` /
+    `club_site_host_reserved` / `club_site_surface_invalid` / `club_site_surface_host`, 409
+    `club_site_host_taken` / `club_site_limit`."""
     club = await club_logo.get_club(db, club_id)
-    site = await club_sites.create(db, club, payload.host, payload.kind, current_user, request)
+    site = await club_sites.create(db, club, payload.host, payload.kind, current_user, request,
+                                   surface=payload.surface)
     await db.commit()
     return site
 
@@ -169,7 +171,9 @@ async def update_club_site(
     db: AsyncSession = Depends(get_db),
 ):
     """Activate, disable or make primary (in that order, all or nothing). MASTER_GC. 404
-    `club_site_not_found`, 409 `club_site_not_active` / `club_site_primary_conflict`."""
+    `club_site_not_found`, 422 `club_site_surface_host` / `club_site_surface_invalid`, 409
+    `club_site_not_active` / `club_site_primary_conflict` / `club_site_surface_taken` /
+    `club_site_primary_in_use`."""
     site = await club_sites.get(db, site_id)
     if payload.status is not None:
         site = await club_sites.set_status(db, site, payload.status, current_user, request)
@@ -186,7 +190,8 @@ async def delete_club_site(
     current_user: User = Depends(_master),
     db: AsyncSession = Depends(get_db),
 ):
-    """MASTER_GC. If it was the primary, the oldest active one takes over."""
+    """MASTER_GC. If it was the primary, the oldest active door takes over; 409
+    `club_site_primary_in_use` while a space is active."""
     site = await club_sites.get(db, site_id)
     await club_sites.remove(db, site, current_user, request)
     await db.commit()
