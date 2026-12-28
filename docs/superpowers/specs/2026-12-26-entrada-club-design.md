@@ -87,7 +87,7 @@ cambia cualquiera de las dos. Nada más del club sale por aquí.
   `club_director_request` ni `event_director_request`: si no, 422 `join_not_allowed`.
 - Club inexistente o no activo: 404 `club_not_found`. No recibe solicitudes: 409 `club_closed`.
 - Sin `birth_date`: 422 `birth_date_required` (después de los códigos anteriores y antes de los de
-  ministerio y cargo). De la fecha sale si la persona es menor, diga lo que diga `is_minor`.
+  ministerio y cargo). Con menos de 18 años la persona es menor aunque `is_minor` venga en falso.
   `POST /memberships/requests` no la exige: las cuentas que ya existen pueden no tenerla.
 - `ministry` debe ser del club: 422 `ministry_not_in_club`. Si el club tiene más de un ministerio
   es obligatorio: 422 `ministry_required`. Con uno solo, se toma ese.
