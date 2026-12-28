@@ -75,6 +75,9 @@ async def check(db: AsyncSession, payload: RegisterRequest, *, minor: bool) -> P
         raise _refusal(status.HTTP_404_NOT_FOUND, join_rules.CLUB_NOT_FOUND)
     if not memberships.accepts_requests(club):
         raise _refusal(status.HTTP_409_CONFLICT, join_rules.CLUB_CLOSED)
+    if payload.birth_date is None:
+        # Without it a minor who does not say so would reach the club as an adult.
+        raise _refusal(status.HTTP_422_UNPROCESSABLE_ENTITY, join_rules.BIRTH_DATE_REQUIRED)
     ministry = await join_rules.choose(
         db, club, ministry=join.ministry, post=join.post, minor=minor, strict=True
     )

@@ -13,6 +13,7 @@ from app.services import ministries as ministry_service
 
 CLUB_NOT_FOUND = "club_not_found"
 CLUB_CLOSED = "club_closed"
+BIRTH_DATE_REQUIRED = "birth_date_required"
 MINISTRY_NOT_IN_CLUB = "ministry_not_in_club"
 MINISTRY_REQUIRED = "ministry_required"
 POST_NOT_FOR_MINORS = "post_not_for_minors"

@@ -115,6 +115,7 @@ class RegisterRequest(BaseModel):
     event_director_request: EventDirectorRequest | None = None
     club_director_request: ClubDirectorRequest | None = None
     # The club the person wants to enter (STUDENT or INSTRUCTOR, with none of the above).
+    # It needs `birth_date`.
     join: SignupJoin | None = None
     # The site the verification link opens on (default: the member app).
     host: LinkHost | None = None

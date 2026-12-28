@@ -18,6 +18,7 @@ factory = module_factory("verjoin")
 AUTH = "/api/v1/auth"
 CLUBS = "/api/v1/clubs"
 
+ADULT_BIRTH_DATE = date(1990, 5, 4).isoformat()
 MINOR_BIRTH_DATE = date(2014, 5, 4).isoformat()
 TWO = ["pathfinders", "adventurers"]
 ENDPOINTS = ["code", "link"]
@@ -33,6 +34,7 @@ async def _register(client, factory, label, club=None, join=None, **extra) -> di
     }
     if club is not None:
         payload["join"] = {"club_id": club["id"], **(join or {})}
+        payload.setdefault("birth_date", ADULT_BIRTH_DATE)
     response = await client.post(f"{AUTH}/register", json=payload)
     assert response.status_code == 201, response.text
     body = response.json()

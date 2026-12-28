@@ -14,6 +14,7 @@ factory = module_factory("regjoin")
 REGISTER = "/api/v1/auth/register"
 CLUBS = "/api/v1/clubs"
 
+ADULT_BIRTH_DATE = date(1990, 5, 4).isoformat()
 MINOR_BIRTH_DATE = date(2014, 5, 4).isoformat()
 TWO = ["pathfinders", "adventurers"]
 
@@ -27,6 +28,7 @@ async def _register(client, factory, label, join=None, **extra):
     }
     if join is not None:
         payload["join"] = join
+        payload.setdefault("birth_date", ADULT_BIRTH_DATE)
     return await client.post(REGISTER, json=payload)
 
 
@@ -36,7 +38,7 @@ def _join(club: dict, **extra) -> dict:
 
 async def _account(factory, label):
     return await fetch_one(
-        "SELECT id, role, organization_id FROM users WHERE email = :e", e=factory.email(label)
+        "SELECT id, role, organization_id, birth_date, is_minor FROM users WHERE email = :e", e=factory.email(label)
     )
 
 
@@ -234,11 +236,56 @@ async def test_post_not_for_minors(client, factory, case, extra):
     await _refused(response, factory, label, 422, "post_not_for_minors")
 
 
-async def test_guardian_email_required(client, factory):
-    club = await club_with(factory, "noguardian", [])
+@pytest.mark.parametrize(
+    "case,extra",
+    [
+        ("declared", {"is_minor": True}),
+        # The date decides, whatever the box says.
+        ("birth-date", {"is_minor": False, "birth_date": MINOR_BIRTH_DATE}),
+    ],
+)
+async def test_guardian_email_required(client, factory, case, extra):
+    club = await club_with(factory, f"noguardian-{case}", [])
+    label = f"noguardian-{case}-new"
 
-    response = await _register(client, factory, "noguardian-new", _join(club), is_minor=True)
-    await _refused(response, factory, "noguardian-new", 422, "guardian_email_required")
+    response = await _register(client, factory, label, _join(club), **extra)
+    await _refused(response, factory, label, 422, "guardian_email_required")
+
+
+@pytest.mark.parametrize("extra", [{}, {"is_minor": True}])
+async def test_birth_date_required(client, factory, extra):
+    """Before the ministry, which is missing too; a declared minor needs the date as well."""
+    label = f"nodate-{len(extra)}"
+    club = await club_with(factory, label, TWO)
+
+    response = await _register(
+        client, factory, f"{label}-new", _join(club, post="OTHER"), birth_date=None, **extra
+    )
+    await _refused(response, factory, f"{label}-new", 422, "birth_date_required")
+
+
+async def test_a_closed_club_answers_before_the_birth_date(client, factory):
+    club = await club_with(factory, "nodate-closed", [])
+    await execute(
+        "UPDATE organizations SET metadata_json = jsonb_build_object('profile',"
+        " jsonb_build_object('accepts_requests', false)) WHERE id = :c",
+        c=uuid.UUID(club["id"]),
+    )
+
+    response = await _register(
+        client, factory, "nodate-closed-new", _join(club), birth_date=None
+    )
+    await _refused(response, factory, "nodate-closed-new", 409, "club_closed")
+
+
+async def test_an_adults_birth_date_is_kept(client, factory):
+    club = await club_with(factory, "date", [])
+
+    response = await _register(client, factory, "date-new", _join(club))
+    assert response.status_code == 201, response.text
+    account = await _account(factory, "date-new")
+    assert (account["birth_date"].isoformat(), account["is_minor"]) == (ADULT_BIRTH_DATE, False)
+    assert await _intent(response.json()["id"]) is not None
 
 
 async def test_an_adults_guardian_email_is_not_kept(client, factory):
