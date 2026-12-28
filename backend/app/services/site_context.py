@@ -29,6 +29,7 @@ from app.schemas.club_site import ClubSiteOut, SiteBrandOut, SiteClubOut
 from app.schemas.ministry import MinistryRef
 from app.security import ADMIN_ROLES
 from app.services import club_brand, club_logo, club_sites, memberships
+from app.services import ministries as ministry_service
 from app.services.email import EmailBrand
 
 logger = logging.getLogger(__name__)
@@ -200,13 +201,16 @@ def version_of(out: ClubSiteOut) -> str:
 
 
 def as_site_out(resolved: ResolvedSite, *, requested_host: str, ministry: MinistryRef | None,
-                preview: bool) -> ClubSiteOut:
+                ministries: list[MinistryRef], preview: bool) -> ClubSiteOut:
     club, brand = resolved.club, resolved.brand
     copied = {field: getattr(brand, field) for field in SiteBrandOut.model_fields
               if field not in ("name", "short_name", "logo_url")}
     out = ClubSiteOut(
         club=SiteClubOut(id=club.id, name=club.name),
         ministry=ministry,
+        ministries=ministry_service.sorted_refs(ministries),
+        # A pending club's site resolves too, and a request there would be refused.
+        accepts_requests=club.status == "active" and memberships.accepts_requests(club),
         slug=brand.slug,
         host=resolved.canonical_host,
         requested_host=requested_host,

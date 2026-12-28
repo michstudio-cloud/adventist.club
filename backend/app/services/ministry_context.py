@@ -32,21 +32,9 @@ from app.services import ministries as ministry_service
 DEFAULT_MINISTRY = "pathfinders"
 ACTIVE = "active"
 CLUB_TYPE = "club"
-# The order the selector offers them in; unknown ones go last, by name.
-ORDER = ("pathfinders", "adventurers", "master-guides", "youth")
 
 MINISTRY_NOT_AVAILABLE = "ministry_not_available"
 CLUB_NOT_AVAILABLE = "club_not_available"
-
-
-def _sorted(refs: list[MinistryRef]) -> list[MinistryRef]:
-    def rank(ref: MinistryRef) -> tuple[int, str]:
-        return (ORDER.index(ref.slug) if ref.slug in ORDER else len(ORDER), ref.name)
-
-    unique: dict[str, MinistryRef] = {}
-    for ref in refs:
-        unique.setdefault(ref.slug, ref)
-    return sorted(unique.values(), key=rank)
 
 
 async def _clubs(
@@ -88,7 +76,7 @@ async def context_for(db: AsyncSession, user: User) -> MinistryContext:
         )
         if default is not None:
             available.append(ministry_service.as_ref(default))
-    available = _sorted(available)
+    available = ministry_service.sorted_refs(available)
     slugs = [ref.slug for ref in available]
 
     active_club = next((club for club in clubs_available if club.id == str(user.active_club_id)), None)

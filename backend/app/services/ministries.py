@@ -24,6 +24,8 @@ from app.security import utcnow
 
 CLUB_TYPE = "club"
 ACTIVE = "active"
+# The order they are offered in (the selector, a club's site); unknown ones go last, by name.
+ORDER = ("pathfinders", "adventurers", "master-guides", "youth")
 
 # Error details the frontend reads as codes.
 MINISTRY_REQUIRED = "club_ministry_required"
@@ -39,6 +41,18 @@ def as_ref(ministry: Ministry | None) -> MinistryRef | None:
     if ministry is None:
         return None
     return MinistryRef(id=str(ministry.id), slug=ministry.slug, name=ministry.name)
+
+
+def sorted_refs(refs: list[MinistryRef]) -> list[MinistryRef]:
+    """Each ministry once, in the `ORDER` they are offered in."""
+
+    def rank(ref: MinistryRef) -> tuple[int, str]:
+        return (ORDER.index(ref.slug) if ref.slug in ORDER else len(ORDER), ref.name)
+
+    unique: dict[str, MinistryRef] = {}
+    for ref in refs:
+        unique.setdefault(ref.slug, ref)
+    return sorted(unique.values(), key=rank)
 
 
 def _declared_slug(node: Organization) -> str | None:

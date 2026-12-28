@@ -65,9 +65,10 @@ async def resolve_site(
         raise HTTPException(status.HTTP_404_NOT_FOUND, SITE_NOT_FOUND,
                             headers={"Cache-Control": cache})
 
-    ministry = (await ministry_service.refs_for(db, [resolved.club])).get(resolved.club.id)
-    out = site_context.as_site_out(resolved, requested_host=requested_host, ministry=ministry,
-                                   preview=slug is not None)
+    ministries = await ministry_service.list_of(db, resolved.club)  # principal first
+    out = site_context.as_site_out(resolved, requested_host=requested_host,
+                                   ministry=ministries[0] if ministries else None,
+                                   ministries=ministries, preview=slug is not None)
     if slug is not None:
         response.headers["Cache-Control"] = RESOLVE_PREVIEW_CACHE
         return out

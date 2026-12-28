@@ -119,8 +119,9 @@ class ClubSitePatch(BaseModel):
 
 
 # ----------------------------------------------------------------------------
-# The public answer of `GET /sites/resolve`: the brand and nothing else of the club. The web
-# app depends on exactly these keys.
+# The public answer of `GET /sites/resolve`: the brand, what its sign-up form needs (the club's
+# ministries and whether it takes requests) and nothing else of the club. The web app depends
+# on exactly these keys.
 # ----------------------------------------------------------------------------
 class SiteClubOut(BaseModel):
     id: uuid.UUID
@@ -146,7 +147,9 @@ class SiteBrandOut(BaseModel):
 
 class ClubSiteOut(BaseModel):
     club: SiteClubOut
-    ministry: MinistryRef | None
+    ministry: MinistryRef | None  # the principal one
+    ministries: list[MinistryRef]  # every one of the club's, in `ministries.ORDER`
+    accepts_requests: bool  # false unless the club is active and has not closed its door
     slug: str
     host: str  # the canonical one; "" in a preview of a club without an active domain
     requested_host: str
