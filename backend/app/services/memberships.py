@@ -823,6 +823,13 @@ def accepts_requests(club: Organization) -> bool:
     return profile.get("accepts_requests", True) is not False
 
 
+def is_stale_request(membership: ClubMembership) -> bool:
+    """Is it one that `expire_stale_requests` gives up the next time the queue is read?"""
+    return membership.source == REQUEST and membership.created_at < utcnow() - timedelta(
+        days=REQUEST_STALE_DAYS
+    )
+
+
 async def expire_stale_requests(
     db: AsyncSession, *, club_id: uuid.UUID | None = None, user_id: uuid.UUID | None = None
 ) -> None:

@@ -9,7 +9,7 @@ from app.db import SessionLocal
 from app.models import Organization, User
 from app.services import join_rules
 from app.services import memberships as membership_service
-from tests.conftest import fetch_one, module_factory, requires_db
+from tests.conftest import fetch_all, fetch_one, module_factory, requires_db
 from tests.join_helpers import club_with, execute, mails, verified  # noqa: F401
 
 pytestmark = requires_db
@@ -143,6 +143,89 @@ async def test_the_queue_of_a_minor_shows_the_ministry_only_after_consent(client
     assert decided.status_code == 200, decided.text
     row = (await _queue(client, club))[minor["id"]]
     assert row["ministry"]["slug"] == "adventurers"
+
+
+# ----------------------------------------------------------------------------
+# The club hears about a minor when the guardian authorizes, and not before
+# ----------------------------------------------------------------------------
+async def _minor_asks(client, factory, mails, label: str, club: dict) -> tuple[dict, dict, str]:
+    """-> (the minor, the guardian, the consent token that was e-mailed)."""
+    minor = await verified(factory, f"{label}-minor", birth_date=MINOR_BIRTH_DATE)
+    guardian = await verified(factory, f"{label}-guardian", "PARENT_GUARDIAN")
+    created = await _request(client, club, minor, guardian_email=guardian["email"])
+    assert created.status_code == 201, created.text
+    [consent] = [mail for mail in mails if mail["kind"] == "consent"]
+    return minor, guardian, consent["link"].rsplit("=", 1)[1]
+
+
+async def _decide(client, guardian: dict, token: str, decision: str):
+    decided = await client.post(
+        f"{MEMBERSHIPS}/consents/decide",
+        json={"token": token, "decision": decision},
+        headers=guardian["headers"],
+    )
+    assert decided.status_code == 200, decided.text
+    return decided.json()
+
+
+async def _notices(club: dict) -> list:
+    return await fetch_all(
+        "SELECT user_id, count, title, body, data::text AS data, link FROM notifications"
+        " WHERE kind = 'PENDING_REQUESTS' AND entity_id = :c",
+        c=club["id"],
+    )
+
+
+async def test_the_club_is_told_when_the_guardian_authorizes(client, factory, mails):
+    club = await club_with(factory, "told", ["pathfinders"])
+    minor, guardian, token = await _minor_asks(client, factory, mails, "told", club)
+    assert await _notices(club) == []
+    assert [mail["kind"] for mail in mails] == ["consent"]
+
+    decided = await _decide(client, guardian, token, "APPROVE")
+
+    assert decided["status"] == "PENDING_APPROVAL"
+    [notice] = await _notices(club)
+    assert str(notice["user_id"]) == club["director"]["id"]
+    assert (notice["count"], notice["link"]) == (1, "/panel/club")
+    told = " ".join([notice["title"], notice["body"] or "", notice["data"]])
+    for private in (factory.name("told-minor"), minor["id"], minor["email"], guardian["email"]):
+        assert private not in told
+    assert mails[1:] == [
+        {
+            "kind": "queue",
+            "to": club["director"]["email"],
+            "pending": 1,
+            "club": factory.name("told"),
+        }
+    ]
+
+
+async def test_the_club_is_not_told_when_the_guardian_refuses(client, factory, mails):
+    club = await club_with(factory, "untold", ["pathfinders"])
+    _, guardian, token = await _minor_asks(client, factory, mails, "untold", club)
+
+    await _decide(client, guardian, token, "REJECT")
+
+    assert await _notices(club) == []
+    assert [mail["kind"] for mail in mails] == ["consent"]
+
+
+async def test_the_club_is_not_told_of_a_request_that_expired(client, factory, mails):
+    """Older than 30 days, it never shows in the queue: there is nothing to announce."""
+    club = await club_with(factory, "stale", ["pathfinders"])
+    minor, guardian, token = await _minor_asks(client, factory, mails, "stale", club)
+    await execute(
+        "UPDATE club_memberships SET created_at = now() - interval '31 days' WHERE user_id = :u",
+        u=uuid.UUID(minor["id"]),
+    )
+
+    decided = await _decide(client, guardian, token, "APPROVE")
+
+    assert decided["status"] == "PENDING_APPROVAL"
+    assert await _queue(client, club) == {}
+    assert await _notices(club) == []
+    assert [mail["kind"] for mail in mails] == ["consent"]
 
 
 # ----------------------------------------------------------------------------

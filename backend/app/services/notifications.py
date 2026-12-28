@@ -462,8 +462,13 @@ async def queue_join_request(
             recipients=await consent_recipients(db, membership, member),
         )
     else:
-        pending = await memberships.pending_requests(db, club.id)
-        await queue_pending_requests_notice(db, background, club=club, pending=len(pending))
+        await queue_waiting_for_club(db, background, club=club)
+
+
+async def queue_waiting_for_club(db: AsyncSession, background, *, club) -> None:
+    """Somebody has just entered the queue of `club`: tell its directors how long it is now."""
+    pending = await memberships.pending_requests(db, club.id)
+    await queue_pending_requests_notice(db, background, club=club, pending=len(pending))
 
 
 # ----------------------------------------------------------------------------

@@ -277,6 +277,7 @@ async def _director_name(db: AsyncSession, club: Organization) -> str | None:
 async def decide_consent(
     payload: ConsentDecision,
     request: Request,
+    background: BackgroundTasks,
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
@@ -302,8 +303,14 @@ async def decide_consent(
         relationship=payload.relationship,
         request=request,
     )
-    await db.commit()
     club = await db.get(Organization, membership.club_id)
+    if (
+        membership.status == membership_service.PENDING_APPROVAL
+        and not membership_service.is_stale_request(membership)
+    ):
+        # Only now may the club know: a count and a link, as for an adult's request.
+        await notifications.queue_waiting_for_club(db, background, club=club)
+    await db.commit()
     return await membership_service.membership_out(db, membership, club)
 
 
