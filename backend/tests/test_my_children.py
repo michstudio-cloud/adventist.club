@@ -7,6 +7,7 @@ child's membership (ACTIVE, else waiting for the club, else waiting for the guar
 import uuid
 from datetime import date
 
+import pytest
 import pytest_asyncio
 
 from app.schemas.user import ChildGuardianship
@@ -102,8 +103,11 @@ async def _only_row(client, guardian: dict) -> dict:
     return rows[0]
 
 
-async def test_an_unapproved_link_shows_nothing_of_the_child(client, factory, world):
-    adult, child = await _adult(factory, "declarer"), await _child(factory, "declared")
+@pytest.mark.parametrize("consent", ["PENDING", "REJECTED"])
+async def test_an_unapproved_link_shows_nothing_of_the_child(client, factory, world, consent):
+    label = consent.lower()
+    adult = await _adult(factory, f"declarer-{label}")
+    child = await _child(factory, f"declared-{label}")
     await _membership(
         child, world["club"], "ACTIVE",
         unit_id=world["unit_id"], ministry_id=world["ministry_id"],
@@ -113,11 +117,17 @@ async def test_an_unapproved_link_shows_nothing_of_the_child(client, factory, wo
         GUARDIANSHIPS, json={"child_id": child["id"]}, headers=adult["headers"]
     )
     assert created.status_code == 201, created.text
+    link = created.json()
+    if consent == "REJECTED":
+        rejected = await client.post(
+            f"{GUARDIANSHIPS}/{link['id']}/reject", headers=adult["headers"]
+        )
+        assert rejected.status_code == 200, rejected.text
+        link = rejected.json()
 
     row = await _only_row(client, adult)
-    link = created.json()
     assert {key: row[key] for key in link} == link
-    assert row["consent_status"] == "PENDING"
+    assert row["consent_status"] == consent
     for key in (
         "child_name", "handle", "child_age", "club", "membership_status", "membership_id",
         "unit", "counselor", "ministry",

@@ -529,6 +529,39 @@ async def test_the_door_learns_its_spaces(client, factory, world):
 
 
 @requires_db
+async def test_a_secondary_door_with_spaces(client, factory, world):
+    club, door = await _live_club(client, factory, world, "second")
+    secondary = _host(factory, "second-other")
+    await _site(client, world, club, secondary)
+    await _space(client, world, club, door, "admin")
+
+    body = await _resolved(client, secondary)
+
+    assert (body["surface"], body["is_canonical"], body["host"], body["session_domain"]) == (
+        "door", False, door, door)
+    assert body["surfaces"] == {"door": door, "admin": f"admin.{door}", "dash": None}
+
+
+@requires_db
+async def test_a_platform_primary_never_shares_a_session(client, factory, world):
+    club = await factory.org("platform", "club", world["association"])
+    await _brand(client, world, club, color="#1D4ED8", published=True)
+    door = _host(factory, "platform")
+    # The service refuses a space under a platform address: the rows on their own.
+    for host, kind, surface in ((door, "platform", "door"), (f"admin.{door}", "custom", "admin")):
+        await _sql("INSERT INTO club_sites (club_id, host, kind, surface, status, is_primary,"
+                   " activated_at) VALUES (:club, :host, :kind, :surface, 'active', :primary,"
+                   " now())",
+                   club=uuid.UUID(club["id"]), host=host, kind=kind, surface=surface,
+                   primary=surface == "door")
+
+    for host in (door, f"admin.{door}"):
+        body = await _resolved(client, host)
+        assert body["surfaces"]["admin"] == f"admin.{door}"
+        assert body["session_domain"] is None
+
+
+@requires_db
 async def test_a_pending_or_disabled_space_does_not_resolve(client, factory, world):
     club, door = await _live_club(client, factory, world, "off")
     await _space(client, world, club, door, "admin", activate=False)

@@ -9,12 +9,13 @@ from datetime import date, timedelta
 
 import pytest_asyncio
 
+from app.security import utcnow
 from tests.conftest import module_factory, requires_db
 from tests.join_helpers import club_with, execute
 
 CLUBS = "/api/v1/clubs"
 USERS = "/api/v1/users"
-TODAY = date.today()
+TODAY = utcnow().date()  # the service's «today» is the UTC date
 NO_TOTALS = {"present": 0, "late": 0, "absent": 0, "justified": 0}
 
 pytestmark = requires_db
