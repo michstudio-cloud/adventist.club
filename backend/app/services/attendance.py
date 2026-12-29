@@ -229,6 +229,12 @@ class Sight(NamedTuple):
         seen = ClubMeeting.ministry_id.in_(self.ministries)
         return or_(seen, ClubMeeting.ministry_id.is_(None)) if self.club_wide else seen
 
+    def sees(self, meeting: ClubMeeting) -> bool:
+        """`where`, asked of a meeting already read."""
+        if self.everything:
+            return True
+        return self.club_wide if meeting.ministry_id is None else meeting.ministry_id in self.ministries
+
 
 def _unit_bound(actor: User, recording: Recording | None) -> bool:
     """A counselor, or whoever records only the units they lead."""
@@ -417,15 +423,17 @@ async def _ministry_for_change(
     db: AsyncSession, club: Organization, meeting: ClubMeeting, slug: str | None
 ) -> uuid.UUID | None:
     """The ministry the meeting may take: one of the club (None: the whole club), and another
-    than its own only while nobody has a row on its list."""
+    than its own only while nobody has a row on its list and every plan fits it. The caller
+    holds the lock of the meeting."""
+    from app.services import meeting_plans  # it imports this module
+
     ref = await join_rules.club_ministry(db, club, slug) if slug is not None else None
     ministry_id = uuid.UUID(ref.id) if ref is not None else None
-    # Whoever is saving its list finishes first, and whoever comes next reads the new ministry.
-    await _lock(db, meeting)
     if ministry_id != meeting.ministry_id:
         has_rows = select(exists().where(ClubAttendance.meeting_id == meeting.id))
         if (await db.execute(has_rows)).scalar_one():
             raise HTTPException(status.HTTP_409_CONFLICT, MEETING_HAS_ATTENDANCE)
+        await meeting_plans.require_plans_fit(db, meeting, ministry_id)
     return ministry_id
 
 
@@ -435,6 +443,7 @@ async def update_meeting(
     club: Organization,
     meeting: ClubMeeting,
     actor: User,
+    sight: Sight,
     changes: dict,
     request: Request | None = None,
 ) -> ClubMeeting:
@@ -448,6 +457,8 @@ async def update_meeting(
         await require_club_wide(db, actor, club)
     if recording.units is not None:
         raise HTTPException(status.HTTP_403_FORBIDDEN, FORBIDDEN)
+    # Whoever is saving its list finishes first, and whoever comes next reads the new ministry.
+    await lock_meeting(db, meeting, sight)
     values = dict(changes)
     if "ministry" in values:
         values["ministry_id"] = await _ministry_for_change(
@@ -609,13 +620,17 @@ async def meeting_detail(
     for row in rows:
         membership, member = row.ClubMembership, row.User
         # A row keeps the unit of the day; without one, the member's unit today.
-        unit_id = membership.unit_id if row.status is None else row.unit_id
+        unit = unit_rows.get(membership.unit_id if row.status is None else row.unit_id)
+        # That of somebody who has changed ministry since may be of one out of reach.
+        named = unit is not None and (
+            reading.reach.club_wide or unit_service.takes(unit, reading.reach.ministry_id)
+        )
         attendees.append(
             MeetingAttendee(
                 membership_id=str(membership.id),
                 user_id=str(member.id),
                 name=member.name,
-                unit=unit_service.unit_ref(unit_rows.get(unit_id)),
+                unit=unit_service.unit_ref(unit) if named else None,
                 status=row.status,
                 marks=row.marks or [],
                 points=row.points or 0,
@@ -659,6 +674,7 @@ async def record(
     club: Organization,
     meeting: ClubMeeting,
     actor: User,
+    sight: Sight,
     entries: dict[uuid.UUID, str],
     request: Request | None = None,
 ) -> None:
@@ -672,7 +688,7 @@ async def record(
     recording = await recording_scope(db, actor, club)
     if is_future(meeting):
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, FUTURE_MEETING)
-    await _lock(db, meeting)
+    await lock_meeting(db, meeting, sight)
 
     requested = await _members(db, club, list(entries))
     if len(requested) != len(entries):
@@ -695,9 +711,9 @@ async def record(
         if refusal is None:
             continue
         # The previous app sends back every row the detail showed it, also of someone who has
-        # left the club, or the ministry, since. The same status asks for nothing, and that row
-        # is not written below.
-        if refusal in ("not_active", "not_found") and membership_id in existing:
+        # left the club. The same status asks for nothing, and that row is not written below.
+        # Never for "not_found": the answer would tell the status of somebody out of reach.
+        if refusal == "not_active" and membership_id in existing:
             if existing[membership_id][0].status == entries[membership_id]:
                 continue
         raise HTTPException(*_REFUSALS[refusal])
@@ -736,6 +752,7 @@ async def save_sheet(
     club: Organization,
     meeting: ClubMeeting,
     actor: User,
+    sight: Sight,
     entries: list[SheetEntry],
     request: Request | None = None,
 ) -> tuple[list[SheetConflict], list[SheetRejected]]:
@@ -747,9 +764,9 @@ async def save_sheet(
     recording = await recording_scope(db, actor, club)
     if is_future(meeting):
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, FUTURE_MEETING)
+    await lock_meeting(db, meeting, sight)
     if not entries:
         return [], []
-    await _lock(db, meeting)
     rescored = set()
     if meeting.sheet is None:
         rescored = await _freeze_sheet(db, club, meeting, actor, request)
@@ -824,11 +841,13 @@ async def save_sheet(
     return conflicts, rejected
 
 
-async def _lock(db: AsyncSession, meeting: ClubMeeting) -> None:
-    """Serializes the saves of one meeting, and the change of its ministry: the second one reads
-    the rows of the first, its frozen sheet and whose list it is (`meeting` may have been loaded
-    before it)."""
+async def lock_meeting(db: AsyncSession, meeting: ClubMeeting, sight: Sight) -> None:
+    """Serializes the writes of one meeting: the second one reads the rows of the first, its
+    frozen sheet and whose list it is (`meeting` may have been loaded before it). 404 when its
+    ministry changed meanwhile and the caller no longer sees it."""
     await db.refresh(meeting, attribute_names=["sheet", "ministry_id"], with_for_update=True)
+    if not sight.sees(meeting):
+        raise HTTPException(status.HTTP_404_NOT_FOUND, MEETING_NOT_FOUND)
 
 
 async def _members(

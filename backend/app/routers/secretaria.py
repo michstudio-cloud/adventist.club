@@ -74,12 +74,13 @@ async def _club_for_reader(db: AsyncSession, actor: User, club_id: uuid.UUID) ->
 
 async def _meeting_to_record(
     db: AsyncSession, actor: User, club_id: uuid.UUID, meeting_id: uuid.UUID
-) -> tuple[Organization, ClubMeeting]:
-    """403 for whoever records nothing in the club; 404 for a meeting they do not see."""
+) -> tuple[Organization, ClubMeeting, attendance_service.Sight]:
+    """403 for whoever records nothing in the club; 404 for a meeting they do not see. The sight
+    is for whoever locks the meeting, to ask it again (`lock_meeting`)."""
     club = await membership_service.get_club(db, club_id)
     await attendance_service.recording_scope(db, actor, club)
     sight = await attendance_service.meeting_sight(db, actor, club)
-    return club, await attendance_service.get_meeting(db, club, meeting_id, sight)
+    return club, await attendance_service.get_meeting(db, club, meeting_id, sight), sight
 
 
 async def _officer_gate(db: AsyncSession, actor: User, club: Organization, title: str) -> None:
@@ -253,7 +254,7 @@ async def update_meeting(
 ):
     """Any of `title`, `notes` and `programme`, for the director and the secretary; `ministry`,
     only while its list is empty and for those of them who reach the whole club."""
-    club, meeting = await _meeting_to_record(db, current_user, club_id, meeting_id)
+    club, meeting, sight = await _meeting_to_record(db, current_user, club_id, meeting_id)
     changes = payload.model_dump(exclude_unset=True)
     if not changes:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "No hay nada que actualizar")
@@ -261,7 +262,8 @@ async def update_meeting(
         # Whole lines: `exclude_unset` would also drop a time that did not come.
         changes["programme"] = [line.model_dump() for line in payload.programme]
     await attendance_service.update_meeting(
-        db, club=club, meeting=meeting, actor=current_user, changes=changes, request=request
+        db, club=club, meeting=meeting, actor=current_user, sight=sight, changes=changes,
+        request=request,
     )
     await db.commit()
     (card,) = await attendance_service.cards(db, [meeting])
@@ -281,10 +283,10 @@ async def set_unit_plan(
     db: AsyncSession = Depends(get_db),
 ):
     """What the unit works on in that meeting: the director, the secretary or its counselor."""
-    club, meeting = await _meeting_to_record(db, current_user, club_id, meeting_id)
+    club, meeting, sight = await _meeting_to_record(db, current_user, club_id, meeting_id)
     plan = await meeting_plans.set_plan(
-        db, club=club, meeting=meeting, unit_id=unit_id, actor=current_user, payload=payload,
-        request=request,
+        db, club=club, meeting=meeting, unit_id=unit_id, actor=current_user, sight=sight,
+        payload=payload, request=request,
     )
     await db.commit()
     return plan
@@ -303,7 +305,7 @@ async def clear_unit_plan(
     db: AsyncSession = Depends(get_db),
 ):
     """Idempotent: 204 also without a plan."""
-    club, meeting = await _meeting_to_record(db, current_user, club_id, meeting_id)
+    club, meeting, _ = await _meeting_to_record(db, current_user, club_id, meeting_id)
     await meeting_plans.clear_plan(
         db, club=club, meeting=meeting, unit_id=unit_id, actor=current_user, request=request
     )
@@ -321,12 +323,13 @@ async def record_attendance(
 ):
     """Replaces the list (within the caller's reach) and keeps the attendance logs — and so
     the XP — in step. Sending the same list twice changes nothing."""
-    club, meeting = await _meeting_to_record(db, current_user, club_id, meeting_id)
+    club, meeting, sight = await _meeting_to_record(db, current_user, club_id, meeting_id)
     await attendance_service.record(
         db,
         club=club,
         meeting=meeting,
         actor=current_user,
+        sight=sight,
         entries={entry.membership_id: entry.status for entry in payload.entries},
         request=request,
     )
@@ -345,12 +348,13 @@ async def save_meeting_sheet(
 ):
     """Writes only the members that come. 200 even when some do not enter: they are listed in
     `conflicts` and `rejected`. Sending the same body twice changes nothing."""
-    club, meeting = await _meeting_to_record(db, current_user, club_id, meeting_id)
+    club, meeting, sight = await _meeting_to_record(db, current_user, club_id, meeting_id)
     conflicts, rejected = await attendance_service.save_sheet(
         db,
         club=club,
         meeting=meeting,
         actor=current_user,
+        sight=sight,
         entries=payload.entries,
         request=request,
     )

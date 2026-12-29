@@ -59,6 +59,32 @@ async def _plannable_unit(
     return unit
 
 
+def _require_fit(ministry_id: uuid.UUID | None, unit: ClubUnit, program: Program) -> None:
+    """May a meeting of that ministry (None: of the whole club) plan this class for this unit?"""
+    if ministry_id is None:
+        return
+    if not unit_service.takes(unit, ministry_id):
+        raise HTTPException(status.HTTP_409_CONFLICT, unit_service.UNIT_MINISTRY_MISMATCH)
+    if program.ministry_id != ministry_id:
+        raise HTTPException(status.HTTP_409_CONFLICT, club_classes.PROGRAM_OTHER_MINISTRY)
+
+
+async def require_plans_fit(
+    db: AsyncSession, meeting: ClubMeeting, ministry_id: uuid.UUID | None
+) -> None:
+    """409, with the codes of `set_plan`, while a plan of the meeting does not fit the ministry
+    it is about to take."""
+    stmt = (
+        select(ClubUnit, Program)
+        .join(ClubMeetingUnitPlan, ClubMeetingUnitPlan.unit_id == ClubUnit.id)
+        .join(Program, Program.id == ClubMeetingUnitPlan.program_id)
+        .where(ClubMeetingUnitPlan.meeting_id == meeting.id)
+        .order_by(ClubUnit.name, ClubUnit.id)
+    )
+    for unit, program in (await db.execute(stmt)).all():
+        _require_fit(ministry_id, unit, program)
+
+
 async def set_plan(
     db: AsyncSession,
     *,
@@ -66,16 +92,16 @@ async def set_plan(
     meeting: ClubMeeting,
     unit_id: uuid.UUID,
     actor: User,
+    sight: attendance.Sight,
     payload: UnitPlanIn,
     request: Request | None = None,
 ) -> UnitPlanOut:
     """Create or replace the plan of one unit, whatever the date of the meeting."""
+    # So that the meeting does not change ministry between the checks and the plan.
+    await attendance.lock_meeting(db, meeting, sight)
     unit = await _plannable_unit(db, club, unit_id, actor)
-    if meeting.ministry_id is not None and not unit_service.takes(unit, meeting.ministry_id):
-        raise HTTPException(status.HTTP_409_CONFLICT, unit_service.UNIT_MINISTRY_MISMATCH)
     program = await club_classes.club_program(db, payload.program_id)
-    if meeting.ministry_id is not None and program.ministry_id != meeting.ministry_id:
-        raise HTTPException(status.HTTP_409_CONFLICT, club_classes.PROGRAM_OTHER_MINISTRY)
+    _require_fit(meeting.ministry_id, unit, program)
     if payload.requirement_id is not None:
         requirement = await db.get(ProgramRequirement, payload.requirement_id)
         if requirement is None or requirement.program_id != program.id:

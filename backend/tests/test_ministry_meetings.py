@@ -307,19 +307,55 @@ async def test_a_ministry_list_never_deletes_a_row_that_left(client, factory):
         assert await _rows(w["ma"]) == {a1: "PRESENT", a2: "PRESENT"}
         assert await _logs(w["ma"], w["a1"]) == ["APPROVED"]
 
-    # A phone that read the list before the move sends their row back: the same status asks
-    # for nothing, another one is refused, and either way the row stays as it was.
-    stale = await _put_list(client, w, "dir_a", w["ma"], {"a1": "PRESENT", "a2": "LATE"})
-    _ok(stale)
-    assert await _rows(w["ma"]) == {a1: "PRESENT", a2: "LATE"}
-    _refused(
-        await _put_list(client, w, "dir_a", w["ma"], {"a1": "ABSENT", "a2": "PRESENT"}),
-        404, MEMBERSHIP_NOT_FOUND,
-    )
-    saved = _ok(await _put_sheet(client, w, "dir_a", w["ma"], {"a1": "ABSENT"}))
+    # A phone that read the list before the move sends their row back: refused whatever the
+    # status, also the stored one, and nothing is written.
+    for status in ("PRESENT", "ABSENT"):
+        _refused(
+            await _put_list(client, w, "dir_a", w["ma"], {"a1": status, "a2": "LATE"}),
+            404, MEMBERSHIP_NOT_FOUND,
+        )
+    # The sheet leaves out only that row.
+    saved = _ok(await _put_sheet(client, w, "dir_a", w["ma"], {"a1": "ABSENT", "a2": "LATE"}))
     assert saved["rejected"] == [{"membership_id": a1, "reason": "not_found"}]
     assert await _rows(w["ma"]) == {a1: "PRESENT", a2: "LATE"}
     assert await _logs(w["ma"], w["a1"]) == ["APPROVED"]
+
+
+async def test_a_save_never_tells_the_status_of_someone_out_of_reach(client, factory):
+    w = await _meetings(factory, client, "tells")
+    _ok(await _put_list(client, w, "director", w["m0"], {"p1": "PRESENT"}))
+    answers = set()
+    for person in ("p1", "x1"):  # of another ministry, and of another club
+        for status in ("PRESENT", "LATE", "ABSENT", "JUSTIFIED"):
+            response = await _put_list(client, w, "cou_a", w["m0"], {person: status})
+            answers.add((response.status_code, response.text))
+    assert len(answers) == 1
+    _refused(response, 404, MEMBERSHIP_NOT_FOUND)
+    assert await _rows(w["m0"]) == {w["p1"]["membership_id"]: "PRESENT"}
+    assert await _logs(w["m0"], w["p1"]) == ["APPROVED"]
+
+
+async def test_the_unit_of_the_day_of_another_ministry_is_not_named(client, factory):
+    w = await _meetings(factory, client, "ofday")
+    p1 = w["p1"]["membership_id"]
+
+    async def shown(actor: str) -> str | None:
+        detail = await _get(client, w, actor, f"/meetings/{w['m0']}")
+        (row,) = [row for row in detail["attendees"] if row["membership_id"] == p1]
+        return row["unit"]["id"] if row["unit"] else None
+
+    _ok(await _put_list(client, w, "director", w["m0"], {"p1": "PRESENT"}))
+    await _move(client, w, "p1", "adventurers")
+    await into_unit(w["p1"], w["ua"])
+    assert await shown("director") == w["up"]
+    assert await shown("cou_a") is None
+
+    # A unit without ministry is not of another one: the roster names it too.
+    await execute(
+        "UPDATE club_attendance SET unit_id = :u WHERE membership_id = :m",
+        u=uuid.UUID(w["u0"]), m=uuid.UUID(p1),
+    )
+    assert await shown("cou_a") == w["u0"]
 
 
 async def test_a_club_wide_list_keeps_the_rows_of_others(client, factory):
@@ -442,6 +478,82 @@ async def test_the_ministry_never_changes_under_a_list_being_saved(client, facto
         await other.commit()
     _refused(await save, 404, MEMBERSHIP_NOT_FOUND)
     assert await _rows(meeting) == {}
+
+
+async def _while_it_changes(meeting_id: str, ministry: str, call):
+    """The answer to `call`, sent while somebody else is halfway through moving the meeting to
+    `ministry`: it has to wait for them."""
+    async with SessionLocal() as other:
+        await other.execute(
+            text("UPDATE club_meetings SET ministry_id ="
+                 " (SELECT id FROM ministries WHERE slug = :ministry) WHERE id = :m"),
+            {"m": uuid.UUID(meeting_id), "ministry": ministry},
+        )
+        waiting = asyncio.create_task(call)
+        await asyncio.sleep(0.5)
+        assert not waiting.done()
+        await other.commit()
+    return await waiting
+
+
+async def test_a_meeting_that_leaves_while_a_save_waits_is_not_found(client, factory):
+    w = await _meetings(factory, client, "leaves")
+    program = await _program(factory, "leaves-a", "adventurers")
+    meeting = _ok(await _create(client, w, "dir_a", title="Se va", notes="Privado"), 201)["id"]
+    path = f"/meetings/{meeting}"
+    for call in (
+        lambda: _put_list(client, w, "dir_a", meeting, {}),
+        lambda: _put_list(client, w, "dir_a", meeting, {"a1": "PRESENT"}),
+        lambda: _put_sheet(client, w, "dir_a", meeting, {}),
+        lambda: _put_sheet(client, w, "dir_a", meeting, {"a1": "PRESENT"}),
+        lambda: _put_plan(client, w, "dir_a", meeting, "ua", program),
+        lambda: _call(client, w, "dir_a", "PATCH", path, {"title": "Tomada"}),
+    ):
+        _refused(await _while_it_changes(meeting, "pathfinders", call()), 404, MEETING_NOT_FOUND)
+        after = await _get(client, w, "director", path)
+        assert (after["title"], after["plans"], after["sheet"]["frozen"]) == ("Se va", [], False)
+        assert await _rows(meeting) == {}
+        back = await _call(client, w, "director", "PATCH", path, {"ministry": "adventurers"})
+        assert _slug(_ok(back)) == "adventurers"
+
+    # Whoever still sees it plans by its new ministry.
+    planned = _put_plan(client, w, "director", meeting, "ua", program)
+    _refused(
+        await _while_it_changes(meeting, "pathfinders", planned), 409, "unit_ministry_mismatch"
+    )
+
+
+async def test_the_ministry_of_a_meeting_does_not_change_under_plans_that_do_not_fit(
+    client, factory
+):
+    w = await _meetings(factory, client, "misfit")
+    adventurers = await _program(factory, "misfit-a", "adventurers")
+    pathfinders = await _program(factory, "misfit-p", "pathfinders")
+    meeting = _ok(await _create(client, w, "director", title="Con planes"), 201)["id"]
+
+    async def change(ministry: str | None):
+        return await _call(
+            client, w, "director", "PATCH", f"/meetings/{meeting}", {"ministry": ministry}
+        )
+
+    async def planned() -> set[str]:
+        detail = await _get(client, w, "director", f"/meetings/{meeting}")
+        return {plan["unit_id"] for plan in detail["plans"]}
+
+    _ok(await _put_plan(client, w, "director", meeting, "ub", adventurers))
+    for unit_key, program, code in (
+        ("ua", pathfinders, "program_not_in_club_ministry"),
+        ("up", adventurers, "unit_ministry_mismatch"),
+    ):
+        _ok(await _put_plan(client, w, "director", meeting, unit_key, program))
+        _refused(await change("adventurers"), 409, code)
+        assert await planned() == {w["ub"], w[unit_key]}
+        assert _slug(_ok(await change(None))) is None
+        assert (await _clear_plan(client, w, "director", meeting, unit_key)).status_code == 204
+
+    assert _slug(_ok(await change("adventurers"))) == "adventurers"
+    assert _slug(_ok(await change(None))) is None
+    assert await planned() == {w["ub"]}
 
 
 # ----------------------------------------------------------------------------
