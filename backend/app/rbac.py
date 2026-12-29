@@ -17,6 +17,7 @@ from sqlalchemy.orm import aliased
 from app.config import settings
 from app.models import (
     ChurchLetter,
+    ClubMembership,
     Course,
     Guardianship,
     HonorEnrollment,
@@ -210,8 +211,8 @@ async def can_decide_club(db: AsyncSession, actor: User, club: Organization) -> 
 # ----------------------------------------------------------------------------
 # Staff roles that may act on the members of their own club.
 CLUB_MANAGER_ROLES = (CLUB_DIRECTOR, CLUB_SECRETARY)
-# Roles the club's own staff grants. CLUB_DIRECTOR is NOT one of them: handing
-# over the directorship is an administrator's act (`PATCH /users/{id}`).
+# Roles the club's own staff grants. CLUB_DIRECTOR is NOT one of them: it goes by
+# `Reach.names_directions` (D6).
 GRANTABLE_CLUB_ROLES = (STUDENT, COUNSELOR, INSTRUCTOR, CLUB_SECRETARY)
 # ...and of those, the ones only a director (or an administrator) may grant.
 CLUB_STAFF_ROLES = (COUNSELOR, INSTRUCTOR, CLUB_SECRETARY)
@@ -234,17 +235,40 @@ async def can_manage_members(db: AsyncSession, actor: User, club: Organization) 
     return not director_blocked(actor)
 
 
-def can_grant_club_role(actor: User, role: str) -> bool:
+def can_grant_club_role(actor: User, role: str, reach: "Reach") -> bool:
     """
     Nobody hands out a role they do not outrank, the staff roles are the
     director's (or an administrator's) to give, and the secretary only ever
-    handles STUDENT.
+    handles STUDENT. A direction is named by a director without a ministry or by the
+    administration (D6). `reach`: the actor's, in the club of the role.
     """
+    if role == CLUB_DIRECTOR:
+        return reach.names_directions
     if role not in GRANTABLE_CLUB_ROLES or not outranks(actor, role):
         return False
     if role in CLUB_STAFF_ROLES:
         return is_admin_role(actor) or actor.role == CLUB_DIRECTOR
     return True
+
+
+def can_act_on_membership(actor: User, target: ClubMembership, reach: "Reach") -> bool:
+    """Change the role of that row, or remove it. Nobody touches a direction without a
+    ministry through the club: it is relieved by the administration, in `PATCH /users/{id}`."""
+    if target.role == CLUB_DIRECTOR and target.ministry_id is None:
+        return False
+    return can_grant_club_role(actor, target.role, reach)
+
+
+def ministry_change_refusal(actor: User, target: ClubMembership, reach: "Reach") -> str | None:
+    """The code that refuses changing the ministry of that row, or None (D5). A ministry gives
+    authority to whoever is staff, so nobody changes their own nor that of a peer."""
+    if target.user_id == actor.id:
+        return "own_ministry"
+    if target.role == CLUB_DIRECTOR:
+        return None if reach.administration else "direction_ministry_forbidden"
+    if target.role != STUDENT and not reach.names_directions:
+        return "staff_ministry_forbidden"
+    return None
 
 
 async def can_view_guardian_contact(db: AsyncSession, actor: User, club: Organization) -> bool:

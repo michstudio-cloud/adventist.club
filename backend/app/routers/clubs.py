@@ -411,7 +411,7 @@ async def change_member_role(
     club, reach = await _club_for_manager(db, current_user, club_id)
     membership = await membership_service.get_membership_of_club(db, club, membership_id, reach)
     await membership_service.change_role(
-        db, membership, new_role=payload.role, actor=current_user, request=request
+        db, membership, new_role=payload.role, actor=current_user, reach=reach, request=request
     )
     await db.commit()
     return await _changed_member_row(db, current_user, club, membership)
@@ -426,12 +426,19 @@ async def change_member_ministry(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> MemberRow | ManagedMemberRow:
-    """Which of the club's ministries a member belongs to. It gives no authority, so whoever
-    manages the club may set it, for anybody."""
+    """Which of the club's ministries a member belongs to: an act of the whole club, refused
+    before the row is looked up. Whose ministry, in `rbac.ministry_change_refusal`."""
     club, _ = await _club_for_manager(db, current_user, club_id)
-    membership = await membership_service.get_membership_of_club(db, club, membership_id)
+    reach = await require_club_wide(db, current_user, club)
+    membership = await membership_service.get_membership_of_club(db, club, membership_id, reach)
     await membership_service.change_ministry(
-        db, membership, club=club, slug=payload.ministry, actor=current_user, request=request
+        db,
+        membership,
+        club=club,
+        slug=payload.ministry,
+        actor=current_user,
+        reach=reach,
+        request=request,
     )
     await db.commit()
     return await _changed_member_row(db, current_user, club, membership)
@@ -460,7 +467,7 @@ async def remove_member(
     club, reach = await _club_for_manager(db, current_user, club_id)
     membership = await membership_service.get_membership_of_club(db, club, membership_id, reach)
     membership, member = await membership_service.remove_member(
-        db, membership, reason=payload.reason, actor=current_user, request=request
+        db, membership, reason=payload.reason, actor=current_user, reach=reach, request=request
     )
     await notifications.queue_membership_decision(
         db,
@@ -549,6 +556,7 @@ async def _decide(
         db,
         membership,
         actor=actor,
+        reach=reach,
         approve=approve,
         role=role,
         reason=reason,
@@ -641,7 +649,7 @@ async def approve_all_requests(
         if membership.role != STUDENT or membership.requested_post is not None:
             continue
         membership, member = await membership_service.decide_request(
-            db, membership, actor=current_user, approve=True, request=request
+            db, membership, actor=current_user, reach=reach, approve=True, request=request
         )
         await notifications.queue_membership_decision(
             db, background, membership=membership, member=member, club=club, approved=True
@@ -669,13 +677,14 @@ async def create_invitation(
 ):
     """The link the club shares. Its token comes back ONCE: it is never stored
     in the clear and no later read can show it again."""
-    club, _ = await _club_for_manager(db, current_user, club_id)
+    club, reach = await _club_for_manager(db, current_user, club_id)
     brand = await site_context.email_brand_for_club(db, club.id)
     origin = brand.origin if brand else None
     invitation, token = await invitation_service.create(
         db,
         club=club,
         actor=current_user,
+        reach=reach,
         role=payload.role,
         max_uses=payload.max_uses,
         expires_in_days=payload.expires_in_days,
@@ -750,14 +759,14 @@ async def revoke_invitation(
     db: AsyncSession = Depends(get_db),
 ):
     """Kill a link. Idempotent: a link that was already dead answers the same."""
-    club, _ = await _club_for_manager(db, current_user, club_id)
+    club, reach = await _club_for_manager(db, current_user, club_id)
     stmt = select(ClubInvitation).where(
         ClubInvitation.id == invitation_id, ClubInvitation.club_id == club.id
     )
     invitation = (await db.execute(stmt)).scalar_one_or_none()
     if invitation is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Invitación no encontrada en este club")
-    if not can_grant_club_role(current_user, invitation.role):
+    if not can_grant_club_role(current_user, invitation.role, reach):
         raise HTTPException(
             status.HTTP_403_FORBIDDEN, "No puedes revocar invitaciones de ese rol."
         )
@@ -779,21 +788,21 @@ async def renew_invitation(
 ):
     """Bloque H §4: a new multi-use link with the same rules (role, uses, unit, length,
     within the 90-day maximum); the old one is revoked. Its token comes back ONCE."""
-    club, _ = await _club_for_manager(db, current_user, club_id)
+    club, reach = await _club_for_manager(db, current_user, club_id)
     stmt = select(ClubInvitation).where(
         ClubInvitation.id == invitation_id, ClubInvitation.club_id == club.id
     )
     invitation = (await db.execute(stmt)).scalar_one_or_none()
     if invitation is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Invitación no encontrada en este club")
-    if not can_grant_club_role(current_user, invitation.role):
+    if not can_grant_club_role(current_user, invitation.role, reach):
         raise HTTPException(
             status.HTTP_403_FORBIDDEN, "No puedes renovar invitaciones de ese rol."
         )
     brand = await site_context.email_brand_for_club(db, club.id)
     origin = brand.origin if brand else None
     renewed, token = await invitation_service.renew(
-        db, invitation, club=club, actor=current_user, request=request
+        db, invitation, club=club, actor=current_user, reach=reach, request=request
     )
     await db.commit()
     return InvitationCreated(

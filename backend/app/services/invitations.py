@@ -24,6 +24,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import settings
 from app.models import ClubInvitation, Organization, User
 from app.rbac import can_grant_club_role
+from app.reach import Reach
 from app.security import (
     CLUB_SECRETARY,
     COUNSELOR,
@@ -105,6 +106,7 @@ async def create(
     *,
     club: Organization,
     actor: User,
+    reach: Reach,
     role: str,
     max_uses: int = 1,
     expires_in_days: int | None = None,
@@ -117,7 +119,7 @@ async def create(
         raise HTTPException(
             status.HTTP_403_FORBIDDEN, f"No se puede invitar con el rol {role} todavía."
         )
-    if not can_grant_club_role(actor, role):
+    if not can_grant_club_role(actor, role, reach):
         raise HTTPException(
             status.HTTP_403_FORBIDDEN, f"No puedes conceder el rol {role} en este club."
         )
@@ -285,6 +287,7 @@ async def renew(
     *,
     club: Organization,
     actor: User,
+    reach: Reach,
     request: Request | None = None,
 ) -> tuple[ClubInvitation, str]:
     """Bloque H §4: the club's multi-use link, again. A NEW link with the same rules (role,
@@ -300,6 +303,7 @@ async def renew(
         db,
         club=club,
         actor=actor,
+        reach=reach,
         role=invitation.role,
         max_uses=invitation.max_uses,
         expires_in_days=days,

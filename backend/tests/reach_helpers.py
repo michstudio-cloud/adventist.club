@@ -67,15 +67,15 @@ async def into_unit(person: dict, unit_id: str) -> None:
     )
 
 
-async def world(factory, label: str) -> dict:
-    """A club of two ministries with staff of adventurers and members of both.
+async def world(factory, label: str, parent: dict | None = None) -> dict:
+    """A club of two ministries (under `parent`) with staff of adventurers and members of both.
 
     `club`, `director` (no ministry); `dir_a`, `sec_a`, `ins_a`, `cou_a` (leads `ua`): staff of
     adventurers; `a1` (in `ua`) and `a2` of adventurers, `p1` (in `up`) of pathfinders, `n1`
     without ministry: STUDENT; `ua`, `up`, `u0`: units of adventurers, of pathfinders, without
     ministry; `x1`: a STUDENT of another club. People carry `membership_id`; units are ids.
     """
-    club = await club_with(factory, f"{label}-club", TWO)
+    club = await club_with(factory, f"{label}-club", TWO, parent)
     other = await club_with(factory, f"{label}-other", TWO)
     membership = await fetch_one(
         "SELECT id FROM club_memberships WHERE user_id = :u",

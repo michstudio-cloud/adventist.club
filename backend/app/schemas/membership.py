@@ -19,8 +19,8 @@ MembershipStatus = Literal[
     "PENDING_CONSENT", "PENDING_APPROVAL", "ACTIVE", "ENDED", "REJECTED", "CANCELLED"
 ]
 # Every role a membership can hold. Which of them the caller may actually grant
-# is decided in `rbac.can_grant_club_role`, never here: asking for
-# CLUB_DIRECTOR has to come back as a 403 that says the association appoints it.
+# is decided in `rbac.can_grant_club_role`, never here: whoever may not name a
+# direction gets a 403, not a 422.
 ClubRole = Literal["STUDENT", "COUNSELOR", "INSTRUCTOR", "CLUB_SECRETARY", "CLUB_DIRECTOR"]
 # What an adult says they come to serve as when asking to join. A hint for whoever approves:
 # no permission check reads it.

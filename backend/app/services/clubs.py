@@ -447,8 +447,22 @@ async def _appoint_director(
 ) -> None:
     """What approval leaves behind for a founder, reached in one step: an
     ACTIVE CLUB_DIRECTOR membership (the membership service is the only writer
-    of `organization_id` and the club role) and `club_approval` APPROVED, which
-    also starts the grace period of decision D4."""
+    of `organization_id` and the club role) and `stage_direction`. Somebody who is
+    already in this club changes in place. Always without a ministry (D6)."""
+    current = await membership_service.active_membership(db, director.id)
+    if current is not None and current.club_id == club.id:
+        await membership_service.lock_membership(db, current)
+        await membership_service.change_in_place(
+            db,
+            current,
+            member=director,
+            role=CLUB_DIRECTOR,
+            ministry=None,
+            actor=actor,
+            via=VIA_ADMIN,
+            request=request,
+        )
+        return
     membership = membership_service.stage_membership(
         db,
         user_id=director.id,
@@ -462,19 +476,8 @@ async def _appoint_director(
         db, membership, actor=actor, member=director, request=request,
         audit_action="MEMBERSHIP_APPROVE",
     )
-    now = utcnow()
-    director.club_approval = CLUB_APPROVED
-    director.club_approval_reason = None
-    director.club_approval_at = now
-    record_audit(
-        db,
-        action="CLUB_DIRECTOR_ASSIGN",
-        entity_type=placement.ORGANIZATION,
-        entity_id=club.id,
-        actor=actor,
-        details=f"{director.email} appointed director of CLUB {club.name}",
-        metadata={"via": VIA_ADMIN, "director_id": str(director.id), "membership_id": str(membership.id)},
-        request=request,
+    await membership_service.stage_direction(
+        db, director, membership, actor=actor, via=VIA_ADMIN, request=request
     )
 
 
