@@ -835,11 +835,40 @@ ROLE_LABELS = {
 }
 
 
+# `ministries.name` is in English.
+MINISTRY_NAMES = {
+    "pathfinders": "Conquistadores",
+    "adventurers": "Aventureros",
+    "master-guides": "Guías Mayores",
+    "youth": "Jóvenes",
+}
+
+
+def ministry_label(slug: str, name: str) -> str:
+    return MINISTRY_NAMES.get(slug, name)
+
+
+def _invited_as(role: str, ministry_name: str | None, post: str | None) -> str:
+    if role == "CLUB_DIRECTOR" and post == "DIRECTOR_JA":
+        return "director(a) JA, con todo el club a la vista"
+    if role == "CLUB_DIRECTOR" and ministry_name:
+        return f"director(a) de {ministry_name}"
+    return ROLE_LABELS.get(role, "miembro")
+
+
 def club_invitation_email_html(
-    club_name: str, role: str, link: str, inviter_name: str, *, brand: EmailBrand | None = None
+    club_name: str,
+    role: str,
+    link: str,
+    inviter_name: str,
+    *,
+    brand: EmailBrand | None = None,
+    ministry_name: str | None = None,
+    post: str | None = None,
 ) -> str:
+    """`ministry_name` and `post` say what a CLUB_DIRECTOR directs; other roles ignore them."""
     platform = _platform_name(brand)
-    role_label = ROLE_LABELS.get(role, "miembro")
+    role_label = _invited_as(role, ministry_name, post)
     inviter = escape(inviter_name)
     club = escape(club_name)
     body = (
@@ -1575,13 +1604,22 @@ async def send_recovery_code_used_email(to: str, name: str) -> bool:
 
 
 async def send_club_invitation_email(
-    to: str, club_name: str, role: str, link: str, inviter_name: str, brand: EmailBrand | None = None
+    to: str,
+    club_name: str,
+    role: str,
+    link: str,
+    inviter_name: str,
+    brand: EmailBrand | None = None,
+    ministry_name: str | None = None,
+    post: str | None = None,
 ) -> bool:
     return await _send_as(
         brand,
         to,
         f"Te invitaron a {club_name} - Adventist.Club",
-        club_invitation_email_html(club_name, role, link, inviter_name, brand=brand),
+        club_invitation_email_html(
+            club_name, role, link, inviter_name, brand=brand, ministry_name=ministry_name, post=post
+        ),
     )
 
 

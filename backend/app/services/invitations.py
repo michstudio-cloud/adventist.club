@@ -252,6 +252,33 @@ async def claim(db: AsyncSession, invitation: ClubInvitation) -> bool:
     return (await db.execute(stmt)).scalars().first() is not None
 
 
+async def _still_names_directions(
+    db: AsyncSession, inviter: User | None, club: Organization
+) -> bool:
+    """May whoever made a direction link make it today?"""
+    return (
+        inviter is not None
+        and inviter.status == "ACTIVE"
+        and await can_manage_members(db, inviter, club)
+        and can_grant_club_role(inviter, CLUB_DIRECTOR, await reach_of(db, inviter, club))
+    )
+
+
+async def _inviter_of(db: AsyncSession, invitation: ClubInvitation) -> User | None:
+    return await db.get(User, invitation.created_by_id) if invitation.created_by_id else None
+
+
+async def require_makers_authority(
+    db: AsyncSession, invitation: ClubInvitation, club: Organization
+) -> None:
+    """A direction link lasts as long as its maker names directions; after that it is one more
+    link that does not work, and its holder is not told why. The other roles do not ask."""
+    if invitation.role == CLUB_DIRECTOR and not await _still_names_directions(
+        db, await _inviter_of(db, invitation), club
+    ):
+        raise invalid_invitation()
+
+
 async def _may_change_in_place(
     db: AsyncSession,
     invitation: ClubInvitation,
@@ -319,13 +346,14 @@ async def accept(
     else:
         current = None
     # Read after the wait: whoever invited may have changed meanwhile.
-    inviter = await db.get(User, invitation.created_by_id) if invitation.created_by_id else None
+    inviter = await _inviter_of(db, invitation)
     if current is not None:
         if not await _may_change_in_place(
             db, invitation, club=club, current=current, member=member, inviter=inviter
         ):
             raise membership_service.already_a_member()
     else:
+        await require_makers_authority(db, invitation, club)
         await membership_service.check_can_join(
             db, member, club, confirm_transfer=confirm_transfer
         )
@@ -344,8 +372,6 @@ async def accept(
         raise invalid_invitation()
 
     consent_token = None
-    # Whoever names is the one who invited (whose account may be gone).
-    namer = inviter or member
     if current is not None:
         membership = await _accept_in_place(
             db, invitation, current=current, member=member, inviter=inviter, request=request
@@ -365,17 +391,18 @@ async def accept(
             ministry_id=invitation.ministry_id,
         )
         if invitation.role == CLUB_DIRECTOR:
+            # Named by whoever invited them: `require_makers_authority` found them.
             await membership_service.stage_direction(
                 db,
                 member,
                 membership,
-                actor=namer,
+                actor=inviter,
                 via=membership_service.VIA_INVITATION,
                 request=request,
             )
     if invitation.post == DIRECTOR_JA:
         await officers.ensure_open(
-            db, club=club, membership=membership, title=DIRECTOR_JA, actor=namer, request=request
+            db, club=club, membership=membership, title=DIRECTOR_JA, actor=inviter, request=request
         )
     return membership, club, consent_token
 

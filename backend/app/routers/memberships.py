@@ -114,6 +114,7 @@ async def preview_invitation(
     club = await db.get(Organization, invitation.club_id)
     if club is None or club.status != "active":
         raise invitation_service.invalid_invitation()
+    await invitation_service.require_makers_authority(db, invitation, club)
     refs = await ministry_service.refs_by_id(db, [invitation.ministry_id])
     return InvitationPreview(
         club=as_club_ref(club),

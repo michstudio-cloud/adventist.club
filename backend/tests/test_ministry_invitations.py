@@ -7,11 +7,11 @@ import pytest
 
 from app.db import SessionLocal
 from app.models import User
+from app.services import email as email_service
 from app.services import memberships as membership_service
 from tests.conftest import DEFAULT_PASSWORD, fetch_all, fetch_one, module_factory, requires_db
 from tests.join_helpers import club_with, execute, verified
 from tests.reach_helpers import staff, world
-from tests.test_invitations import mails  # noqa: F401 (fixture)
 
 factory = module_factory("ministryinvitations")
 
@@ -29,11 +29,25 @@ NAMED_AND_SINGLE = (
     "Las invitaciones al personal del club son de un solo uso y necesitan el correo de la persona."
 )
 CANNOT_INVITE_DIRECTOR = "No puedes conceder el rol CLUB_DIRECTOR en este club."
+INVALID = "Invitación no válida o vencida"
 ALREADY_MEMBER = "Ya eres miembro de este club."
 MINOR_ROLE = membership_service.MINOR_ROLE_DETAIL
 NOT_OF_THIS_CLUB = "Esa unidad no es de este club o ya está archivada."
 TOO_MANY = "El club ya tiene 20 invitaciones vigentes; revoca alguna antes de crear otra."
 JA = {"role": "CLUB_DIRECTOR", "post": "DIRECTOR_JA"}
+
+
+@pytest.fixture
+def mails(monkeypatch):
+    """The invitation mails: whom to, and what they say besides the club and the role."""
+    sent = []
+
+    async def invitation(to, club_name, role, link, inviter_name, **extra):
+        sent.append({"to": to, "role": role, **extra})
+        return True
+
+    monkeypatch.setattr(email_service, "send_club_invitation_email", invitation)
+    return sent
 
 
 async def _call(client, club: dict, actor: dict, method: str, tail: str = "", body=None):
@@ -408,6 +422,107 @@ async def test_registering_with_a_direction_link(client, factory):
             "SELECT count(*) AS n FROM users WHERE email = :e", e=factory.email(label)
         )
         assert left["n"] == 0
+
+
+async def test_a_direction_link_dies_with_its_makers_authority(client, factory):
+    w = await _full(factory, "maker")
+    club, admin = w["club"], w["admin"]
+    kinds = {"ministry": {"ministry": "adventurers"}, "ja": {"post": "DIRECTOR_JA"}}
+
+    master = await factory.user("maker-master", "MASTER_GC")
+
+    async def patch_user(person, **changes):
+        _ok(await client.patch(
+            f"/api/v1/users/{person['id']}", json=changes, headers=master["headers"]
+        ))
+
+    async def lowered(maker):
+        await execute(  # what the administration asks of an instructor
+            "UPDATE users SET child_protection_completed = true WHERE id = :id",
+            id=uuid.UUID(maker["id"]),
+        )
+        await patch_user(maker, role="INSTRUCTOR")
+
+    async def narrowed(maker):
+        _ok(await client.patch(
+            f"/api/v1/clubs/{club['id']}/members/{maker['membership_id']}/ministry",
+            json={"ministry": "adventurers"},
+            headers=admin["headers"],
+        ))
+
+    async def removed(maker):
+        await patch_user(maker, organization_id=None)
+
+    async def suspended(maker):
+        await execute(
+            "UPDATE users SET status = 'SUSPENDED' WHERE id = :id", id=uuid.UUID(maker["id"])
+        )
+
+    async def forgotten(maker):
+        await execute(
+            "UPDATE club_invitations SET created_by_id = NULL WHERE created_by_id = :id",
+            id=uuid.UUID(maker["id"]),
+        )
+
+    async def nothing(maker):
+        pass
+
+    for relieve in (lowered, narrowed, removed, suspended, forgotten, nothing):
+        label = f"maker-{relieve.__name__}"
+        maker = await staff(factory, label, club, "CLUB_DIRECTOR")
+        links = []
+        for kind, body in kinds.items():
+            guest = await verified(factory, f"{label}-{kind}")
+            newcomer = factory.email(f"{label}-{kind}-new")
+            for email in (guest["email"], newcomer):
+                invited = await _invite(
+                    client, club, maker, role="CLUB_DIRECTOR", email=email, **body
+                )
+                links.append((invited, guest if email == guest["email"] else None, email))
+        counselor = await verified(factory, f"{label}-counselor")
+        of_counselor = await _invite(
+            client, club, maker, role="COUNSELOR", email=counselor["email"]
+        )
+        await relieve(maker)
+
+        alive = relieve is nothing
+        for invited, guest, email in links:
+            seen = await client.post(PREVIEW, json={"token": invited["token"]})
+            if guest is not None:
+                answer, expected = await _accept(client, guest, invited), 200 if alive else 404
+            else:
+                expected = 201 if alive else 400
+                answer = await client.post(REGISTER, json={
+                    "email": email, "password": DEFAULT_PASSWORD,
+                    "name": factory.name("newcomer"), "invitation_token": invited["token"],
+                })
+            if alive:
+                assert (seen.status_code, answer.status_code) == (200, expected), answer.text
+                assert await _uses(invited) == 1
+                continue
+            _refused(seen, 404, INVALID)
+            _refused(answer, expected, INVALID)
+            assert await _uses(invited) == 0
+            accounts = await fetch_one("SELECT count(*) AS n FROM users WHERE email = :e", e=email)
+            assert accounts["n"] == (0 if guest is None else 1)
+        # Only a direction link asks for its maker's authority: the other staff links live on
+        # until they are revoked or expire, as they always did.
+        assert _ok(await _accept(client, counselor, of_counselor))["role"] == "COUNSELOR"
+
+
+async def test_the_mail_names_the_direction(client, factory, mails):
+    w = await world(factory, "mailed")
+    email = factory.email("mailed-guest")
+    for body in (
+        {"role": "CLUB_DIRECTOR", "ministry": "adventurers"}, JA,
+        {"role": "COUNSELOR", "ministry": "adventurers"},
+    ):
+        await _invite(client, w["club"], w["director"], **body, email=email)
+    assert mails == [
+        {"to": email, "role": "CLUB_DIRECTOR", "ministry_name": "Aventureros", "post": None},
+        {"to": email, "role": "CLUB_DIRECTOR", "ministry_name": None, "post": "DIRECTOR_JA"},
+        {"to": email, "role": "COUNSELOR"},
+    ]
 
 
 # ----------------------------------------------------------------------------

@@ -61,7 +61,7 @@ from app.schemas.unit import (
     UnitOut,
     UnitUpdate,
 )
-from app.security import STUDENT, utcnow
+from app.security import CLUB_DIRECTOR, STUDENT, utcnow
 from app.services import attendance as attendance_service
 from app.services import club_logo
 from app.services import email as email_service
@@ -741,8 +741,17 @@ async def create_invitation(
             entity_id=invitation.id,
         )
     await db.commit()
+    out = (await _invitations_out(db, [invitation]))[0]
 
     if log is not None:
+        # What a direction directs, so the mail can say it. Other invitations: as always.
+        direction = {}
+        if out.role == CLUB_DIRECTOR:
+            ref = out.ministry
+            direction = {
+                "ministry_name": email_service.ministry_label(ref.slug, ref.name) if ref else None,
+                "post": out.post,
+            }
         # After the commit, and never able to fail the request (pattern of org.py).
         background.add_task(
             notifications.send_and_record,
@@ -754,9 +763,10 @@ async def create_invitation(
             invitation_service.join_url(token, origin),
             current_user.name,
             **site_context.brand_kwargs(brand),
+            **direction,
         )
     return InvitationCreated(
-        invitation=(await _invitations_out(db, [invitation]))[0],
+        invitation=out,
         token=token,
         url=invitation_service.join_url(token, origin),
         whatsapp_url=invitation_service.whatsapp_url(club.name, token, origin),

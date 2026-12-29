@@ -138,6 +138,20 @@ def test_links_that_are_not_http_never_reach_the_mail():
     assert f'href="{settings.frontend_url}"' in html
 
 
+def test_a_direction_invitation_says_what_it_directs():
+    def html(role, **kind):
+        return mail.club_invitation_email_html("Orión", role, LINK, "Luis", **kind)
+
+    of_ministry = html("CLUB_DIRECTOR", ministry_name="Aventureros <b>")
+    assert "como director(a) de Aventureros &lt;b&gt;." in of_ministry
+    assert "Aventureros <b>" not in of_ministry
+    of_ja = html("CLUB_DIRECTOR", post="DIRECTOR_JA")
+    assert "como director(a) JA, con todo el club a la vista." in of_ja
+    # Every other invitation reads as it always did.
+    assert "como consejero(a) de unidad." in html("COUNSELOR")
+    assert html("COUNSELOR", ministry_name="Aventureros") == html("COUNSELOR")
+
+
 def test_welcome_copy_follows_the_product():
     instructor = mail.welcome_email_html("Luis", "INSTRUCTOR")
     assert "crear cursos a partir de las especialidades oficiales" in instructor
