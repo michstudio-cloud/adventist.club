@@ -562,13 +562,17 @@ sirve la app del miembro y la superficie `admin` sirve el panel del personal (la
 | 409 `club_site_surface_taken` | Ya hay otro activo de esa superficie (se detecta al activar) |
 | 409 `club_site_primary_in_use` | Cambiar, desactivar o borrar el principal con algún espacio activo: primero se desactivan ellos |
 
-- `GET /sites/resolve` añade `surface`, `surfaces` (`door`, y `admin`/`dash` sólo si están activos) y `session_domain`:
+- `GET /sites/resolve` añade `surface`, `surfaces` (siempre con `door`, `admin` y `dash`; `admin` y `dash` van en
+  `null` si no están activos) y `session_domain`:
   el dominio principal mientras haya algún espacio activo y el principal sea `custom`; si no, `null`. Sale del registro
   del club, nunca de la petición. Un espacio activo es canónico (`is_canonical: true`), y la vista previa por `slug` es
   siempre `door` sin espacios. Como la puerta, sólo resuelve con la marca publicada y el club activo o pendiente.
 - `X-Site-Host` con un espacio activo cuenta como sitio de su club; los correos siguen llevando al dominio principal.
 
 **Dar a un club sus dos espacios** (en este orden, con la web que los entiende ya publicada)
+
+Antes hacen falta dos cosas: el dominio propio del club (`custom`) ya activo como principal, sin el cual no se puede
+crear un espacio, y la marca publicada, sin la cual los espacios no resuelven.
 
 1. Añadir `admin.club.example` y `dash.club.example` al proyecto web en el alojamiento (Vercel) y en el DNS del club.
 2. Crear los dos sitios con su superficie: `POST /clubs/{id}/sites` con `{"host": "admin.club.example", "surface":
@@ -580,18 +584,23 @@ todo como antes.
 
 **Condición para dárselos a un club.** La sesión de las cuentas de ese club llega a **todos** los subdominios de su
 dominio: el club no puede apuntar ninguno a un tercero (tienda, formularios, correo web ajeno…), porque ese tercero
-recibiría las sesiones.
+recibiría las sesiones. Y desactivar los espacios no las retira al momento: las cookies ya entregadas con el dominio del
+club siguen llegando a sus subdominios hasta que la puerta las reescriba, y según el diseño cada persona puede tener que
+entrar una vez más.
 
 **Lecturas del tutor y marca**
 
-- `GET /users/{user_id}/attendance?club_id=&days=` (`days` 90 por omisión, máximo 365): reuniones ya pasadas de ese club
-  en las que la persona estaba en la lista, con totales y `pct`. Un club sin listas suyas da una historia vacía.
+- `GET /users/{user_id}/attendance?club_id=&days=` (`days` 90 por omisión, máximo 365): reuniones de ese club
+  hasta hoy (las de hoy incluidas) en las que la persona estaba en la lista, con totales y `pct`. Un club sin listas
+  suyas da una historia vacía.
 - `GET /users/{user_id}/xp`: total, nivel, por origen y barra de conducta, sin la lista de premios.
-- A las dos entra quien pasa `can_view_portfolio`, sin cambios: la propia persona, `MASTER_GC` y la jerarquía que la
-  alcanza, el personal en regla de su club, quien revisa sus especialidades de modalidad club y su tutor **aprobado**
-  mientras sea menor. A cualquier otro, 404 `user_not_found`, igual que si la cuenta no existiera.
+- A las dos entra quien pasa `can_view_portfolio`, sin cambios: la propia persona; `MASTER_GC` y la administración cuyo
+  ámbito la alcanza; el director y los instructores en regla de su club (no la secretaría ni los consejeros), que además
+  son quienes revisan sus especialidades de modalidad club; y su tutor **aprobado** mientras cuente como menor. A
+  cualquier otro, 404 `user_not_found`, igual que si la cuenta no existiera.
 - `GET /users/guardianships/my-children`: un vínculo sin aprobar, o sobre quien ya no es menor, trae sólo el vínculo
-  (`child_name` y los demás datos en `null`, sin autorizaciones pendientes). En los aprobados, el club y el estado salen
+  (`child_name` y los demás datos del menor en `null`, salvo `guardian_allows_avatar`, que va en `false`, y
+  `pending_consents`, en `[]`). En los aprobados, el club y el estado salen
   también de una membresía pendiente, y se añaden `unit`, `counselor` y `ministry`.
 - `PATCH /clubs/{id}/brand`: el director cambia la marca, pero si envía `slug` o `published` (aunque sea el valor
   actual) recibe 403 `club_brand_field_forbidden` y no se cambia nada.
@@ -602,7 +611,8 @@ recibiría las sesiones.
    `club_sites.surface`), después de la 038 y **antes** de fusionar, a mano y en una transacción con
    `SET LOCAL lock_timeout = '5s'`. Con el código nuevo sobre una base sin la 039 falla toda lectura de dominios,
    `/sites/resolve` incluido.
-2. Fusionar y desplegar la API. La web anterior ignora los campos nuevos.
+2. Fusionar y desplegar la API. La web anterior ignora los campos nuevos, pero ya recibe `child_name: null` en los
+   vínculos sin aprobar o sobre quien no es menor: hasta el paso 3 no es un fallo.
 3. Desplegar la app web. Sin filas `admin` o `dash` activas, ningún club cambia de direcciones.
 4. Sólo entonces, la lista de arriba, club por club.
 
@@ -621,6 +631,9 @@ como un dominio más del club. Para evitarlo, borrarlas.
       existe, así que sigue revelando que la cuenta existe. Las dos lecturas nuevas no.
 - [ ] La asistencia se lee por persona, no por club: quien puede ver a la persona lee su historia en cualquier club en
       cuya lista haya estado.
+- [ ] De entre el personal del club, en las dos lecturas nuevas la asistencia y los puntos de un miembro sólo los leen el
+      director y los instructores; la secretaría y los consejeros no, aunque el diseño los cuenta como personal del
+      espacio `admin`.
 - [ ] El API no tiene un cierre de sesión que revoque el refresh token; la app web sólo puede borrar sus cookies.
 
 ## Pendiente — backend
