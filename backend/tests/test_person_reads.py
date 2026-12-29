@@ -277,6 +277,53 @@ async def test_a_director_reads_only_their_own_club(client, factory, world):
     assert refused.content == unknown.content
 
 
+async def _linked_director(factory, member: dict, current: dict, consent: str) -> dict:
+    """The director of `current` declared as guardian of `member`, in the given state."""
+    director = current["director"]
+    await execute(
+        "INSERT INTO guardianships (id, guardian_id, child_id, relationship, consent_status)"
+        " VALUES (gen_random_uuid(), :g, :c, 'PARENT', :consent)",
+        g=uuid.UUID(director["id"]),
+        c=uuid.UUID(member["id"]),
+        consent=consent,
+    )
+    return director
+
+
+async def test_a_director_with_a_pending_link_reads_only_their_own_club(client, factory, world):
+    former, current = world["club"], world["other_club"]
+    member = await _moved(factory, "pending-link", former, current)
+    director = await _linked_director(factory, member, current, "PENDING")
+
+    own = await _attendance(client, member["id"], director, current)
+    assert _meeting_ids(own) == [member["current_meeting"]]
+
+    refused = await _attendance(client, member["id"], director, former)
+    assert refused.status_code == 404, refused.text
+    assert refused.json() == {"detail": "user_not_found"}
+
+
+async def test_a_director_who_was_the_guardian_of_someone_grown_reads_only_their_own_club(
+    client, factory, world
+):
+    former, current = world["club"], world["other_club"]
+    member = await _moved(factory, "grown-link", former, current)
+    director = await _linked_director(factory, member, current, "APPROVED")
+    # The flag goes too, as in `test_an_adult_child_is_closed`.
+    await execute(
+        "UPDATE users SET birth_date = :born, is_minor = false WHERE id = :id",
+        born=TODAY - timedelta(days=18 * 365 + 10),
+        id=uuid.UUID(member["id"]),
+    )
+
+    own = await _attendance(client, member["id"], director, current)
+    assert _meeting_ids(own) == [member["current_meeting"]]
+
+    refused = await _attendance(client, member["id"], director, former)
+    assert refused.status_code == 404, refused.text
+    assert refused.json() == {"detail": "user_not_found"}
+
+
 async def test_the_person_and_the_guardian_read_any_club(client, factory, world):
     former, current = world["club"], world["other_club"]
     member = await _moved(factory, "any-club", former, current)
