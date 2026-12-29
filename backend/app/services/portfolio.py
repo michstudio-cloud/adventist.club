@@ -18,7 +18,7 @@ import uuid
 from datetime import timedelta
 
 from fastapi import HTTPException, Request, status
-from sqlalchemy import func, or_, select, text, update
+from sqlalchemy import and_, func, or_, select, text, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -52,6 +52,7 @@ from app.rbac import (
     is_master,
     member_club,
 )
+from app.reach import reach_of
 from app.schemas.portfolio import (
     CertificateIssue,
     CertificateOut,
@@ -933,22 +934,24 @@ async def _reviewer_scope(db: AsyncSession, actor: User) -> list | None:
     """Whose work `actor` sees in the queue. None = everyone (MASTER_GC).
 
     Two ways in, and a verified instructor attached to a club has both: the members of the
-    club they staff (Bloque A) and the enrollments of the courses they teach (Bloque B).
+    club they staff (Bloque A), those of their ministry when they have one, and the
+    enrollments of the courses they teach (Bloque B).
     """
     if is_master(actor):
         return None
-    reach = []
+    arms = []
     club = await member_club(db, actor) if club_staff_in_good_standing(actor) else None
     if club is not None:
-        reach.append(User.organization_id == club.id)
+        reach = await reach_of(db, actor, club)
+        arms.append(and_(User.organization_id == club.id, reach.where_person(User.id)))
     course_ids = await _taught_course_ids(db, actor)
     if course_ids:
-        reach.append(HonorEnrollment.course_id.in_(course_ids))
-    if not reach:
+        arms.append(HonorEnrollment.course_id.in_(course_ids))
+    if not arms:
         raise HTTPException(
             status.HTTP_403_FORBIDDEN, "Solo los revisores de un club aprobado tienen cola de revisión"
         )
-    return [or_(*reach)] if len(reach) > 1 else reach
+    return [or_(*arms)] if len(arms) > 1 else arms
 
 
 async def _taught_course_ids(db: AsyncSession, actor: User) -> list[uuid.UUID]:

@@ -330,6 +330,14 @@ async def can_appoint_counselor(db: AsyncSession, actor: User, club: Organizatio
     return is_admin_role(actor) or actor.role == CLUB_DIRECTOR
 
 
+async def _covers_member(db: AsyncSession, actor: User, member: User) -> bool:
+    """Staff with a ministry act on the people of that ministry only (`app.reach`). It narrows
+    a club-staff branch AFTER that branch's own check: alone it allows strangers."""
+    from app.reach import covers_member  # that module imports this one
+
+    return await covers_member(db, actor, member)
+
+
 async def can_view_user(db: AsyncSession, actor: User, target: User) -> bool:
     if actor.id == target.id or is_master(actor):
         return True
@@ -340,6 +348,10 @@ async def can_view_user(db: AsyncSession, actor: User, target: User) -> bool:
         # letter reads nothing of a minor — not even the user record, which
         # carries an e-mail and a birth date.
         return False
+    if actor.role in CLUB_REVIEW_ROLES:
+        return await org_in_user_scope(
+            db, actor, target.organization_id
+        ) and await _covers_member(db, actor, target)
     if actor.role in MEMBER_VIEW_ROLES:
         return await org_in_user_scope(db, actor, target.organization_id)
     return False
@@ -401,7 +413,9 @@ async def _has_club_jurisdiction(
         return False
     # E7: staff without a church letter in force never rule on a MINOR. They
     # keep every other power, including ruling on the enrollments of adults.
-    return member is None or not is_minor_user(member) or may_handle_minors(actor)
+    if is_minor_user(member) and not may_handle_minors(actor):
+        return False
+    return await _covers_member(db, actor, member)
 
 
 async def can_review(db: AsyncSession, actor: User, enrollment: HonorEnrollment) -> bool:
@@ -444,6 +458,7 @@ async def can_view_portfolio(db: AsyncSession, actor: User, target: User) -> boo
             club_staff_in_good_standing(actor)
             and target_club is not None
             and target_club.id == actor.organization_id
+            and await _covers_member(db, actor, target)
         )
         if own_or_admin or staff_of_target_club:
             return True
@@ -693,7 +708,9 @@ async def can_approve_activity(
     if club is None or club.id != actor.organization_id:
         return False
     # E7: staff without a church letter in force never decide about a MINOR.
-    return not is_minor_user(member) or may_handle_minors(actor)
+    if is_minor_user(member) and not may_handle_minors(actor):
+        return False
+    return await _covers_member(db, actor, member)
 
 
 # ----------------------------------------------------------------------------
@@ -730,8 +747,9 @@ async def profile_access(
     """-> (may see the profile, may see the private figures: the XP number and the
     conduct bar).
 
-    Always: the person, their approved guardians, the staff of their club and the
-    hierarchy above them — and those, the figures too (a guardian, of a minor only).
+    Always: the person, their approved guardians, the staff of their club (staff with a
+    ministry, for that ministry only) and the hierarchy above them — and those, the figures
+    too (a guardian, of a minor only).
     Then, for an ADULT only: everybody when `public`, the members of the same club when
     `club`, without the figures. Anybody else gets a 404 from the caller, never a 403.
     """
@@ -745,6 +763,7 @@ async def profile_access(
             and viewer.organization_id == target_club.id
             and club_staff_in_good_standing(viewer, PROFILE_STAFF_ROLES)
             and (not is_minor or may_handle_minors(viewer))
+            and await _covers_member(db, viewer, target)
         )
         hierarchy = is_master(viewer) or (
             viewer.role in ADMIN_ROLES
@@ -783,13 +802,15 @@ async def can_award_xp(
     if is_minor_user(member) and not may_handle_minors(actor):
         return False
     if actor.role in XP_AWARD_ROLES:
-        return True
+        return await _covers_member(db, actor, member)
     # Who leads the unit is `club_units.counselor_id`, whatever their role: an INSTRUCTOR
     # may lead one too (units.COUNSELOR_ROLES).
     from app.services.units import COUNSELOR_ROLES, counselor_unit_ids
 
     if actor.role in COUNSELOR_ROLES and membership.unit_id is not None:
-        return membership.unit_id in await counselor_unit_ids(db, club.id, actor.id)
+        return membership.unit_id in await counselor_unit_ids(
+            db, club.id, actor.id
+        ) and await _covers_member(db, actor, member)
     return False
 
 
@@ -900,7 +921,9 @@ async def can_bulk_sign(
         return True
     if member_unit_id is None or member_unit_id not in led_units:
         return False
-    return not is_minor_user(member) or may_handle_minors(actor)
+    if is_minor_user(member) and not may_handle_minors(actor):
+        return False
+    return await _covers_member(db, actor, member)
 
 
 def can_invest_in_club(actor: User, club: Organization) -> bool:

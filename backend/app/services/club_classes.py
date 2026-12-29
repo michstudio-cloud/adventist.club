@@ -10,7 +10,7 @@ Nothing here is a second engine. Every act is block A's, applied to many members
 Who may do what is decided in app/rbac.py (`can_enroll_member`, `can_bulk_sign`,
 `can_invest_in_club`); what a reader of the club sees follows the roster
 (`attendance.reading_scope`: a counselor reads their units, staff without a church letter
-do not see minors).
+do not see minors, staff with a ministry work with its members and its classes).
 
 Where the club's ministries come from (rule 3 of ESTADO.md: never a hidden default): the
 bridge `organization_ministries` (022_club_ministries.sql; the principal is the column
@@ -56,6 +56,7 @@ from app.rbac import (
     profile_is_minor,
     visible_avatar,
 )
+from app.reach import reach_of
 from app.schemas.club_classes import (
     AvailableClass,
     BlockSignIn,
@@ -156,8 +157,7 @@ async def list_classes(db: AsyncSession, actor: User, club: Organization) -> Clu
             .join(User, User.id == HonorEnrollment.user_id)
             .where(HonorEnrollment.program_id.is_not(None), HonorEnrollment.status != WITHDRAWN)
         )
-        if units is not None:
-            stmt = stmt.where(ClubMembership.unit_id.in_(units))
+        stmt = attendance.narrowed(stmt, reading)
         for program_id, enrollment_status, birth_date, declared_minor in (await db.execute(stmt)).all():
             if hide_minors and is_minor(birth_date, declared_minor):
                 continue
@@ -172,6 +172,8 @@ async def list_classes(db: AsyncSession, actor: User, club: Organization) -> Clu
     if counts:
         # A class the club follows stays listed even once archived: its members are mid-way.
         offered = offered | Program.id.in_(list(counts))
+    # Staff with a ministry: only its classes, those its members follow included.
+    offered = and_(offered, reading.reach.where(Program.ministry_id))
     rows = (
         await db.execute(
             select(Program).where(offered).order_by(Program.sort_order, Program.name, Program.id)
@@ -228,7 +230,7 @@ async def enroll(
 ) -> ClassEnrollOut:
     """Enrol each ACTIVE member not already enrolled. Idempotent: running it twice only
     reports `already_enrolled`. Without `membership_ids` nor `unit_id`: every active
-    STUDENT of the club (for a counselor, of their units)."""
+    STUDENT of the club (for a counselor, of their units; for staff with a ministry, of it)."""
     program = await db.get(Program, program_id)
     if program is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, PROGRAM_NOT_FOUND)
@@ -236,8 +238,10 @@ async def enroll(
     led = [] if manages else await led_unit_ids(db, actor, club)
     if not manages and not led:
         raise HTTPException(status.HTTP_403_FORBIDDEN, ENROLL_FORBIDDEN)
+    reach = await reach_of(db, actor, club)
     if payload.unit_id is not None:
-        await unit_service.get_unit(db, club, payload.unit_id)   # 404 for another club's unit
+        # 404 for another club's unit, and for one out of reach
+        await unit_service.get_unit(db, club, payload.unit_id, reach=reach)
         if not await can_enroll_member(db, actor, club, payload.unit_id):
             raise HTTPException(status.HTTP_403_FORBIDDEN, UNIT_FORBIDDEN)
     if program.status != PUBLISHED:
@@ -245,12 +249,14 @@ async def enroll(
     declared, ministries = await _club_ministry(db, club)
     if declared and program.ministry_id not in {row.id for row in ministries}:
         raise HTTPException(status.HTTP_409_CONFLICT, PROGRAM_OTHER_MINISTRY)
+    if not reach.covers(program.ministry_id):
+        raise HTTPException(status.HTTP_409_CONFLICT, PROGRAM_OTHER_MINISTRY)
     # Resolved ONCE: every member gets the same requirement list, in the program's source
     # language (a leader enrols the club; nobody chose a language for each child).
     source = await curriculum.resolve(db, None, program.id, None)
 
     base = select(ClubMembership, User).join(User, User.id == ClubMembership.user_id).where(
-        ClubMembership.club_id == club.id
+        ClubMembership.club_id == club.id, reach.where(ClubMembership.ministry_id)
     )
     if payload.membership_ids:
         wanted = list(dict.fromkeys(payload.membership_ids))
@@ -339,13 +345,14 @@ async def matrix(
     """Members (within the reader's reach) × requirements. A fixed number of queries,
     whatever the members: reach, program with its requirements, members, progress."""
     reading = await attendance.reading_scope(db, actor, club)
-    units, hide_minors = reading.units, reading.hide_minors
     if unit_id is not None:
-        if units is not None and unit_id not in units:
+        if reading.units is not None and unit_id not in reading.units:
             raise HTTPException(status.HTTP_403_FORBIDDEN, UNIT_FORBIDDEN)
-        if units is None:
-            await unit_service.get_unit(db, club, unit_id)
-        units = [unit_id]
+        # A counselor's own unit needs no lookup, unless their ministry may leave it out.
+        if reading.units is None or not reading.reach.club_wide:
+            await unit_service.get_unit(db, club, unit_id, reach=reading.reach)
+        reading = reading._replace(units=[unit_id])
+    units, hide_minors = reading.units, reading.hide_minors
 
     sections: dict[uuid.UUID, MatrixSection] = {}
     requirement_rows = (
@@ -387,8 +394,7 @@ async def matrix(
             .where(ClubMembership.club_id == club.id, ClubMembership.status == ACTIVE)
             .order_by(User.name, User.id)
         )
-        if units is not None:
-            stmt = stmt.where(ClubMembership.unit_id.in_(units))
+        stmt = attendance.narrowed(stmt, reading)
         members = [
             row for row in (await db.execute(stmt)).all()
             if not (hide_minors and is_minor_user(row[1]))
@@ -500,6 +506,7 @@ async def block_sign(
     entries = list(dict.fromkeys((e.enrollment_id, e.requirement_id) for e in payload.entries))
     enrollment_ids = sorted({enrollment_id for enrollment_id, _ in entries})
     requirement_ids = list({requirement_id for _, requirement_id in entries})
+    reach = await reach_of(db, actor, club)
     # Locked in a stable order: serializes this with a verdict or a certificate on the same card.
     found = {
         enrollment.id: (enrollment, unit_id, member)
@@ -508,7 +515,11 @@ async def block_sign(
                 select(HonorEnrollment, ClubMembership.unit_id, User)
                 .join(ClubMembership, _live_in_club(club))
                 .join(User, User.id == HonorEnrollment.user_id)
-                .where(HonorEnrollment.id.in_(enrollment_ids), HonorEnrollment.program_id == program.id)
+                .where(
+                    HonorEnrollment.id.in_(enrollment_ids),
+                    HonorEnrollment.program_id == program.id,
+                    reach.where(ClubMembership.ministry_id),
+                )
                 .order_by(HonorEnrollment.id)
                 .with_for_update(of=HonorEnrollment)
             )
@@ -530,7 +541,7 @@ async def block_sign(
 
     now = utcnow()
     bulk_id = str(uuid.uuid4())
-    reach: dict[uuid.UUID, bool] = {}
+    may_sign: dict[uuid.UUID, bool] = {}
     signed: list[tuple[RequirementProgress, HonorEnrollment, str]] = []
     touched: dict[uuid.UUID, HonorEnrollment] = {}
     skipped: list[SkippedCell] = []
@@ -542,9 +553,9 @@ async def block_sign(
             reason = "not_found"
         else:
             enrollment, unit_id, member = row
-            if enrollment_id not in reach:
-                reach[enrollment_id] = await can_bulk_sign(db, actor, enrollment, member, unit_id, led)
-            if not reach[enrollment_id]:
+            if enrollment_id not in may_sign:
+                may_sign[enrollment_id] = await can_bulk_sign(db, actor, enrollment, member, unit_id, led)
+            if not may_sign[enrollment_id]:
                 reason = "own_enrollment" if enrollment.user_id == actor.id else "out_of_reach"
             elif enrollment.status in portfolio.FROZEN:
                 reason = "closed"
@@ -612,6 +623,7 @@ async def invest(
         raise HTTPException(status.HTTP_409_CONFLICT, PROGRAM_BY_ASSOCIATION)
 
     wanted = list(dict.fromkeys(payload.enrollment_ids))
+    reach = await reach_of(db, actor, club)
     rows = (
         await db.execute(
             select(HonorEnrollment)
@@ -620,6 +632,7 @@ async def invest(
                 HonorEnrollment.id.in_(wanted),
                 HonorEnrollment.program_id == program.id,
                 HonorEnrollment.status != WITHDRAWN,
+                reach.where(ClubMembership.ministry_id),
             )
         )
     ).scalars().all()
