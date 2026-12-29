@@ -437,12 +437,17 @@ segura con el código anterior ya desplegado y sin filas `LATE` (o convirtiéndo
       secretaría.
 - [ ] `recording_scope` se calcula dos veces por petición en las rutas nuevas de escritura.
 
-## Entrada al club — backend implementado y probado en local, sin desplegar
+## Entrada al club — en producción
 
 Spec: `docs/superpowers/specs/2026-12-26-entrada-club-design.md` (los puntos C1–C9 son su «Contrato del API», el
-acuerdo con la app web). Plan: `docs/superpowers/plans/2026-12-26-entrada-club-backend.md`. Rama `feat/entrada-club`:
-**la 038 no se ha aplicado en producción y nada se ha desplegado**. La brecha que cierra C9 sigue abierta en producción
-hasta que se publique esta API.
+acuerdo con la app web). Plan: `docs/superpowers/plans/2026-12-26-entrada-club-backend.md`. **La 038 se aplicó en la
+base de producción el 28 dic 2026** (tras ensayarla en una copia temporal; el esquema quedó como en el ensayo y no
+cambió ningún dato), **y la API y la app web con el registro nuevo se publicaron el mismo día**.
+
+- Comprobado en la API pública tras el despliegue: `GET /sites/resolve` responde `ministries` y `accepts_requests`,
+  quien lee sin sesión el nodo de un club no recibe la metadata interna ni la dirección, y un token no válido recibe 401.
+- Sin comprobar en producción: un registro real con solicitud de ingreso, la verificación del correo y la aprobación
+  (crearían cuentas reales); sólo se recorrieron en local.
 
 Registrarse en el sitio de un club acaba, al verificar el correo, en una solicitud de ingreso a ese club con el
 ministerio de la persona; la dirección lo ve y lo corrige.
@@ -475,10 +480,10 @@ ministerio de la persona; la dirección lo ve y lo corrige.
 
 1. Aplicar en producción `backend/migrations/038_membership_ministry.sql`, después de la 036 y la 037 y **antes** de
    fusionar, a mano y en una transacción con `SET LOCAL lock_timeout = '5s'`: pide un bloqueo exclusivo breve sobre
-   `club_memberships`. Si vence, se reintenta; es idempotente.
+   `club_memberships`. Si vence, se reintenta; es idempotente. Hecho.
 2. Fusionar y desplegar la API. Con el código nuevo sobre una base sin la 038 falla toda lectura de membresías y la
-   verificación del correo.
-3. Desplegar la app web. La app anterior sigue funcionando con la API nueva, y la nueva tolera la API anterior.
+   verificación del correo. Hecho.
+3. Desplegar la app web. La app anterior sigue funcionando con la API nueva, y la nueva tolera la API anterior. Hecho.
 4. Nodos de evento: actualizarlos **después** de la nube, y en cada nodo **la 038 antes que su código nuevo** (sin
    ella falla toda lectura de membresías, como en la nube). Solo la sincronización **manual** compara las columnas de
    `club_memberships` y se detiene con `SchemaMismatch`, sin pérdida de datos, hasta que el nodo tenga la 038. La vía
@@ -601,9 +606,11 @@ recibiría las sesiones.
 3. Desplegar la app web. Sin filas `admin` o `dash` activas, ningún club cambia de direcciones.
 4. Sólo entonces, la lista de arriba, club por club.
 
-**Vuelta atrás.** Primero desactivar **y borrar** las filas `admin` y `dash`: el código anterior no conoce `surface` y
-las trata como dominios corrientes. Después, publicar el código anterior y, si hace falta,
-`ALTER TABLE club_sites DROP COLUMN surface` (está en la cabecera de la 039).
+**Vuelta atrás** (deducida del código y de la cabecera de la 039; no se ha ensayado). Primero desactivar las filas
+`admin` y `dash`: el código anterior no conoce `surface`, pero sólo resuelve dominios `active`. Después, publicar el
+código anterior y, si hace falta, `ALTER TABLE club_sites DROP COLUMN surface`. Desactivadas, para el código anterior
+siguen siendo dominios corrientes: salen en la lista, cuentan para el límite de 5 y, si alguien las activa, resuelven
+como un dominio más del club. Para evitarlo, borrarlas.
 
 **Pendiente de decisión del propietario**
 
