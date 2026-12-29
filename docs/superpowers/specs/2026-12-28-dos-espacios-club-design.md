@@ -170,6 +170,9 @@ Los códigos de error son la cadena tal cual: `{"detail": "<código>"}`. Las rut
   - 409 `club_site_surface_taken`: ya hay otra fila activa de esa superficie.
   - 409 `club_site_primary_in_use`: cambiar, desactivar o borrar (`DELETE /club-sites/{site_id}`)
     el principal mientras haya filas `admin` o `dash` activas. Primero se desactivan ellas.
+  - 409 `club_site_domain_shared`: activar un espacio con un dominio de otro club, en cualquier
+    estado, bajo el principal; o crear o activar un dominio bajo el principal de otro club que tenga
+    algún espacio activo.
   - La lista de dominios (`GET /clubs/{id}/sites`) devuelve `surface` en cada fila.
 - **C3. `X-Site-Host`.** Una dirección `admin` o `dash` activa cuenta como sitio de su club. Los
   correos siguen llevando al dominio principal (`canonical_host`).

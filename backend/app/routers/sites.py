@@ -156,7 +156,7 @@ async def add_club_site(
     """A new domain, `pending` until activated; `surface` (`door`, `admin`, `dash`) is set
     here for good. MASTER_GC (403 `club_site_forbidden`). 422 `club_site_host_invalid` /
     `club_site_host_reserved` / `club_site_surface_invalid` / `club_site_surface_host`, 409
-    `club_site_host_taken` / `club_site_limit`."""
+    `club_site_host_taken` / `club_site_limit` / `club_site_domain_shared`."""
     club = await club_logo.get_club(db, club_id)
     site = await club_sites.create(db, club, payload.host, payload.kind, current_user, request,
                                    surface=payload.surface)
@@ -175,7 +175,7 @@ async def update_club_site(
     """Activate, disable or make primary (in that order, all or nothing). MASTER_GC. 404
     `club_site_not_found`, 422 `club_site_surface_host` / `club_site_surface_invalid`, 409
     `club_site_not_active` / `club_site_primary_conflict` / `club_site_surface_taken` /
-    `club_site_primary_in_use`."""
+    `club_site_primary_in_use` / `club_site_domain_shared`."""
     site = await club_sites.get(db, site_id)
     if payload.status is not None:
         site = await club_sites.set_status(db, site, payload.status, current_user, request)

@@ -6,10 +6,12 @@ active row of each at most, and while one is active the primary cannot go.
 import asyncio
 import uuid
 
+import pytest
+from fastapi import HTTPException
 from sqlalchemy import select
 
 from app.db import SessionLocal
-from app.models import ClubSite, User
+from app.models import ClubSite, Organization, User
 from app.services import club_sites
 from tests.conftest import module_factory, requires_db
 from tests.test_club_sites import (_add, _audit, _club, _host, _patch, _primaries, _site,
@@ -235,3 +237,133 @@ async def test_the_audit_names_the_surface(client, factory, world):
                if entry["action"] == "CLUB_SITE_CREATE"]
     assert {"host": space["host"], "surface": "admin"} in created
     assert {"host": door["host"], "surface": "door"} in created
+
+
+# ----------------------------------------------------------------------------
+# No other club under the domain a club's session is shared with
+# ----------------------------------------------------------------------------
+SHARED = "club_site_domain_shared"
+
+
+async def _two_clubs(client, factory, world, label: str) -> tuple[dict, dict, dict]:
+    """-> (a club, its primary door, another club)."""
+    club, _ = await _club(factory, world, label)
+    other, _ = await _club(factory, world, f"{label}-b")
+    return club, await _door(client, factory, world, club, label), other
+
+
+async def _activate(client, world, site: dict):
+    return await client.patch(_site(site), headers=world["master"]["headers"],
+                              json={"status": "active"})
+
+
+async def test_a_space_is_not_activated_over_another_clubs_site(client, factory, world):
+    club, door, other = await _two_clubs(client, factory, world, "over")
+    space = await _space(client, world, club, door)
+    theirs = await _add(client, world, other, f"b.{door['host']}")
+
+    await _refused(await _activate(client, world, space), 409, SHARED)
+    assert [s["status"] for s in await _listed(client, world, club)] == ["active", "pending"]
+
+    # Whatever its status.
+    await _patch(client, world, theirs, status="active")
+    await _patch(client, world, theirs, status="disabled")
+    await _refused(await _activate(client, world, space), 409, SHARED)
+
+    deleted = await client.delete(_site(theirs), headers=world["master"]["headers"])
+    assert deleted.status_code == 204, deleted.text
+    await _patch(client, world, space, status="active")
+
+
+async def test_no_site_under_a_domain_another_club_shares(client, factory, world):
+    club, door, other = await _two_clubs(client, factory, world, "under")
+    space = await _patch(client, world, await _space(client, world, club, door),
+                         status="active")
+    # The API no longer lets this pair of rows come about: one from before the rule.
+    async with SessionLocal() as db:
+        earlier = ClubSite(club_id=uuid.UUID(other["id"]), host=f"early.{door['host']}",
+                           kind="custom")
+        db.add(earlier)
+        await db.commit()
+        earlier = {"id": str(earlier.id)}
+
+    for label in ("x", "y.x"):
+        await _refused(await _post(client, world, other, host=f"{label}.{door['host']}"),
+                       409, SHARED)
+    await _refused(await _activate(client, world, earlier), 409, SHARED)
+    assert await _primaries(other) == ([], 0)
+
+    # Nothing is shared any more.
+    await _patch(client, world, space, status="disabled")
+    await _patch(client, world, earlier, status="active")
+    await _add(client, world, other, f"x.{door['host']}")
+
+
+async def test_a_clubs_own_sites_are_never_refused(client, factory, world):
+    club, _ = await _club(factory, world, "own")
+    door = await _door(client, factory, world, club, "own")
+    www = await _add(client, world, club, f"www.{door['host']}")
+
+    for surface in ("admin", "dash"):
+        await _patch(client, world, await _space(client, world, club, door, surface),
+                     status="active")
+    await _patch(client, world, www, status="active")
+    await _add(client, world, club, f"new.{door['host']}")
+
+    assert await _primaries(club) == ([door["host"]], 4)
+
+
+async def test_a_look_alike_host_is_not_under_it(client, factory, world):
+    club, door, other = await _two_clubs(client, factory, world, "alike")
+    space = await _space(client, world, club, door)
+    alike = [await _add(client, world, other, host)
+             for host in (f"evil{door['host']}", f"{door['host']}.other.example")]
+
+    await _patch(client, world, space, status="active")
+
+    for site in alike:
+        await _patch(client, world, site, status="active")
+    await _add(client, world, other, f"evil2{door['host']}")
+
+
+async def test_a_space_and_another_clubs_site_at_once(client, factory, world):
+    club, door, other = await _two_clubs(client, factory, world, "both")
+    space = await _space(client, world, club, door)
+
+    activated, created = await asyncio.gather(
+        _activate(client, world, space),
+        _post(client, world, other, host=f"b.{door['host']}"))
+
+    assert (activated.status_code, created.status_code) in ((200, 409), (409, 201)), (
+        activated.text, created.text)
+    refused = activated if activated.status_code == 409 else created
+    assert refused.json()["detail"] == SHARED
+
+
+@pytest.mark.parametrize("space_first", [True, False])
+async def test_the_second_of_the_two_waits_and_is_refused(client, factory, world, space_first):
+    """The same race with its order fixed: the first one is not committed yet when the second
+    starts, so a check that only read would let both pass."""
+    label = f"wait-{'space' if space_first else 'site'}"
+    club, door, other = await _two_clubs(client, factory, world, label)
+    space = await _space(client, world, club, door)
+
+    async def activate(db, actor):
+        site = await club_sites.get(db, uuid.UUID(space["id"]))
+        await club_sites.set_status(db, site, "active", actor, None)
+
+    async def create(db, actor):
+        theirs = await db.get(Organization, uuid.UUID(other["id"]))
+        await club_sites.create(db, theirs, f"b.{door['host']}", "custom", actor, None)
+
+    async with SessionLocal() as one, SessionLocal() as two:
+        actor_id = uuid.UUID(world["master"]["id"])
+        first, second = (activate, create) if space_first else (create, activate)
+        await first(one, await one.get(User, actor_id))
+        waiting = asyncio.create_task(second(two, await two.get(User, actor_id)))
+        done, _ = await asyncio.wait({waiting}, timeout=0.5)
+        await one.commit()
+        with pytest.raises(HTTPException) as refused:
+            await waiting
+        assert (refused.value.status_code, refused.value.detail) == (409, SHARED)
+        assert not done

@@ -9,8 +9,12 @@ A site's `surface` (039_club_site_surface.sql) is set when it is created and nev
 `<one label>.<primary domain>`, is never the primary, has at most one active row of its kind,
 and while one is active the primary stays.
 
+While a club has an active space, its session is shared with its whole primary domain, so no
+other club's site may be under that domain (`_require_domain_apart`).
+
 Every write locks the club's row first, so two requests cannot both pass the limit of sites or
-both pick a primary; the unique indexes remain the last word.
+both pick a primary; the unique indexes remain the last word. Creating or activating a site also
+takes, after the club's row, one lock common to all clubs (`_lock_domains`).
 """
 from __future__ import annotations
 
@@ -21,6 +25,7 @@ from fastapi import HTTPException, Request, status
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
 from app.config import settings
 from app.db import violated_constraint
@@ -50,6 +55,7 @@ SURFACE_INVALID = "club_site_surface_invalid"
 SURFACE_HOST = "club_site_surface_host"
 SURFACE_TAKEN = "club_site_surface_taken"
 PRIMARY_IN_USE = "club_site_primary_in_use"
+DOMAIN_SHARED = "club_site_domain_shared"
 
 _CONFLICTS = {"club_sites_host_key": HOST_TAKEN, "club_sites_primary_key": PRIMARY_CONFLICT,
               "club_sites_surface_key": SURFACE_TAKEN}
@@ -156,10 +162,40 @@ async def _locked(db: AsyncSession, site: ClubSite) -> ClubSite:
     return await get(db, site.id)
 
 
-async def _require_space_host(db: AsyncSession, club_id: uuid.UUID, host: str) -> None:
+async def _lock_domains(db: AsyncSession) -> None:
+    """One creation or activation at a time across every club, until the transaction ends. The
+    clubs' rows are not enough: a site that is not committed yet names no club to lock. Always
+    after `_lock_club`, and whoever holds it locks no other club, so it cannot deadlock."""
+    await db.execute(select(func.pg_advisory_xact_lock(
+        func.hashtextextended("club_sites:domains", 0))))
+
+
+async def _require_space_host(db: AsyncSession, club_id: uuid.UUID, host: str) -> ClubSite:
+    """-> the club's primary, which `host` hangs from."""
     primary = await primary_site(db, club_id)
     if primary is None or not is_space_host(host, primary.host):
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, SURFACE_HOST)
+    return primary
+
+
+async def _require_domain_apart(db: AsyncSession, club_id: uuid.UUID, host: str,
+                                shares: str | None = None) -> None:
+    """409 `club_site_domain_shared` if `host` is under the primary domain of another club with
+    an active space or, when the club is about to share `shares`, if another club has a site
+    under it, whatever its status. Under `_lock_domains`."""
+    labels = host.split(".")
+    parents = [".".join(labels[start:]) for start in range(1, len(labels))]
+    space = aliased(ClubSite)
+    clash = await db.scalar(select(ClubSite.id).where(
+        ClubSite.club_id != club_id, ClubSite.host.in_(parents), ClubSite.is_primary,
+        select(space.id).where(space.club_id == ClubSite.club_id, space.surface.in_(SPACES),
+                               space.status == "active").exists()).limit(1))
+    if clash is None and shares is not None:
+        clash = await db.scalar(select(ClubSite.id).where(
+            ClubSite.club_id != club_id,
+            ClubSite.host.endswith(f".{shares}", autoescape=True)).limit(1))
+    if clash is not None:
+        raise HTTPException(status.HTTP_409_CONFLICT, DOMAIN_SHARED)
 
 
 async def _require_no_spaces(db: AsyncSession, club_id: uuid.UUID) -> None:
@@ -203,7 +239,8 @@ async def _replace_primary(db: AsyncSession, club_id: uuid.UUID, actor: User,
 async def create(db: AsyncSession, club: Organization, host: str, kind: str, actor: User,
                  request: Request | None, surface: str = "door") -> ClubSite:
     """A new `pending` site. 422 `club_site_surface_invalid` / `_host`,
-    `club_site_host_invalid` / `_reserved`, 409 `club_site_limit` / `club_site_host_taken`."""
+    `club_site_host_invalid` / `_reserved`, 409 `club_site_limit` / `club_site_domain_shared` /
+    `club_site_host_taken`."""
     if surface not in SURFACES or (surface in SPACES and kind != "custom"):
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, SURFACE_INVALID)
     host = clean_host(host)
@@ -216,6 +253,8 @@ async def create(db: AsyncSession, club: Organization, host: str, kind: str, act
             ClubSite.club_id == club.id, ClubSite.surface == "door"))
         if doors >= MAX_SITES:
             raise HTTPException(status.HTTP_409_CONFLICT, LIMIT)
+    await _lock_domains(db)
+    await _require_domain_apart(db, club.id, host)
     site = ClubSite(club_id=club.id, host=host, kind=kind, surface=surface, created_by=actor.id)
     db.add(site)
     await _flush(db)
@@ -227,18 +266,22 @@ async def create(db: AsyncSession, club: Organization, host: str, kind: str, act
 async def set_status(db: AsyncSession, site: ClubSite, status: str, actor: User,
                      request: Request | None) -> ClubSite:
     """`active` or `disabled`; a site that is already there is left as it is. 422
-    `club_site_surface_host`, 409 `club_site_surface_taken` / `club_site_primary_in_use`."""
+    `club_site_surface_host`, 409 `club_site_domain_shared` / `club_site_surface_taken` /
+    `club_site_primary_in_use`."""
     site = await _locked(db, site)
     if site.status == status:
         return site
     was_primary = site.is_primary
-    # Both checks come before the change: a query would flush it.
+    # Every check comes before the change: a query would flush it.
     if status == "active":
         if site.surface in SPACES:
-            await _require_space_host(db, site.club_id, site.host)
+            shares = (await _require_space_host(db, site.club_id, site.host)).host
             becomes_primary = False
         else:
+            shares = None
             becomes_primary = await primary_site(db, site.club_id) is None
+        await _lock_domains(db)
+        await _require_domain_apart(db, site.club_id, site.host, shares)
     elif was_primary:
         await _require_no_spaces(db, site.club_id)
     site.status = status

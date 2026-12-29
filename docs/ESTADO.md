@@ -561,6 +561,7 @@ sirve la app del miembro y la superficie `admin` sirve el panel del personal (la
 | 422 `club_site_surface_host` | El host no cuelga con una sola etiqueta del principal, o el club no tiene principal activo (se comprueba al crear y al activar) |
 | 409 `club_site_surface_taken` | Ya hay otro activo de esa superficie (se detecta al activar) |
 | 409 `club_site_primary_in_use` | Cambiar, desactivar o borrar el principal con algún espacio activo: primero se desactivan ellos |
+| 409 `club_site_domain_shared` | Activar un espacio cuando otro club tiene un dominio, en cualquier estado, bajo el principal de este; o crear o activar un dominio, de cualquier superficie, bajo el principal de otro club con algún espacio activo |
 
 - `GET /sites/resolve` añade `surface`, `surfaces` (siempre con `door`, `admin` y `dash`; `admin` y `dash` van en
   `null` si no están activos) y `session_domain`:
@@ -586,7 +587,10 @@ todo como antes.
 dominio: el club no puede apuntar ninguno a un tercero (tienda, formularios, correo web ajeno…), porque ese tercero
 recibiría las sesiones. Y desactivar los espacios no las retira al momento: las cookies ya entregadas con el dominio del
 club siguen llegando a sus subdominios hasta que la puerta las reescriba, y según el diseño cada persona puede tener que
-entrar una vez más.
+entrar una vez más. Tampoco puede haber otro club bajo ese dominio, y eso lo impide el API (409
+`club_site_domain_shared`): no activa el espacio si otro club ya tiene ahí un dominio, ni deja a otro club crear o
+activar uno mientras haya un espacio activo. Si dos clubes comparten el dominio de una iglesia, hay que dar a cada uno
+el suyo antes de los espacios.
 
 **Lecturas del tutor y marca**
 
