@@ -424,90 +424,162 @@ async def test_registering_with_a_direction_link(client, factory):
         assert left["n"] == 0
 
 
+async def _patch_user(client, admin, person, **changes) -> None:
+    _ok(await client.patch(
+        f"/api/v1/users/{person['id']}", json=changes, headers=admin["headers"]
+    ))
+
+
+async def _lower(client, admin, person) -> None:
+    await execute(  # what the administration asks of an instructor
+        "UPDATE users SET child_protection_completed = true WHERE id = :id",
+        id=uuid.UUID(person["id"]),
+    )
+    await _patch_user(client, admin, person, role="INSTRUCTOR")
+
+
+async def _remove(client, master, person) -> None:
+    await _patch_user(client, master, person, organization_id=None)
+
+
+async def _suspend(client, admin, person) -> None:
+    await execute(
+        "UPDATE users SET status = 'SUSPENDED' WHERE id = :id", id=uuid.UUID(person["id"])
+    )
+
+
+async def _forget(client, admin, person) -> None:
+    await execute(
+        "UPDATE club_invitations SET created_by_id = NULL WHERE created_by_id = :id",
+        id=uuid.UUID(person["id"]),
+    )
+
+
+async def _narrow(client, admin, person) -> None:
+    """The administration gives them the ministry of adventurers."""
+    row = await _row(person["membership_id"])
+    _ok(await client.patch(
+        f"/api/v1/clubs/{row['club_id']}/members/{person['membership_id']}/ministry",
+        json={"ministry": "adventurers"},
+        headers=admin["headers"],
+    ))
+
+
+async def _link_pair(client, factory, club, maker, label: str, **body) -> list[tuple]:
+    """Two links alike: for somebody with an account, and for somebody without one."""
+    guest = await verified(factory, label)
+    newcomer = factory.email(f"{label}-new")
+    return [
+        (await _invite(client, club, maker, email=guest["email"], **body), guest, guest["email"]),
+        (await _invite(client, club, maker, email=newcomer, **body), None, newcomer),
+    ]
+
+
+async def _use(client, invited, guest, email):
+    """Accept with the account, or register without one."""
+    if guest is not None:
+        return await _accept(client, guest, invited)
+    return await client.post(REGISTER, json={
+        "email": email, "password": DEFAULT_PASSWORD, "name": email.split("@")[0],
+        "invitation_token": invited["token"],
+    })
+
+
+async def _all_dead(client, links) -> None:
+    for invited, guest, email in links:
+        _refused(await client.post(PREVIEW, json={"token": invited["token"]}), 404, INVALID)
+        _refused(await _use(client, invited, guest, email), 400 if guest is None else 404, INVALID)
+        assert await _uses(invited) == 0
+        accounts = await fetch_one("SELECT count(*) AS n FROM users WHERE email = :e", e=email)
+        assert accounts["n"] == (0 if guest is None else 1)
+        # They still count for the limit of 20 until somebody revokes them.
+        await execute(
+            "UPDATE club_invitations SET revoked_at = now() WHERE id = :id",
+            id=uuid.UUID(invited["invitation"]["id"]),
+        )
+
+
+async def _all_alive(client, links) -> None:
+    for invited, guest, email in links:
+        _ok(await client.post(PREVIEW, json={"token": invited["token"]}))
+        used = await _use(client, invited, guest, email)
+        assert used.status_code == (201 if guest is None else 200), used.text
+        assert await _uses(invited) == 1
+
+
 async def test_a_direction_link_dies_with_its_makers_authority(client, factory):
     w = await _full(factory, "maker")
-    club, admin = w["club"], w["admin"]
-    kinds = {"ministry": {"ministry": "adventurers"}, "ja": {"post": "DIRECTOR_JA"}}
-
+    club = w["club"]
     master = await factory.user("maker-master", "MASTER_GC")
 
-    async def patch_user(person, **changes):
-        _ok(await client.patch(
-            f"/api/v1/users/{person['id']}", json=changes, headers=master["headers"]
-        ))
+    async def links_of(maker, label) -> list[tuple]:
+        return [
+            *await _link_pair(client, factory, club, maker, f"{label}-ministry",
+                              role="CLUB_DIRECTOR", ministry="adventurers"),
+            *await _link_pair(client, factory, club, maker, f"{label}-ja", **JA),
+        ]
 
-    async def lowered(maker):
-        await execute(  # what the administration asks of an instructor
-            "UPDATE users SET child_protection_completed = true WHERE id = :id",
-            id=uuid.UUID(maker["id"]),
-        )
-        await patch_user(maker, role="INSTRUCTOR")
-
-    async def narrowed(maker):
-        _ok(await client.patch(
-            f"/api/v1/clubs/{club['id']}/members/{maker['membership_id']}/ministry",
-            json={"ministry": "adventurers"},
-            headers=admin["headers"],
-        ))
-
-    async def removed(maker):
-        await patch_user(maker, organization_id=None)
-
-    async def suspended(maker):
-        await execute(
-            "UPDATE users SET status = 'SUSPENDED' WHERE id = :id", id=uuid.UUID(maker["id"])
-        )
-
-    async def forgotten(maker):
-        await execute(
-            "UPDATE club_invitations SET created_by_id = NULL WHERE created_by_id = :id",
-            id=uuid.UUID(maker["id"]),
-        )
-
-    async def nothing(maker):
-        pass
-
-    for relieve in (lowered, narrowed, removed, suspended, forgotten, nothing):
-        label = f"maker-{relieve.__name__}"
+    for relieve in (_lower, _narrow, _remove, _suspend, _forget):
+        label = f"maker{relieve.__name__}"
         maker = await staff(factory, label, club, "CLUB_DIRECTOR")
-        links = []
-        for kind, body in kinds.items():
-            guest = await verified(factory, f"{label}-{kind}")
-            newcomer = factory.email(f"{label}-{kind}-new")
-            for email in (guest["email"], newcomer):
-                invited = await _invite(
-                    client, club, maker, role="CLUB_DIRECTOR", email=email, **body
-                )
-                links.append((invited, guest if email == guest["email"] else None, email))
-        counselor = await verified(factory, f"{label}-counselor")
-        of_counselor = await _invite(
-            client, club, maker, role="COUNSELOR", email=counselor["email"]
-        )
-        await relieve(maker)
+        links = await links_of(maker, label)
+        links += await _link_pair(client, factory, club, maker, f"{label}-cou", role="COUNSELOR")
+        await relieve(client, master, maker)
+        await _all_dead(client, links)
 
-        alive = relieve is nothing
-        for invited, guest, email in links:
-            seen = await client.post(PREVIEW, json={"token": invited["token"]})
-            if guest is not None:
-                answer, expected = await _accept(client, guest, invited), 200 if alive else 404
-            else:
-                expected = 201 if alive else 400
-                answer = await client.post(REGISTER, json={
-                    "email": email, "password": DEFAULT_PASSWORD,
-                    "name": factory.name("newcomer"), "invitation_token": invited["token"],
-                })
-            if alive:
-                assert (seen.status_code, answer.status_code) == (200, expected), answer.text
-                assert await _uses(invited) == 1
-                continue
-            _refused(seen, 404, INVALID)
-            _refused(answer, expected, INVALID)
-            assert await _uses(invited) == 0
-            accounts = await fetch_one("SELECT count(*) AS n FROM users WHERE email = :e", e=email)
-            assert accounts["n"] == (0 if guest is None else 1)
-        # Only a direction link asks for its maker's authority: the other staff links live on
-        # until they are revoked or expire, as they always did.
-        assert _ok(await _accept(client, counselor, of_counselor))["role"] == "COUNSELOR"
+    # The administration: without the role, and with the role but another field.
+    elsewhere = await factory.org("maker-elsewhere", "association")
+    changes = {
+        "role": {"role": "STUDENT", "organization_id": None},
+        "scope": {"organization_id": uuid.UUID(elsewhere["id"])},
+    }
+    for label, columns in changes.items():
+        association = club["path"].split(".")[0]
+        admin = await factory.user(
+            f"maker-admin-{label}", "ADMIN_ASSOCIATION", str(uuid.UUID(association))
+        )
+        links = await links_of(admin, f"maker-admin-{label}-guest")
+        assignments = ", ".join(f"{name} = :{name}" for name in columns)
+        await execute(
+            f"UPDATE users SET {assignments} WHERE id = :id", **columns, id=uuid.UUID(admin["id"])
+        )
+        await _all_dead(client, links)
+
+    await _all_alive(client, await links_of(w["ja"], "maker-still"))
+
+
+async def test_a_staff_link_dies_with_its_makers_authority(client, factory):
+    w = await _full(factory, "staffmaker")
+    club = w["club"]
+    master = await factory.user("staffmaker-master", "MASTER_GC")
+
+    for relieve in (_remove, _lower, _suspend):
+        label = f"staffmaker{relieve.__name__}"
+        maker = await staff(factory, label, club, "CLUB_DIRECTOR")
+        links = [
+            *await _link_pair(client, factory, club, maker, f"{label}-cou", role="COUNSELOR"),
+            *await _link_pair(client, factory, club, maker, f"{label}-sec", role="CLUB_SECRETARY"),
+        ]
+        # A STUDENT link asks nothing of its maker.
+        single = await _invite(client, club, maker, role="STUDENT")
+        multiple = await _invite(client, club, maker, role="STUDENT", max_uses=5)
+        await relieve(client, master, maker)
+        await _all_dead(client, links)
+        for link, expected in ((single, "ACTIVE"), (multiple, "PENDING_APPROVAL")):
+            _ok(await client.post(PREVIEW, json={"token": link["token"]}))
+            person = await verified(factory, f"{label}-{expected.lower()}")
+            assert _ok(await _accept(client, person, link))["status"] == expected
+
+    # Given a ministry since: only the links of that ministry are still theirs to make.
+    maker = await staff(factory, "staffmaker-narrow", club, "CLUB_DIRECTOR")
+    links = {
+        slug: await _link_pair(client, factory, club, maker, f"staffmaker-{slug}",
+                               role="COUNSELOR", ministry=slug)
+        for slug in ("adventurers", "pathfinders", None)
+    }
+    await _narrow(client, master, maker)
+    await _all_dead(client, [*links["pathfinders"], *links[None]])
+    await _all_alive(client, links["adventurers"])
 
 
 async def test_the_mail_names_the_direction(client, factory, mails):

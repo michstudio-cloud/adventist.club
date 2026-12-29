@@ -252,29 +252,31 @@ async def claim(db: AsyncSession, invitation: ClubInvitation) -> bool:
     return (await db.execute(stmt)).scalars().first() is not None
 
 
-async def _still_names_directions(
-    db: AsyncSession, inviter: User | None, club: Organization
-) -> bool:
-    """May whoever made a direction link make it today?"""
-    return (
-        inviter is not None
-        and inviter.status == "ACTIVE"
-        and await can_manage_members(db, inviter, club)
-        and can_grant_club_role(inviter, CLUB_DIRECTOR, await reach_of(db, inviter, club))
-    )
-
-
 async def _inviter_of(db: AsyncSession, invitation: ClubInvitation) -> User | None:
     return await db.get(User, invitation.created_by_id) if invitation.created_by_id else None
+
+
+async def _could_still_make(
+    db: AsyncSession, inviter: User | None, invitation: ClubInvitation, club: Organization
+) -> bool:
+    """May whoever made this link make it today: that role, in that ministry?"""
+    if inviter is None or inviter.status != "ACTIVE":
+        return False
+    if not await can_manage_members(db, inviter, club):
+        return False
+    reach = await reach_of(db, inviter, club)
+    return can_grant_club_role(inviter, invitation.role, reach) and reach.covers(
+        invitation.ministry_id
+    )
 
 
 async def require_makers_authority(
     db: AsyncSession, invitation: ClubInvitation, club: Organization
 ) -> None:
-    """A direction link lasts as long as its maker names directions; after that it is one more
-    link that does not work, and its holder is not told why. The other roles do not ask."""
-    if invitation.role == CLUB_DIRECTOR and not await _still_names_directions(
-        db, await _inviter_of(db, invitation), club
+    """A staff or direction link lasts as long as its maker could make it; after that it is one
+    more link that does not work, and its holder is not told why. A STUDENT link does not ask."""
+    if invitation.role in STAFF_ROLES and not await _could_still_make(
+        db, await _inviter_of(db, invitation), invitation, club
     ):
         raise invalid_invitation()
 
