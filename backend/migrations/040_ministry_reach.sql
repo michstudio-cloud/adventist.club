@@ -14,10 +14,12 @@
 -- No borra ni reescribe ninguna fila: no hay relleno. La API anterior ignora las columnas.
 --
 -- APLICAR ANTES DE DESPLEGAR EL CÓDIGO, después de 039. Idempotente.
--- En una sola transacción: psql -1 -f 040_ministry_reach.sql
+-- En una sola transacción (psql -1 -f 040_ministry_reach.sql), y dentro de ella primero:
+--   SET LOCAL lock_timeout = '5s';
 --
 -- ANTES de publicar el código anterior: otro rol, o de baja, a toda dirección de ministerio o JA
--- invitada. Para él, todas dirigen el club entero.
+-- invitada. Para él, todas dirigen el club entero. Y cerrar los cargos DIRECTOR_JA que queden
+-- abiertos: no conoce ese cargo, y la página pública del club falla con él.
 --
 -- Vuelta atrás (con el código anterior ya publicado), en este orden. Los dos índices de antes
 -- solo se pueden crear si ningún club repite entre ministerios un nombre de unidad activa o

@@ -650,8 +650,12 @@ Plan: `docs/superpowers/plans/2026-12-29-direccion-por-ministerio-backend.md`. R
 040 ni la 041 se han aplicado en producción y nada se ha desplegado**.
 
 Un club con varios ministerios puede tener una dirección por ministerio, que ve y toca solo lo suyo, además de la
-dirección del club y de la dirección JA, que lo ven todo. Un club cuyo personal no tiene ministerio funciona como antes,
-salvo lo que se dice abajo de los enlaces de personal.
+dirección del club y de la dirección JA, que lo ven todo. Un club cuyo personal no tiene ministerio sigue viendo y
+tocando lo mismo que antes, con los cambios de «Lo que cambia para todo club», más abajo.
+
+> **PUERTA DE LA FUSIÓN.** Este repositorio despliega `main` por sí solo: fusionar **es** publicar. Las migraciones **040
+> y 041 tienen que estar aplicadas en producción ANTES de fusionar el pull request**. Con el código nuevo y sin la 041
+> falla **toda lectura de `users`, para todos los clubes**: nadie entra. El orden completo está en «Orden de publicación».
 
 **Hasta dónde llega cada quien** (`app/reach.py`)
 
@@ -674,26 +678,55 @@ quien llega a un solo ministerio.
 | De ministerio | Con ministerio, en un club de dos o más | Un director sin ministerio o la administración, por invitación o cambiando el rol en la nómina |
 
 - La secretaría y una dirección con ministerio no nombran ni tocan direcciones. Desde el club, una dirección sin
-  ministerio no se cambia ni se quita; la de un ministerio, sí, y al dejar de serlo su aprobación queda vacía para que
-  pueda volver a entrar a un club (auditoría `CLUB_DIRECTOR_RELEASE`).
+  ministerio no se cambia ni se quita; la de un ministerio, sí.
+- **Al terminar, se libera.** Cuando acaba una dirección de ministerio, o cualquiera que nombró el club (también la JA),
+  por salir, por una baja o porque la administración le baja el rol, la aprobación de la cuenta queda vacía para que la
+  persona pueda volver a entrar a un club (auditoría `CLUB_DIRECTOR_RELEASE`); si deja el club, vuelve a `STUDENT`. Una
+  dirección sin ministerio que nombró la administración termina como antes, sin liberarse.
+- **El cargo `DIRECTOR_JA` acaba con la dirección JA.** Si la membresía deja de ser una dirección sin ministerio (otro
+  rol, recibe un ministerio o termina), su cargo abierto se cierra con fecha de hoy en la misma transacción (auditoría
+  `OFFICER_CLOSE`), y la página del club deja de enseñarla.
 - Nadie cambia su propio ministerio; el del personal, solo un director sin ministerio o la administración; el de una
   dirección, solo la administración.
 - La administración vacía el ministerio de alguien solo cuando en esa petición de verdad lo nombra director: un
   formulario que reenvía el rol que ya tenía no lo toca.
-- El último director sin ministerio de un club no puede salir ni recibir un ministerio. Si el club está activo y tiene
-  dos o más ministerios, tampoco se va por un traslado, por una solicitud que apruebe otro club ni pidiendo un club
-  nuevo. El traslado que hace la propia administración sigue funcionando.
+- La última dirección sin ministerio **que nombró la administración** no puede salir ni recibir un ministerio. Si el club
+  está activo y tiene dos o más ministerios, tampoco se va por un traslado, por una solicitud que apruebe otro club ni
+  pidiendo un club nuevo. El traslado que hace la propia administración sigue funcionando. Una dirección JA que invitó el
+  club no cuenta: ni basta para que la otra se vaya, ni se le impide salir a ella. Así el relevo de la dirección del club
+  sigue siendo de la administración.
 - **Sin gracia.** Una dirección que nombra el **club** (desde la nómina o con una invitación del club; de ministerio o JA)
   queda aprobada, pero sin los 60 días de gracia para tratar con menores sin carta de la iglesia: esos días solo los da
   un nombramiento de la administración. Lo guarda `users.club_approval_via` y solo se nota cuando
   `LEADER_VERIFICATION_ENFORCED_FROM` tenga fecha. Quitarle el ministerio después no se la da: hace falta que la
   administración le baje el rol y le vuelva a nombrar.
 
+**Lo que cambia para todo club** (también si nadie de su personal tiene ministerio)
+
+- Los enlaces de personal y de dirección mueren con la autoridad de quien los hizo (abajo).
+- En un club activo de dos o más ministerios, la última dirección que nombró la administración no se va por un traslado,
+  por una solicitud aprobada en otro club ni abriendo un club nuevo.
+- La secretaría ya no cambia el ministerio del personal; nadie cambia el suyo; y el de una dirección no se cambia desde el
+  club.
+- Quien ya es miembro y acepta un enlace de personal cambia de rol y de ministerio en el sitio, si quien invitó podría
+  hacerlo a mano, en vez de recibir el 409.
+- `role: CLUB_DIRECTOR` desde la nómina contesta 422 en un club de un solo ministerio. En uno de dos o más es la concesión
+  nueva: nombra la dirección del ministerio de esa persona.
+- El nombre del director que ve el tutor y el que va en un certificado nunca sale de una cuenta suspendida o sin aprobar.
+  Si no hay otra, no sale ninguno.
+- La lista de clubes de la administración (`GET /org-nodes/clubs/admin`) nombra a la dirección del club con esa misma
+  regla: la más antigua sin ministerio, activa y aprobada. Un club pendiente o rechazado sale por eso con `director: null`.
+- Un correo de requisitos por revisar por alcance cada 12 horas.
+- «Aprobar todas» puede dejar una solicitud esperando (`last_club_direction`).
+- El texto libre de un cargo `OTRO` no puede ser el código de otro cargo (422), sin distinguir mayúsculas.
+- El coste: ninguna consulta por fila; unas pocas consultas pequeñas más por petición.
+
 **Qué más cambia**
 
 - `GET /memberships/me` (y toda respuesta con esa forma) añade `scope` (`club` o `ministry`; `club` mientras la membresía
-  no esté activa) y `titles` (los cargos abiertos, los mismos textos que `officer_titles` en la nómina). Unidades,
-  reuniones e invitaciones devuelven `ministry` (`{id, slug, name}` o `null`).
+  no esté activa) y `titles` (los cargos abiertos, los mismos textos que `officer_titles` en la nómina). `scope` solo
+  dice algo del **personal**: un miembro con ministerio lee ahí `"ministry"`, aunque el puntaje del club le enseña el club
+  entero. Unidades, reuniones e invitaciones devuelven `ministry` (`{id, slug, name}` o `null`).
 - Invitaciones: aceptan `ministry` y `post` (`DIRECTOR_JA`). El tope de 20 vigentes es por ministerio, y las que no tienen
   cuentan como uno más. Quien ya es miembro cambia de rol y de ministerio en el sitio solo si quien invitó podría hacer ese
   cambio a mano.
@@ -772,6 +805,10 @@ quien llega a un solo ministerio.
   de su club mira el ministerio del evento.
 - Aceptar un enlace pide que el correo de la cuenta sea el invitado, pero no que esté verificado.
 - Un director suspendido sigue recibiendo el aviso de solicitudes pendientes.
+- La cuenta de direcciones es de membresías: una dirección suspendida que nombró la administración sigue contando, y la
+  otra podría irse.
+- La actividad que ve la administración enseña una dirección que nombró el club como un `CLUB_DIRECTOR_ASSIGN` corriente,
+  y no tiene entrada para `CLUB_DIRECTOR_RELEASE`. Las dos están en la auditoría.
 - Quien ve el club entero puede cambiar el ministerio de una unidad aunque una reunión de otro ministerio tenga un
   plan para ella: ese plan se queda donde estaba.
 

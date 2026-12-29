@@ -14,6 +14,8 @@
 --
 -- APLICAR ANTES DE DESPLEGAR EL CÓDIGO, después de 040, también en los nodos de evento: con el
 -- código nuevo sobre una base sin ella falla toda lectura de `users`. Idempotente.
+-- En una sola transacción (psql -1 -f 041_club_approval_via.sql), y dentro de ella primero:
+--   SET LOCAL lock_timeout = '5s';
 --
 -- Vuelta atrás (con el código anterior ya publicado):
 --   ALTER TABLE users DROP COLUMN club_approval_via;  -- y su regla

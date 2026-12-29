@@ -325,3 +325,45 @@ CLUB_DIRECTOR del club entero, así que antes hay que cambiarles el rol o darlas
 - Las maquetas de la ventana «Invitar», de la hoja de rol y del selector de ministerio.
 - Una prueba del API que recorra, con una dirección de ministerio, cada ruta de D10 contra una fila
   de otro ministerio.
+
+## Cambios al construir (29 dic 2026)
+
+Lo que la construcción del API cambió o precisó sobre el texto de arriba. Donde no coincidan, vale
+esto.
+
+- **Hay una segunda migración, `041_club_approval_via.sql`** (columna `users.club_approval_via`),
+  después de la 040 y también antes del API: sin ella falla toda lectura de `users`.
+- **Una dirección que nombra el club no abre el periodo de gracia** (D6), sea de ministerio o JA:
+  queda aprobada, pero esos días son un acto de la administración, y un club podría dárselos a quien
+  quisiera.
+- **Quien no tiene membresía activa cuenta como «del club entero»** en el club de su cuenta (D2): si
+  no, el personal de un ministerio abriría por id a quien las listas no le enseñan.
+- **La administración vacía el ministerio solo cuando de verdad nombra** (D6): un formulario que
+  reenvía el rol que ya tenía no amplía el alcance de nadie.
+- **La última dirección del club tampoco sale por otra puerta** (D6): ni por un traslado, ni por una
+  solicitud que aprueba otro club, ni abriendo un club nuevo, si el suyo está activo y tiene dos o
+  más ministerios. Un club con menos queda como estaba.
+- **Solo cuenta como «alguien con el club entero» la dirección que nombró la administración** (D6):
+  si contara una JA invitada por el club, un director entregaría el club sin la asociación
+  invitándola y saliendo. La JA invitada sale cuando quiere.
+- **Toda dirección que nombró el club se libera al terminar** (D6), también la JA: si no, quien deja
+  el cargo no podría volver a entrar a ningún club.
+- **Un enlace de dirección o de personal vale mientras quien lo hizo pueda hacerlo** (D7): no debe
+  durar más que la autoridad de la que salió. Contesta como uno vencido.
+- **`PUT …/meetings/{id}/attendance` contesta 404 si nombra a quien no está en la lista o al alcance**
+  (D9), aunque ya tuviera una fila guardada: aceptarla diría que esa fila existe.
+- **El ministerio de una reunión tampoco cambia mientras un plan suyo no encaje en el nuevo** (D9):
+  si no, un ministerio vería por ella la clase de otro.
+- **Un cargo fuera de alcance es el 404 de la ruta, y el cargo `DIRECTOR_JA` no se edita ni se cierra
+  desde el club** (D6): la dirección JA no se cambia desde el club, y su título tampoco.
+- **El cargo `DIRECTOR_JA` se cierra solo cuando acaba la dirección JA** (D6): si no, la página del
+  club seguiría enseñando a quien ya no lo es.
+- **El correo de requisitos por revisar tiene su tope de 12 horas por alcance** (D11): con uno por
+  club, el aviso de un ministerio callaría el de los demás.
+- **Nunca se nombra como director a una cuenta suspendida o sin aprobar** (D11): el tutor leería el
+  nombre de alguien que no puede responder. Si no hay otra, no sale ninguno.
+- **Una fila fuera de alcance contesta lo que esa ruta contesta para la de otro club** (D3): en
+  algunas rutas de una persona es un 403, no un 404, y cambiarlo delataría la diferencia.
+- **Códigos que se añadieron**, para que la web distinga cada caso: `post_only_for_director` (422),
+  `meeting_has_attendance` (409), `own_ministry` (403), `staff_ministry_forbidden` (403),
+  `direction_ministry_forbidden` (403), `last_club_direction` (409) y `direction_title_fixed` (403).
