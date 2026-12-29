@@ -739,9 +739,10 @@ quien llega a un solo ministerio.
 **Orden de publicación (obligatorio, `main` se despliega solo)**
 
 1. Aplicar a mano, después de la 039, **las dos migraciones y en este orden**, cada una en una sola transacción con
-   `SET LOCAL lock_timeout = '5s'` y **antes** de fusionar: `backend/migrations/040_ministry_reach.sql` (ministerio de unidades, reuniones e invitaciones; `post`; cargo
-   `DIRECTOR_JA`) y `backend/migrations/041_club_approval_via.sql` (columna `users.club_approval_via`). Son aditivas e
-   idempotentes, no rellenan nada, y la API anterior ignora las columnas.
+   `SET LOCAL lock_timeout = '5s'` y **antes** de fusionar: `backend/migrations/040_ministry_reach.sql` (ministerio de
+   unidades, reuniones e invitaciones; `post`; cargo `DIRECTOR_JA`) y `backend/migrations/041_club_approval_via.sql`
+   (columna `users.club_approval_via`). Son aditivas e idempotentes, no rellenan nada, y la API anterior ignora las
+   columnas.
 2. Lo mismo **en todo sitio donde corra esta API, cada nodo de evento incluido**, antes de su código nuevo: sin la 041
    falla toda lectura de `users`, y la sincronización manual del nodo compara su esquema con el de producción y se detiene.
 3. Fusionar y desplegar la API. La web anterior no manda `ministry` ni `post`: con personal sin ministerio, lo que cree

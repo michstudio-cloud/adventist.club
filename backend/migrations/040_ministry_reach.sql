@@ -14,10 +14,18 @@
 -- No borra ni reescribe ninguna fila: no hay relleno. La API anterior ignora las columnas.
 --
 -- APLICAR ANTES DE DESPLEGAR EL CÓDIGO, después de 039. Idempotente.
+-- En una sola transacción: psql -1 -f 040_ministry_reach.sql
+--
+-- ANTES de publicar el código anterior: otro rol, o de baja, a toda dirección de ministerio o JA
+-- invitada. Para él, todas dirigen el club entero.
 --
 -- Vuelta atrás (con el código anterior ya publicado), en este orden. Los dos índices de antes
 -- solo se pueden crear si ningún club repite entre ministerios un nombre de unidad activa o
--- una reunión:
+-- una reunión. Estas dos consultas, antes de empezar, no deben dar filas:
+--   SELECT club_id, lower(name) FROM club_units WHERE status = 'active'
+--     GROUP BY 1, 2 HAVING count(*) > 1;
+--   SELECT club_id, held_on, kind, lower(coalesce(title, '')) FROM club_meetings
+--     GROUP BY 1, 2, 3, 4 HAVING count(*) > 1;
 --   DELETE FROM club_invitations WHERE role = 'CLUB_DIRECTOR';
 --   DELETE FROM club_officers WHERE title = 'DIRECTOR_JA';
 --   DROP INDEX club_units_active_name_key;
