@@ -8,6 +8,7 @@ equality and left the hierarchy as a TODO.
 """
 import uuid
 from datetime import date, datetime, timedelta, timezone
+from typing import TYPE_CHECKING
 
 from sqlalchemy import exists, false, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -38,6 +39,9 @@ from app.security import (
     ROLE_RANK,
     STUDENT,
 )
+
+if TYPE_CHECKING:
+    from app.reach import Reach  # that module imports this one
 
 # Roles that may look at the members of their own organization subtree through
 # `GET /users`, which carries e-mails and birth dates. CLUB_SECRETARY and
@@ -330,12 +334,17 @@ async def can_appoint_counselor(db: AsyncSession, actor: User, club: Organizatio
     return is_admin_role(actor) or actor.role == CLUB_DIRECTOR
 
 
-async def _covers_member(db: AsyncSession, actor: User, member: User) -> bool:
+async def _covers_member(
+    db: AsyncSession, actor: User, member: User, reach: "Reach | None" = None
+) -> bool:
     """Staff with a ministry act on the people of that ministry only (`app.reach`). It narrows
-    a club-staff branch AFTER that branch's own check: alone it allows strangers."""
+    a club-staff branch AFTER that branch's own check: alone it allows strangers.
+
+    `reach`, here and in the functions that take it: the reach of `actor` a caller that asks
+    for many people already holds (`reach.with_people`), so it costs no query per person."""
     from app.reach import covers_member  # that module imports this one
 
-    return await covers_member(db, actor, member)
+    return await covers_member(db, actor, member, reach)
 
 
 async def can_view_user(db: AsyncSession, actor: User, target: User) -> bool:
@@ -401,7 +410,11 @@ def club_staff_in_good_standing(actor: User, roles: tuple[str, ...] = CLUB_REVIE
 
 
 async def _has_club_jurisdiction(
-    db: AsyncSession, actor: User, enrollment: HonorEnrollment, roles: tuple[str, ...]
+    db: AsyncSession,
+    actor: User,
+    enrollment: HonorEnrollment,
+    roles: tuple[str, ...],
+    reach: "Reach | None" = None,
 ) -> bool:
     """`actor` holds one of `roles` in the club the enrolled member belongs to today
     (not the club stored on the enrollment: a member who moves takes their reviewers along)."""
@@ -415,21 +428,25 @@ async def _has_club_jurisdiction(
     # keep every other power, including ruling on the enrollments of adults.
     if is_minor_user(member) and not may_handle_minors(actor):
         return False
-    return await _covers_member(db, actor, member)
+    return await _covers_member(db, actor, member, reach)
 
 
-async def can_review(db: AsyncSession, actor: User, enrollment: HonorEnrollment) -> bool:
+async def can_review(
+    db: AsyncSession, actor: User, enrollment: HonorEnrollment, *, reach: "Reach | None" = None
+) -> bool:
     """The single place that decides who gives verdicts on an enrollment."""
     if actor.id == enrollment.user_id:
         return False  # nobody reviews their own work, whatever their role
     if is_master(actor):
         return True
-    if await _has_club_jurisdiction(db, actor, enrollment, CLUB_REVIEW_ROLES):
+    if await _has_club_jurisdiction(db, actor, enrollment, CLUB_REVIEW_ROLES, reach):
         return True
     return await is_course_instructor(db, actor, enrollment)  # Bloque B · I3
 
 
-async def can_issue(db: AsyncSession, actor: User, enrollment: HonorEnrollment) -> bool:
+async def can_issue(
+    db: AsyncSession, actor: User, enrollment: HonorEnrollment, *, reach: "Reach | None" = None
+) -> bool:
     if actor.id == enrollment.user_id:
         return False
     if is_master(actor):
@@ -441,7 +458,7 @@ async def can_issue(db: AsyncSession, actor: User, enrollment: HonorEnrollment) 
         return False
     if enrollment.mode != "CLUB":
         return await is_course_instructor(db, actor, enrollment)  # COURSE (Bloque D · I3)
-    return await _has_club_jurisdiction(db, actor, enrollment, (CLUB_DIRECTOR,))
+    return await _has_club_jurisdiction(db, actor, enrollment, (CLUB_DIRECTOR,), reach)
 
 
 async def can_view_portfolio(db: AsyncSession, actor: User, target: User) -> bool:
@@ -682,7 +699,12 @@ ATTENDANCE_CATEGORY = "ATTENDANCE"
 
 
 async def can_approve_activity(
-    db: AsyncSession, actor: User, member: User, category: str | None = None
+    db: AsyncSession,
+    actor: User,
+    member: User,
+    category: str | None = None,
+    *,
+    reach: "Reach | None" = None,
 ) -> bool:
     """Approve (or reject) a service / attendance log of `member` — F2 §1.3.
 
@@ -710,7 +732,7 @@ async def can_approve_activity(
     # E7: staff without a church letter in force never decide about a MINOR.
     if is_minor_user(member) and not may_handle_minors(actor):
         return False
-    return await _covers_member(db, actor, member)
+    return await _covers_member(db, actor, member, reach)
 
 
 # ----------------------------------------------------------------------------
@@ -908,6 +930,8 @@ async def can_bulk_sign(
     member: User,
     member_unit_id: uuid.UUID | None,
     led_units: list[uuid.UUID],
+    *,
+    reach: "Reach | None" = None,
 ) -> bool:
     """Sign a requirement of `enrollment` straight to COMPLETE (F3, §1.8).
 
@@ -917,13 +941,13 @@ async def can_bulk_sign(
     without a church letter in force."""
     if actor.id == enrollment.user_id:
         return False
-    if await can_review(db, actor, enrollment):
+    if await can_review(db, actor, enrollment, reach=reach):
         return True
     if member_unit_id is None or member_unit_id not in led_units:
         return False
     if is_minor_user(member) and not may_handle_minors(actor):
         return False
-    return await _covers_member(db, actor, member)
+    return await _covers_member(db, actor, member, reach)
 
 
 def can_invest_in_club(actor: User, club: Organization) -> bool:

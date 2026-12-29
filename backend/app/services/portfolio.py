@@ -52,7 +52,7 @@ from app.rbac import (
     is_master,
     member_club,
 )
-from app.reach import reach_of
+from app.reach import Reach, reach_of, with_people
 from app.schemas.portfolio import (
     CertificateIssue,
     CertificateOut,
@@ -930,17 +930,19 @@ async def remove_evidence(
 # ----------------------------------------------------------------------------
 # Review
 # ----------------------------------------------------------------------------
-async def _reviewer_scope(db: AsyncSession, actor: User) -> list | None:
-    """Whose work `actor` sees in the queue. None = everyone (MASTER_GC).
+async def _reviewer_scope(
+    db: AsyncSession, actor: User, club: Organization | None
+) -> tuple[list, Reach | None]:
+    """-> (whose work `actor` sees in the queue: conditions, none for MASTER_GC, who sees
+    everyone's; their reach in `club`, the one they staff, if any).
 
     Two ways in, and a verified instructor attached to a club has both: the members of the
     club they staff (Bloque A), those of their ministry when they have one, and the
     enrollments of the courses they teach (Bloque B).
     """
     if is_master(actor):
-        return None
-    arms = []
-    club = await member_club(db, actor) if club_staff_in_good_standing(actor) else None
+        return [], None
+    arms, reach = [], None
     if club is not None:
         reach = await reach_of(db, actor, club)
         arms.append(and_(User.organization_id == club.id, reach.where_person(User.id)))
@@ -951,7 +953,7 @@ async def _reviewer_scope(db: AsyncSession, actor: User) -> list | None:
         raise HTTPException(
             status.HTTP_403_FORBIDDEN, "Solo los revisores de un club aprobado tienen cola de revisión"
         )
-    return [or_(*arms)] if len(arms) > 1 else arms
+    return ([or_(*arms)] if len(arms) > 1 else arms), reach
 
 
 async def _taught_course_ids(db: AsyncSession, actor: User) -> list[uuid.UUID]:
@@ -970,10 +972,12 @@ async def _taught_course_ids(db: AsyncSession, actor: User) -> list[uuid.UUID]:
 async def review_queue(
     db: AsyncSession, actor: User, queue_status: str, limit: int, offset: int
 ) -> list[QueueRequirement] | list[QueueReady]:
-    reach = await _reviewer_scope(db, actor)
+    # Held for the whole page: `can_issue` finds the club in the session, row after row.
+    club = await member_club(db, actor) if club_staff_in_good_standing(actor) else None
+    conditions, reach = await _reviewer_scope(db, actor, club)
     # Jurisdiction is the member's club of today (or the reviewer's own courses), and never
     # the reviewer's own work.
-    scope = [HonorEnrollment.user_id != actor.id, *(reach or [])]
+    scope = [HonorEnrollment.user_id != actor.id, *conditions]
 
     if queue_status == READY:
         stmt = (
@@ -983,6 +987,8 @@ async def review_queue(
             .order_by(HonorEnrollment.ready_at, HonorEnrollment.id)
         )
         rows = (await db.execute(stmt.limit(limit).offset(offset))).all()
+        if reach is not None:
+            reach = await with_people(db, reach, [member for _, member in rows])
         queued = [enrollment for enrollment, _ in rows]
         honors = await _honor_refs(db, queued)
         program_refs = await programs.program_refs(db, queued)   # Bloque F
@@ -994,7 +1000,7 @@ async def review_queue(
                 type="program" if enrollment.program_id else "honor",
                 program=program_refs.get(enrollment.id),
                 ready_at=enrollment.ready_at,
-                can_issue=await can_issue(db, actor, enrollment),
+                can_issue=await can_issue(db, actor, enrollment, reach=reach),
             )
             for enrollment, member in rows
         ]

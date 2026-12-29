@@ -56,7 +56,7 @@ from app.rbac import (
     profile_is_minor,
     visible_avatar,
 )
-from app.reach import reach_of
+from app.reach import reach_of, with_people
 from app.schemas.club_classes import (
     AvailableClass,
     BlockSignIn,
@@ -525,6 +525,7 @@ async def block_sign(
             )
         ).all()
     }
+    reach = await with_people(db, reach, [member for _, _, member in found.values()])
     progress = {}
     if found:
         progress = {
@@ -554,7 +555,9 @@ async def block_sign(
         else:
             enrollment, unit_id, member = row
             if enrollment_id not in may_sign:
-                may_sign[enrollment_id] = await can_bulk_sign(db, actor, enrollment, member, unit_id, led)
+                may_sign[enrollment_id] = await can_bulk_sign(
+                    db, actor, enrollment, member, unit_id, led, reach=reach
+                )
             if not may_sign[enrollment_id]:
                 reason = "own_enrollment" if enrollment.user_id == actor.id else "out_of_reach"
             elif enrollment.status in portfolio.FROZEN:
@@ -626,8 +629,9 @@ async def invest(
     reach = await reach_of(db, actor, club)
     rows = (
         await db.execute(
-            select(HonorEnrollment)
+            select(HonorEnrollment, User)
             .join(ClubMembership, _live_in_club(club))
+            .join(User, User.id == HonorEnrollment.user_id)
             .where(
                 HonorEnrollment.id.in_(wanted),
                 HonorEnrollment.program_id == program.id,
@@ -635,14 +639,15 @@ async def invest(
                 reach.where(ClubMembership.ministry_id),
             )
         )
-    ).scalars().all()
+    ).all()
     # Plain values: `portfolio.issue` commits after each certificate.
-    statuses = {row.id: row.status for row in rows}
-    ready = [row for row in rows if row.status == READY]
+    statuses = {row.id: row.status for row, _ in rows}
+    ready = [row for row, _ in rows if row.status == READY]
     if ready:
         # No template of kind `program` for the ministry: 409 before a single certificate.
         await programs.program_template(db, payload.template, await curriculum.award_for(db, ready[0]))
-    allowed = {row.id: await can_issue(db, actor, row) for row in ready}
+    reach = await with_people(db, reach, [member for _, member in rows])
+    allowed = {row.id: await can_issue(db, actor, row, reach=reach) for row in ready}
     # 021: checked (and the saved signature read) once, before a single certificate is issued.
     signatures = await certificate_signatures.prepare(
         {"signature_director": payload.signature_director, "signature_instructor": payload.signature_instructor},

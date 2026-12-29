@@ -11,7 +11,7 @@ from app.models import ClubMembership, HonorEnrollment, Organization, User
 from app.security import utcnow
 from tests.conftest import fetch_one, module_factory, requires_db
 from tests.join_helpers import execute
-from tests.reach_helpers import into_unit, world
+from tests.reach_helpers import into_unit, staff, world
 from tests.test_club_classes import _program
 from tests.test_portfolio import _enroll, _honor, _review, _submit, r2  # noqa: F401 (r2: fixture)
 
@@ -111,6 +111,22 @@ REFUSED = {
 ALLOWED = dict.fromkeys(REFUSED, 200)
 
 
+async def _statements(request) -> int:
+    """How many queries the call `request()` costs. It must answer 200."""
+    seen = []
+
+    def count(conn, cursor, statement, parameters, context, executemany):
+        seen.append(statement)
+
+    event.listen(engine.sync_engine, "before_cursor_execute", count)
+    try:
+        response = await request()
+    finally:
+        event.remove(engine.sync_engine, "before_cursor_execute", count)
+    assert response.status_code == 200, response.text
+    return len(seen)
+
+
 async def _queue(client, w: dict, actor: str, url: str, person_field: str, **params) -> set[str]:
     response = await client.get(url, params=params, headers=w[actor]["headers"])
     assert response.status_code == 200, response.text
@@ -137,6 +153,22 @@ async def test_a_person_of_another_ministry_answers_like_a_stranger(client, w, r
 async def test_staff_without_a_ministry_see_every_person(client, w, r2):  # noqa: F811
     for key in ("p1", "a1", "n1"):
         assert _statuses(await _answers(client, w, "director", key)) == ALLOWED, key
+
+
+async def test_someone_attached_without_a_membership_is_the_whole_clubs(client, factory, w, r2):  # noqa: F811
+    attached = await factory.user("attached", "STUDENT", w["club"]["id"])
+
+    async def read(actor: str, person: dict) -> list[tuple]:
+        out = []
+        for url in (f"/api/v1/users/{person['id']}", f"/api/v1/portfolio/users/{person['id']}"):
+            response = await client.get(url, headers=w[actor]["headers"])
+            out.append((response.status_code, response.json()))
+        return out
+
+    stranger = await read("dir_a", w["x1"])
+    assert [code for code, _ in stranger] == [403, 403]
+    assert await read("dir_a", attached) == stranger
+    assert [code for code, _ in await read("director", attached)] == [200, 200]
 
 
 async def test_an_open_profile_is_read_as_a_member_would(client, factory):
@@ -239,6 +271,68 @@ async def test_the_queue_page_is_not_emptied(client, factory):
     page = await client.get(HOURS_QUEUE, params={"limit": 1}, headers=w["dir_a"]["headers"])
     assert page.status_code == 200, page.text
     assert [row["id"] for row in page.json()] == [mine]
+
+
+async def test_the_queues_cost_the_same_with_one_or_five_members(client, factory):
+    w = await world(factory, "cost")
+    people = [w["a1"], w["a2"]] + [
+        await staff(factory, f"cost-m{index}", w["club"], "STUDENT", "adventurers")
+        for index in range(3)
+    ]
+    honor = await _honor(factory, "cost-honor", (True,))
+    program = await _program(factory, "cost-class", ministry="adventurers")
+    base = f"/api/v1/clubs/{w['club']['id']}/classes/{program['id']}"
+    for person in people:
+        await _service_log(client, person)
+        await execute(
+            "UPDATE honor_enrollments SET status = 'READY', ready_at = now() WHERE id = :e",
+            e=uuid.UUID((await _enroll(client, person, honor))["id"]),
+        )
+    enrolled = await client.post(f"{base}/enroll", json={}, headers=w["director"]["headers"])
+    entries = [
+        {"enrollment_id": row["enrollment_id"], "requirement_id": program["requirements"][0]}
+        for row in enrolled.json()["enrolled"]
+        if row["membership_id"] in {person["membership_id"] for person in people}
+    ]
+    assert len(entries) == 5
+    # Signed already: signing again asks who may sign each card, and writes nothing.
+    done = await client.post(
+        f"{base}/sign", json={"entries": entries}, headers=w["director"]["headers"]
+    )
+    assert done.json()["signed"] == 5, done.text
+
+    async def costs(actor: str, members: int) -> dict[str, int]:
+        headers = w[actor]["headers"]
+
+        async def hours():
+            response = await client.get(HOURS_QUEUE, params={"limit": members}, headers=headers)
+            assert len(response.json()) == members
+            return response
+
+        async def ready():
+            response = await client.get(
+                REVIEW_QUEUE, params={"status": "READY", "limit": members}, headers=headers
+            )
+            assert [row["can_issue"] for row in response.json()] == [True] * members
+            return response
+
+        async def sign():
+            response = await client.post(
+                f"{base}/sign", json={"entries": entries[:members]}, headers=headers
+            )
+            reasons = [cell["reason"] for cell in response.json()["skipped"]]
+            assert reasons == ["already_complete"] * members
+            return response
+
+        return {
+            "hours": await _statements(hours),
+            "ready": await _statements(ready),
+            "sign": await _statements(sign),
+        }
+
+    one = {actor: await costs(actor, 1) for actor in ("director", "dir_a")}
+    five = {actor: await costs(actor, 5) for actor in ("director", "dir_a")}
+    assert five == one
 
 
 async def test_a_counselor_stops_at_the_ministry(client, factory):
@@ -384,18 +478,9 @@ async def test_the_matrix_of_a_ministry_costs_only_the_lookup_of_its_reach(clien
     assert enrolled.status_code == 200, enrolled.text
 
     async def statements(actor: str) -> int:
-        seen = []
-
-        def count(conn, cursor, statement, parameters, context, executemany):
-            seen.append(statement)
-
-        event.listen(engine.sync_engine, "before_cursor_execute", count)
-        try:
-            response = await client.get(f"{base}/matrix", headers=w[actor]["headers"])
-        finally:
-            event.remove(engine.sync_engine, "before_cursor_execute", count)
-        assert response.status_code == 200, response.text
-        return len(seen)
+        return await _statements(
+            lambda: client.get(f"{base}/matrix", headers=w[actor]["headers"])
+        )
 
     # Two more: the ministries of the club, asked only for staff who have one.
     assert (await statements("director"), await statements("dir_a")) == (6, 8)

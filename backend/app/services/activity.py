@@ -23,7 +23,7 @@ from app.rbac import (
     is_master,
     member_club,
 )
-from app.reach import reach_of
+from app.reach import Reach, reach_of, with_people
 from app.schemas.activity import ActivityCreate, ActivityDecision, ActivityListOut, ActivityOut
 from app.schemas.portfolio import PersonRef
 from app.security import utcnow
@@ -59,8 +59,14 @@ async def approved_totals(db: AsyncSession, enrollment: HonorEnrollment) -> dict
 # Serialization
 # ----------------------------------------------------------------------------
 async def _out(
-    db: AsyncSession, logs: list[ActivityLog], actor: User, *, deciders: bool = True
+    db: AsyncSession,
+    logs: list[ActivityLog],
+    actor: User,
+    *,
+    deciders: bool = True,
+    reach: Reach | None = None,
 ) -> list[ActivityOut]:
+    """`reach`: the actor's, when the caller holds it (a queue of many members)."""
     people = {
         user.id: user
         for user in (
@@ -74,6 +80,8 @@ async def _out(
             )
         ).scalars()
     }
+    if reach is not None:
+        reach = await with_people(db, reach, people.values())
     out = []
     # The answer is the same for every log of a member and category: asked once.
     may_decide: dict[tuple[uuid.UUID, str], bool] = {}
@@ -81,7 +89,9 @@ async def _out(
     async def can_decide(member: User, category: str) -> bool:
         key = (member.id, category)
         if key not in may_decide:
-            may_decide[key] = await can_approve_activity(db, actor, member, category)
+            may_decide[key] = await can_approve_activity(
+                db, actor, member, category, reach=reach
+            )
         return may_decide[key]
 
     for log in logs:
@@ -232,6 +242,7 @@ async def queue(
     conditions = [ActivityLog.status == SUBMITTED, ActivityLog.user_id != actor.id]
     if club_id is not None:
         conditions.append(ActivityLog.club_id == club_id)
+    reach = None
     if not is_master(actor):
         arms = []
         club = await member_club(db, actor)
@@ -268,7 +279,7 @@ async def queue(
     ).scalars().all()
     # The serializer asks `can_approve_activity` row by row: the club filter above is only a
     # coarse SQL narrowing, never the last word.
-    out = await _out(db, list(rows), actor)
+    out = await _out(db, list(rows), actor, reach=reach)
     return [row for row in out if row.can_decide]
 
 

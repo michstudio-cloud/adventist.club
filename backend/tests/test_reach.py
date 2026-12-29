@@ -171,13 +171,17 @@ async def test_covers_member(factory):
     other = await staff(factory, "cov-other", club, "STUDENT", "pathfinders")
     loose = await staff(factory, "cov-loose", club, "STUDENT")
     nobody = await factory.user("cov-nobody")
+    # Attached to the club by an administrator, without a membership row.
+    attached = await factory.user("cov-attached", "STUDENT", club["id"])
+    association = await factory.org("cov-assoc", "association")
+    above = await factory.user("cov-above", "ADMIN_ASSOCIATION", association["id"])
 
     async with SessionLocal() as db:
         actor = await db.get(User, uuid.UUID(director["id"]))
 
-        async def covers(member: dict) -> bool:
+        async def covers(member: dict, by: User = actor) -> bool:
             return await reach_rules.covers_member(
-                db, actor, await db.get(User, uuid.UUID(member["id"]))
+                db, by, await db.get(User, uuid.UUID(member["id"]))
             )
 
         assert await covers(own) is True
@@ -185,6 +189,46 @@ async def test_covers_member(factory):
         assert await covers(loose) is False
         assert await covers(director) is True
         assert await covers(nobody) is True
+        assert await covers(attached) is False
+        assert await covers(above) is True  # their organization is not a club
+        whole = await db.get(User, uuid.UUID(club["director"]["id"]))
+        assert await covers(attached, whole) is True
+
+
+async def test_a_reach_handed_in_answers_like_the_queries(factory):
+    """`covers_member` with the caller's own reach, alone or with a page loaded into it."""
+    club = await club_with(factory, "hand-club", TWO)
+    neighbour = await club_with(factory, "hand-neighbour", TWO)
+    narrow = await staff(factory, "hand-dir", club, "CLUB_DIRECTOR", "adventurers")
+    people = [
+        await staff(factory, "hand-own", club, "STUDENT", "adventurers"),
+        await staff(factory, "hand-other", club, "STUDENT", "pathfinders"),
+        await staff(factory, "hand-loose", club, "STUDENT"),
+        await factory.user("hand-attached", "STUDENT", club["id"]),
+        await staff(factory, "hand-away", neighbour, "STUDENT", "pathfinders"),
+        await factory.user("hand-nobody"),
+    ]
+    async with SessionLocal() as db:
+        members = [await db.get(User, uuid.UUID(person["id"])) for person in people]
+        for actor, expected in (
+            (narrow, [True, False, False, False, True, True]),
+            (club["director"], [True] * 6),
+        ):
+            user, node = await _actor_and_club(db, actor, club)
+            reach = await reach_rules.reach_of(db, user, node)
+            page = await reach_rules.with_people(db, reach, members)
+            for handed in (None, reach, page):
+                answers = [
+                    await reach_rules.covers_member(db, user, member, handed) for member in members
+                ]
+                assert answers == expected, handed
+
+        # A reach over the whole of ANOTHER club opens nothing here.
+        user, node = await _actor_and_club(db, neighbour["director"], neighbour)
+        foreign = await reach_rules.reach_of(db, user, node)
+        assert foreign.club_wide
+        user, _ = await _actor_and_club(db, narrow, club)
+        assert await reach_rules.covers_member(db, user, members[1], foreign) is False
 
 
 async def test_where_and_where_person(factory):

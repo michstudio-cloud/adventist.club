@@ -6,7 +6,8 @@ from the caller's ACTIVE membership in that club, never from `users.role` nor th
 `rbac` imports this module only inside functions: this one imports `rbac` at the top.
 """
 import uuid
-from dataclasses import dataclass
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass, field, replace
 from typing import Literal
 
 from fastapi import HTTPException, status
@@ -34,6 +35,9 @@ class Reach:
     # The actor's ACTIVE membership in this club. Not looked up for the administration.
     membership: ClubMembership | None
     administration: bool
+    # The ministry of the people of a page, by user id (`with_people`): `covers_member` answers
+    # for them without a query. Never the authority on who is missing from it.
+    people: Mapping[uuid.UUID, uuid.UUID | None] = field(default_factory=dict, compare=False)
 
     @property
     def club_wide(self) -> bool:
@@ -118,16 +122,51 @@ async def require_club_wide(db: AsyncSession, actor: User, club: Organization) -
     return reach
 
 
-async def covers_member(db: AsyncSession, actor: User, member: User) -> bool:
-    """Is `member` within the reach of `actor`, in the club `member` is ACTIVE in? Oneself and
-    a person without a club are never out of reach: this narrows, it does not decide."""
+async def with_people(db: AsyncSession, reach: Reach, members: Iterable[User]) -> Reach:
+    """`reach` knowing the ministry of `members` (a page), in one query; none when it is the
+    whole club, which covers everybody. Somebody ACTIVE in another club is left out, so
+    `covers_member` asks for them as always."""
+    if reach.club_wide:
+        return reach
+    # Attached to this club: without an ACTIVE membership, of no ministry.
+    people = {member.id: None for member in members if member.organization_id == reach.club_id}
+    if not people:
+        return reach
+    stmt = select(
+        ClubMembership.user_id, ClubMembership.club_id, ClubMembership.ministry_id
+    ).where(ClubMembership.user_id.in_(list(people)), ClubMembership.status == _ACTIVE)
+    for user_id, club_id, ministry_id in (await db.execute(stmt)).all():
+        if club_id == reach.club_id:
+            people[user_id] = ministry_id
+        else:
+            del people[user_id]
+    return replace(reach, people=people)
+
+
+async def covers_member(
+    db: AsyncSession, actor: User, member: User, reach: Reach | None = None
+) -> bool:
+    """Is `member` within the reach of `actor`, in the club `member` is ACTIVE in (or, without
+    a membership, attached to: then they have no ministry)? Oneself and a person without a club
+    are never out of reach: this narrows, it does not decide.
+
+    `reach`: the reach of `actor` the caller already holds, to answer for a page without
+    queries. It is used only for people of its own club; for anybody else it is ignored."""
     if member.id == actor.id:
         return True
+    if reach is not None and member.organization_id == reach.club_id:
+        if reach.club_wide:
+            return True
+        if member.id in reach.people:
+            return reach.covers(reach.people[member.id])
     membership = await _active_membership(db, member.id)
-    if membership is None:
+    club_id = membership.club_id if membership is not None else member.organization_id
+    club = await db.get(Organization, club_id) if club_id is not None else None
+    # An account may hang from an association or a church: that is no club to have a reach in.
+    if club is None or club.type != ministry_service.CLUB_TYPE:
         return True
-    club = await db.get(Organization, membership.club_id)
-    return (await reach_of(db, actor, club)).covers(membership.ministry_id)
+    ministry_id = membership.ministry_id if membership is not None else None
+    return (await reach_of(db, actor, club)).covers(ministry_id)
 
 
 async def born_with(
