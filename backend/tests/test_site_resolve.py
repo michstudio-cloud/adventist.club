@@ -24,10 +24,12 @@ factory = module_factory("siteresolve")
 
 RESOLVE = "/api/v1/sites/resolve"
 SECRET = "s" * 40
-BODY_FIELDS = {
+OLD_BODY_FIELDS = {
     "club", "ministry", "slug", "host", "requested_host", "is_canonical", "preview", "version",
     "brand", "ministries", "accepts_requests",
 }
+SURFACE_FIELDS = {"surface", "surfaces", "session_domain"}
+BODY_FIELDS = OLD_BODY_FIELDS | SURFACE_FIELDS
 BRAND_FIELDS = {
     "name", "short_name", "color", "accent", "font", "scheme", "logo_url", "wordmark_url",
     "icon_url", "cover_url", "share_image_url", "cover_alt", "tagline", "contact_email",
@@ -116,6 +118,30 @@ async def _close_requests(club: dict) -> None:
     await _sql("UPDATE organizations SET metadata_json ="
                " '{\"profile\": {\"accepts_requests\": false}}' WHERE id = :id",
                id=uuid.UUID(club["id"]))
+
+
+async def _space(client, world, club: dict, door: str, surface: str,
+                 activate: bool = True) -> dict:
+    """A space of the club: `<surface>.<door>`."""
+    headers = world["master"]["headers"]
+    response = await client.post(f"/api/v1/clubs/{club['id']}/sites", headers=headers,
+                                 json={"host": f"{surface}.{door}", "surface": surface})
+    assert response.status_code == 201, response.text
+    site = response.json()
+    return await _set_status(client, world, site, "active") if activate else site
+
+
+async def _set_status(client, world, site: dict, value: str) -> dict:
+    response = await client.patch(f"/api/v1/club-sites/{site['id']}",
+                                  headers=world["master"]["headers"], json={"status": value})
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+async def _resolved(client, host: str) -> dict:
+    response = await client.get(RESOLVE, params={"host": host})
+    assert response.status_code == 200, response.text
+    return response.json()
 
 
 def _not_found(response, cache: str = MISSING) -> None:
@@ -454,3 +480,124 @@ async def test_limit_only_for_strangers(client, factory, world, with_secret, lim
         response = await client.get(RESOLVE, params={"host": host},
                                     headers={PROXY_AUTH_HEADER: SECRET})
         assert response.status_code == 200, (attempt, response.text)
+
+
+# ----------------------------------------------------------------------------
+# The two spaces: `admin.` and `dash.` of the club's own domain
+# ----------------------------------------------------------------------------
+@requires_db
+async def test_a_club_without_spaces_answers_as_before(client, factory, world):
+    club, door = await _live_club(client, factory, world, "plain")
+    secondary = _host(factory, "plain-www")
+    await _site(client, world, club, secondary)
+
+    body = await _resolved(client, door)
+    assert set(body) == OLD_BODY_FIELDS | {"surface", "surfaces", "session_domain"}
+    assert (body["surface"], body["session_domain"]) == ("door", None)
+    assert body["surfaces"] == {"door": door, "admin": None, "dash": None}
+    assert body["is_canonical"] is True
+
+    other = await _resolved(client, secondary)
+    assert (other["surface"], other["is_canonical"], other["host"]) == ("door", False, door)
+
+
+@requires_db
+async def test_a_space_resolves_to_its_club(client, factory, world):
+    club, door = await _live_club(client, factory, world, "space")
+    await _space(client, world, club, door, "admin")
+
+    body = await _resolved(client, f"admin.{door}")
+
+    assert body["club"]["id"] == club["id"]
+    assert (body["surface"], body["host"], body["requested_host"], body["is_canonical"],
+            body["session_domain"]) == ("admin", door, f"admin.{door}", True, door)
+    assert body["surfaces"] == {"door": door, "admin": f"admin.{door}", "dash": None}
+
+
+@requires_db
+async def test_the_door_learns_its_spaces(client, factory, world):
+    club, door = await _live_club(client, factory, world, "learns")
+    before = await _resolved(client, door)
+
+    await _space(client, world, club, door, "admin")
+    await _space(client, world, club, door, "dash")
+    after = await _resolved(client, door)
+
+    assert after["surfaces"] == {"door": door, "admin": f"admin.{door}", "dash": f"dash.{door}"}
+    assert (after["surface"], after["session_domain"]) == ("door", door)
+    assert after["version"] != before["version"]
+
+
+@requires_db
+async def test_a_secondary_door_with_spaces(client, factory, world):
+    club, door = await _live_club(client, factory, world, "second")
+    secondary = _host(factory, "second-other")
+    await _site(client, world, club, secondary)
+    await _space(client, world, club, door, "admin")
+
+    body = await _resolved(client, secondary)
+
+    assert (body["surface"], body["is_canonical"], body["host"], body["session_domain"]) == (
+        "door", False, door, door)
+    assert body["surfaces"] == {"door": door, "admin": f"admin.{door}", "dash": None}
+
+
+@requires_db
+async def test_a_platform_primary_never_shares_a_session(client, factory, world):
+    club = await factory.org("platform", "club", world["association"])
+    await _brand(client, world, club, color="#1D4ED8", published=True)
+    door = _host(factory, "platform")
+    # The service refuses a space under a platform address: the rows on their own.
+    for host, kind, surface in ((door, "platform", "door"), (f"admin.{door}", "custom", "admin")):
+        await _sql("INSERT INTO club_sites (club_id, host, kind, surface, status, is_primary,"
+                   " activated_at) VALUES (:club, :host, :kind, :surface, 'active', :primary,"
+                   " now())",
+                   club=uuid.UUID(club["id"]), host=host, kind=kind, surface=surface,
+                   primary=surface == "door")
+
+    for host in (door, f"admin.{door}"):
+        body = await _resolved(client, host)
+        assert body["surfaces"]["admin"] == f"admin.{door}"
+        assert body["session_domain"] is None
+
+
+@requires_db
+async def test_a_pending_or_disabled_space_does_not_resolve(client, factory, world):
+    club, door = await _live_club(client, factory, world, "off")
+    await _space(client, world, club, door, "admin", activate=False)
+    dash = await _space(client, world, club, door, "dash")
+    await _set_status(client, world, dash, "disabled")
+
+    for host in (f"admin.{door}", f"dash.{door}"):
+        _not_found(await client.get(RESOLVE, params={"host": host}))
+    body = await _resolved(client, door)
+    assert body["surfaces"] == {"door": door, "admin": None, "dash": None}
+    assert body["session_domain"] is None
+
+
+@requires_db
+async def test_no_session_domain_once_the_spaces_are_off(client, factory, world):
+    club, door = await _live_club(client, factory, world, "back")
+    spaces = [await _space(client, world, club, door, surface) for surface in ("admin", "dash")]
+    assert (await _resolved(client, door))["session_domain"] == door
+
+    for space in spaces:
+        await _set_status(client, world, space, "disabled")
+
+    assert (await _resolved(client, door))["session_domain"] is None
+
+
+@requires_db
+async def test_a_preview_has_no_spaces(client, factory, world, with_secret):
+    club, door = await _live_club(client, factory, world, "peek")
+    slug = (await _resolved(client, door))["slug"]
+    await _space(client, world, club, door, "admin")
+
+    response = await client.get(RESOLVE, params={"slug": slug},
+                                headers={PROXY_AUTH_HEADER: SECRET})
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert (body["surface"], body["session_domain"], body["host"], body["is_canonical"]) == (
+        "door", None, door, True)
+    assert body["surfaces"] == {"door": door, "admin": None, "dash": None}

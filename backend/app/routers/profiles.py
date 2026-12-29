@@ -26,13 +26,11 @@ from app.schemas.profile import (
     MyProfile,
     MyXp,
     ProfileWithConduct,
-    ProfileXp,
     PublicProfile,
     XpAwardCreate,
     XpAwardCreated,
     XpAwardOut,
     XpAwardPage,
-    XpBySource,
 )
 from app.security import COUNSELOR, utcnow
 from app.services import memberships as membership_service
@@ -78,9 +76,7 @@ async def my_xp(
     db: AsyncSession = Depends(get_db),
 ):
     """Own XP by source, the conduct bar and the history of awards (newest first)."""
-    breakdown = await xp.xp_of(db, current_user.id)
-    conduct = (await xp.conduct_of(db, [current_user.id]))[current_user.id]
-    level = xp.level_for(breakdown.total)
+    standing = await profile_service.xp_standing(db, current_user.id)
     awarded_by = aliased(User)
     rows = (
         await db.execute(
@@ -96,14 +92,7 @@ async def my_xp(
         await db.execute(select(func.count()).where(XpAward.user_id == current_user.id))
     ).scalar_one()
     return MyXp(
-        xp=ProfileXp(
-            total=breakdown.total,
-            level=level.level,
-            level_name=level.name,
-            next_level_at=level.next_level_at,
-        ),
-        by_source=XpBySource(**breakdown.as_dict()),
-        conduct=profile_service.conduct_bar(conduct),
+        **dict(standing),
         awards=XpAwardPage(
             items=[_award_out(award, name) for award, name in rows],
             total=total,

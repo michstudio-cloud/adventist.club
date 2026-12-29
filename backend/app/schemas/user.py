@@ -9,7 +9,8 @@ from app.models import Guardianship, User
 from app.schemas.auth import RoleName
 from app.schemas.membership import ClubRef
 from app.schemas.org_invitation import ScopedRoleOut
-from app.schemas.ministry import MinistryContext
+from app.schemas.ministry import MinistryContext, MinistryRef
+from app.schemas.unit import PersonRef, UnitRef
 
 UserStatus = Literal["ACTIVE", "SUSPENDED", "INACTIVE"]
 VerificationStatus = Literal["PENDING", "VERIFIED", "REJECTED"]
@@ -132,7 +133,8 @@ class GuardianshipCreate(BaseModel):
 
 class ChildGuardianship(BaseModel):
     """A guardianship as the adult sees it on their panel: the minor, their
-    club, and what is waiting for a decision. No e-mail, no birth date."""
+    club, and what is waiting for a decision. No e-mail, no birth date. A link
+    that is not APPROVED, or whose child is no longer a minor, carries the link alone."""
 
     id: str
     guardian_id: str
@@ -141,7 +143,7 @@ class ChildGuardianship(BaseModel):
     consent_status: str
     consent_granted_at: datetime | None
     created_at: datetime
-    child_name: str
+    child_name: str | None
     # Bloque G: the link to `/u/{handle}` (always filled by the trigger of 014_profiles.sql;
     # typed like `PublicProfile.handle`) and the current state of the photo switch.
     handle: str | None = None
@@ -152,6 +154,10 @@ class ChildGuardianship(BaseModel):
     # The active membership's id, so the panel can call .../{membership_id}/consent/revoke.
     membership_id: str | None = None
     pending_consents: list[str] = []
+    # Of the membership `club` and `membership_status` describe, as `MembershipOut` has them.
+    unit: UnitRef | None = None
+    counselor: PersonRef | None = None
+    ministry: MinistryRef | None = None
 
 
 class GuardianshipResponse(BaseModel):

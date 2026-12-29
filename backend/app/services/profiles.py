@@ -28,6 +28,7 @@ from app.schemas.profile import (
     HonorEarned,
     HonorInProgress,
     MyProfile,
+    PersonXp,
     ProfileAssociation,
     ProfileBadge,
     ProfileClass,
@@ -38,6 +39,7 @@ from app.schemas.profile import (
     ProfileWithConduct,
     ProfileXp,
     PublicProfile,
+    XpBySource,
 )
 from app.security import utcnow
 from app.services import xp
@@ -430,6 +432,24 @@ async def build_profile(
 
 def conduct_bar(score: int) -> ConductBar:
     return ConductBar(score=score, start=xp.CONDUCT_START, window_weeks=xp.CONDUCT_WEEKS)
+
+
+async def xp_standing(db: AsyncSession, user_id: uuid.UUID) -> PersonXp:
+    """XP, level, sources and conduct bar, with the number: the caller has already decided
+    that the reader may see it."""
+    breakdown = await xp.xp_of(db, user_id)
+    conduct = (await xp.conduct_of(db, [user_id]))[user_id]
+    level = xp.level_for(breakdown.total)
+    return PersonXp(
+        xp=ProfileXp(
+            total=breakdown.total,
+            level=level.level,
+            level_name=level.name,
+            next_level_at=level.next_level_at,
+        ),
+        by_source=XpBySource(**breakdown.as_dict()),
+        conduct=conduct_bar(conduct),
+    )
 
 
 async def profile_for(

@@ -226,6 +226,28 @@ def _one_entry_per_member(entries: list) -> None:
         raise ValueError("Cada miembro aparece una sola vez en la lista")
 
 
+class PersonMeeting(BaseModel):
+    meeting_id: str
+    held_on: date
+    title: str | None
+    status: AttendanceStatus
+
+
+class PersonAttendanceTotals(BaseModel):
+    present: int
+    late: int
+    absent: int
+    justified: int
+
+
+class PersonAttendance(BaseModel):
+    """One person's lists in one club, newest first."""
+
+    meetings: list[PersonMeeting]
+    totals: PersonAttendanceTotals
+    pct: float | None
+
+
 class AttendanceEntry(BaseModel):
     membership_id: uuid_module.UUID
     status: AttendanceStatus

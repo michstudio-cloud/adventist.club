@@ -21,6 +21,7 @@ from app.rbac import (
     club_staff_in_good_standing,
     member_club,
     can_manage_user,
+    can_view_portfolio,
     can_view_user,
     director_blocked,
     get_org_path,
@@ -33,7 +34,8 @@ from app.rbac import (
 from app.schemas.auth import MFAResetRequest, RoleName
 from app.schemas.membership import as_club_ref
 from app.schemas.ministry import PreferencesUpdate
-from app.schemas.profile import MyProfile, ProfileUpdate
+from app.schemas.profile import MyProfile, PersonXp, ProfileUpdate
+from app.schemas.secretaria import PersonAttendance
 from app.schemas.user import (
     ChildGuardianship,
     GuardianshipCreate,
@@ -44,6 +46,7 @@ from app.schemas.user import (
     UserUpdate,
 )
 from app.security import INSTRUCTOR, MASTER_GC, PARENT_GUARDIAN, STUDENT, utcnow
+from app.services import attendance as attendance_service
 from app.services import email as email_service
 from app.services import join_intents
 from app.services import memberships as membership_service
@@ -51,6 +54,7 @@ from app.services import ministry_context
 from app.services import mfa as mfa_service
 from app.services import profiles as profile_service
 from app.services import storage
+from app.services import units as unit_service
 from app.services.audit import record_audit
 
 router = APIRouter(prefix="/api/v1/users", tags=["users"])
@@ -68,6 +72,8 @@ ADMIN_ONLY_FIELDS = {
 # as for anyone they manage: never a role at or above their own, never an
 # organization outside their subtree. Nobody else can touch these on themselves.
 SELF_ADMIN_FIELDS = {"role", "organization_id", "status"}
+# One answer for a person who does not exist and for one the caller may not see.
+USER_NOT_FOUND = "user_not_found"
 # Columns that may be set to NULL through the API.
 NULLABLE_FIELDS = {"avatar_url", "organization_id", "birth_date"}
 
@@ -317,12 +323,52 @@ async def create_guardianship(
     return GuardianshipResponse.from_model(row)
 
 
+async def _child_row(db: AsyncSession, guardianship: Guardianship, child: User) -> ChildGuardianship:
+    """One link of `my-children`. Declaring a link proves nothing and an approved
+    one ends with childhood: unless it is APPROVED and over a minor (the test of
+    `can_view_portfolio`), the answer carries the link and nothing of the person."""
+    link = GuardianshipResponse.from_model(guardianship).model_dump()
+    approved = guardianship.consent_status == CONSENT_GRANTED
+    if not (approved and profile_is_minor(child, has_guardian=True)):
+        return ChildGuardianship(**link, child_name=None)
+
+    active = await membership_service.active_membership(db, child.id)
+    pending = await membership_service.open_memberships(db, child.id)
+    awaiting_consent = [m for m in pending if m.status == membership_service.PENDING_CONSENT]
+    awaiting_club = [m for m in pending if m.status == membership_service.PENDING_APPROVAL]
+    # The membership the row describes: the active one, else the club's queue, else mine.
+    shown = active or next(iter(awaiting_club + awaiting_consent), None)
+
+    club, out = None, None
+    if shown is not None:
+        club = await db.get(Organization, shown.club_id)
+        unit, counselor = await unit_service.membership_context(db, shown)
+        out = await membership_service.membership_out(
+            db, shown, club, unit=unit, counselor=counselor
+        )
+
+    return ChildGuardianship(
+        **link,
+        child_name=child.name,
+        handle=child.handle,
+        guardian_allows_avatar=bool(child.guardian_allows_avatar),
+        child_age=age_in_years(child.birth_date),
+        club=as_club_ref(club) if club is not None else None,
+        membership_status=shown.status if shown else None,
+        membership_id=str(active.id) if active else None,
+        pending_consents=[str(m.id) for m in awaiting_consent],
+        unit=out.unit if out else None,
+        counselor=out.counselor if out else None,
+        ministry=out.ministry if out else None,
+    )
+
+
 @router.get("/guardianships/my-children", response_model=list[ChildGuardianship])
 async def my_children(
     current_user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)
 ):
-    """My minors: name, age, their club and whatever of theirs is waiting for
-    me. Any adult may hold a guardianship (D9)."""
+    """My minors: name, age, their club, unit and whatever of theirs is waiting
+    for me. Any adult may hold a guardianship (D9)."""
     if is_minor_user(current_user):
         raise HTTPException(
             status.HTTP_403_FORBIDDEN, "Sólo una persona adulta puede tener menores a cargo."
@@ -334,28 +380,7 @@ async def my_children(
         .order_by(Guardianship.created_at)
     )
     rows = (await db.execute(stmt)).all()
-
-    children = []
-    for guardianship, child in rows:
-        membership = await membership_service.active_membership(db, child.id)
-        pending = await membership_service.open_memberships(db, child.id)
-        club = await db.get(Organization, membership.club_id) if membership else None
-        children.append(
-            ChildGuardianship(
-                **GuardianshipResponse.from_model(guardianship).model_dump(),
-                child_name=child.name,
-                handle=child.handle,
-                guardian_allows_avatar=bool(child.guardian_allows_avatar),
-                child_age=age_in_years(child.birth_date),
-                club=as_club_ref(club) if club is not None else None,
-                membership_status=membership.status if membership else None,
-                membership_id=str(membership.id) if membership else None,
-                pending_consents=[
-                    str(row.id) for row in pending if row.status == membership_service.PENDING_CONSENT
-                ],
-            )
-        )
-    return children
+    return [await _child_row(db, guardianship, child) for guardianship, child in rows]
 
 
 @router.get("/guardianships/my-guardians", response_model=list[GuardianshipResponse])
@@ -490,6 +515,58 @@ async def list_users(
         # (or a director out of grace) read no record of a minor, e-mail and birth date included.
         rows = [row for row in rows if row.id == current_user.id or not is_minor_user(row)]
     return [UserResponse.from_model(row) for row in rows]
+
+
+async def _get_portfolio_user_or_404(db: AsyncSession, actor: User, user_id: uuid.UUID) -> User:
+    target = await db.get(User, user_id)
+    if target is None or not await can_view_portfolio(db, actor, target):
+        raise HTTPException(status.HTTP_404_NOT_FOUND, USER_NOT_FOUND)
+    return target
+
+
+async def _may_read_club_attendance(
+    db: AsyncSession, actor: User, person: User, club_id: uuid.UUID
+) -> bool:
+    """May `actor`, already past the portfolio gate for `person`, read their attendance in THIS
+    club? The person, MASTER_GC and the approved guardian of a minor: any club. Otherwise the
+    administration: the clubs in its scope; and club staff or a reviewer: their own club only."""
+    if actor.id == person.id or is_master(actor):
+        return True
+    if profile_is_minor(person, has_guardian=True):
+        guardianship = select(Guardianship.id).where(
+            Guardianship.guardian_id == actor.id,
+            Guardianship.child_id == person.id,
+            Guardianship.consent_status == CONSENT_GRANTED,
+        )
+        if (await db.execute(guardianship.limit(1))).scalar_one_or_none() is not None:
+            return True
+    if is_admin_role(actor):
+        return await org_in_user_scope(db, actor, club_id)
+    return club_id == actor.organization_id
+
+
+@router.get("/{user_id}/attendance", response_model=PersonAttendance)
+async def get_user_attendance(
+    user_id: uuid.UUID,
+    club_id: uuid.UUID,
+    days: int = Query(90, ge=1, le=365),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    target = await _get_portfolio_user_or_404(db, current_user, user_id)
+    if not await _may_read_club_attendance(db, current_user, target, club_id):
+        raise HTTPException(status.HTTP_404_NOT_FOUND, USER_NOT_FOUND)
+    return await attendance_service.person_history(db, target.id, club_id, days)
+
+
+@router.get("/{user_id}/xp", response_model=PersonXp)
+async def get_user_xp(
+    user_id: uuid.UUID,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    target = await _get_portfolio_user_or_404(db, current_user, user_id)
+    return await profile_service.xp_standing(db, target.id)
 
 
 @router.get("/{user_id}", response_model=UserResponse)

@@ -146,6 +146,23 @@ async def test_register_from_the_club_site(client, factory, world, sent):
     _is_the_club(_one(sent, "verification", factory.email("reg"))["brand"], host)
 
 
+@requires_db
+async def test_a_mail_from_a_space_leads_to_the_door(client, factory, world, sent):
+    club = await factory.org("spaced", "club", world["association"])
+    door = _host(factory, "spaced")
+    await _brand(client, world, club, display_name=NAME, color="#1D4ED8", published=True)
+    await _site(client, world, club, door)
+    response = await client.post(f"{CLUBS}/{club['id']}/sites",
+                                 headers=world["master"]["headers"],
+                                 json={"host": f"admin.{door}", "surface": "admin"})
+    assert response.status_code == 201, response.text
+    await _set_status(client, world, response.json(), "active")
+
+    await _register(client, factory, "from-space", _site_headers(f"admin.{door}"))
+
+    _is_the_club(_one(sent, "verification", factory.email("from-space"))["brand"], door)
+
+
 async def _account(factory, label: str, club: dict | None = None, *, role: str = "STUDENT",
                    organization: dict | None = None, status: str = "ACTIVE") -> dict:
     """An account and, with `club`, its membership there."""

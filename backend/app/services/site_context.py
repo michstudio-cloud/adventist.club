@@ -1,8 +1,10 @@
 """Which club a domain belongs to, and which domain a request came from.
 
 A host resolves only when its site is `active`, the club's brand is `published` and the club is
-live. A slug resolves without looking at domains or publication: it is a preview, for the web
-app's server only (the router checks). `X-Site-Host` is believed only from that server.
+live. The answer also says which surface the host is (`door`, or the `admin` or `dash` space),
+the club's active spaces and the domain its session belongs to. A slug resolves without looking
+at domains or publication: it is a preview, for the web app's server only (the router checks).
+`X-Site-Host` is believed only from that server.
 
 The access e-mails take the club's brand from here: of the request's site, or of the club's
 primary domain. A brand that cannot be read never fails the request: the mail is the platform's.
@@ -16,7 +18,7 @@ import json
 import logging
 import uuid
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from fastapi import HTTPException, Request
 from sqlalchemy import select
@@ -25,7 +27,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.models import ClubBrand, ClubSite, Organization, User
 from app.rate_limit import proxy_authenticated
 from app.rbac import effective_roles
-from app.schemas.club_site import ClubSiteOut, SiteBrandOut, SiteClubOut
+from app.schemas.club_site import ClubSiteOut, SiteBrandOut, SiteClubOut, SiteSurfacesOut
 from app.schemas.ministry import MinistryRef
 from app.security import ADMIN_ROLES
 from app.services import club_brand, club_logo, club_sites, memberships
@@ -44,6 +46,9 @@ class ResolvedSite:
     brand: ClubBrand
     site: ClubSite | None  # the one asked for; in a preview the primary one, if any
     canonical_host: str
+    surface: str = "door"  # the one of the host asked for
+    spaces: dict[str, str] = field(default_factory=dict)  # surface -> host, active ones only
+    session_domain: str | None = None  # from the primary site, never from the request
 
 
 def trusted_site_host(request: Request) -> str | None:
@@ -75,7 +80,14 @@ async def resolve_host(db: AsyncSession, host: str) -> ResolvedSite | None:
         return None
     site, brand, club = row
     primary = await club_sites.primary_site(db, club.id)
-    return ResolvedSite(club, brand, site, primary.host if primary else site.host)
+    spaces = await club_sites.active_spaces(db, club.id)
+    shared = spaces and primary is not None and primary.kind == "custom"
+    return ResolvedSite(
+        club, brand, site, primary.host if primary else site.host,
+        surface=site.surface,
+        spaces={surface: space.host for surface, space in spaces.items()},
+        session_domain=primary.host if shared else None,
+    )
 
 
 async def resolve_slug(db: AsyncSession, slug: str) -> ResolvedSite | None:
@@ -214,11 +226,18 @@ def as_site_out(resolved: ResolvedSite, *, requested_host: str, ministry: Minist
         slug=brand.slug,
         host=resolved.canonical_host,
         requested_host=requested_host,
-        is_canonical=preview or requested_host == resolved.canonical_host,
+        # A space is an address of its own: the web does not send it to the primary.
+        is_canonical=(preview or requested_host == resolved.canonical_host
+                      or resolved.surface in club_sites.SPACES),
         preview=preview,
         version="",
         brand=SiteBrandOut(name=club_brand.public_name(club, brand),
                            short_name=club_brand.public_short_name(club, brand),
                            logo_url=club.logo_url, **copied),
+        surface=resolved.surface,
+        surfaces=SiteSurfacesOut(door=resolved.canonical_host,
+                                 admin=resolved.spaces.get("admin"),
+                                 dash=resolved.spaces.get("dash")),
+        session_domain=resolved.session_domain,
     )
     return out.model_copy(update={"version": version_of(out)})

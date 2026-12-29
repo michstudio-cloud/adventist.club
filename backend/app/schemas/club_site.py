@@ -95,6 +95,7 @@ class ClubSiteRow(BaseModel):
     club_id: uuid.UUID
     host: str
     kind: str
+    surface: str
     status: str
     is_primary: bool
     created_at: datetime
@@ -108,6 +109,8 @@ class ClubSiteCreate(BaseModel):
     # No length or pattern here: `club_sites.clean_host` answers with a code.
     host: str
     kind: Literal["custom", "platform"] = "custom"
+    # A plain `str` too: the service answers `club_site_surface_invalid`.
+    surface: str = "door"
 
 
 class ClubSitePatch(BaseModel):
@@ -145,6 +148,12 @@ class SiteBrandOut(BaseModel):
     contact_email: str | None
 
 
+class SiteSurfacesOut(BaseModel):
+    door: str  # the primary's host, as `host`
+    admin: str | None  # null unless the club has that space active
+    dash: str | None
+
+
 class ClubSiteOut(BaseModel):
     club: SiteClubOut
     ministry: MinistryRef | None  # the principal one
@@ -157,3 +166,6 @@ class ClubSiteOut(BaseModel):
     preview: bool
     version: str
     brand: SiteBrandOut
+    surface: Literal["door", "admin", "dash"]  # the one of `requested_host`
+    surfaces: SiteSurfacesOut
+    session_domain: str | None  # the primary domain while the club has an active space

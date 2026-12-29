@@ -2,6 +2,7 @@
 
 Who changes it is who changes the logo (director and the association or above, in scope);
 reading it also takes an ACTIVE membership of the club.
+`slug` and `published` are sent only by the platform and the structure.
 """
 import itertools
 import uuid
@@ -128,7 +129,7 @@ async def test_a_patch_that_changes_nothing_leaves_no_trace(client, factory, wor
     first = await client.patch(_url(club), headers=director["headers"], json={"color": "#111111"})
     assert first.status_code == 200, first.text
 
-    again = await client.patch(_url(club), headers=director["headers"],
+    again = await client.patch(_url(club), headers=world["master"]["headers"],
                                json={"color": "#111111", "font": None, "published": False})
 
     assert again.status_code == 200, again.text
@@ -207,15 +208,15 @@ async def test_members_read_outsiders_do_not(client, factory, world):
 
 @requires_db
 async def test_validation(client, factory, world):
-    club, director = await _club(factory, world, "valid")
-    other, other_director = await _club(factory, world, "valid-other")
+    club, _ = await _club(factory, world, "valid")
+    other, _ = await _club(factory, world, "valid-other")
     taken = f"taken-{uuid.uuid4().hex[:10]}"
-    owned = await client.patch(_url(other), headers=other_director["headers"], json={"slug": taken})
+    owned = await client.patch(_url(other), headers=world["master"]["headers"], json={"slug": taken})
     assert owned.status_code == 200, owned.text
     assert owned.json()["slug"] == taken
 
     async def send(body):
-        return await client.patch(_url(club), headers=director["headers"], json=body)
+        return await client.patch(_url(club), headers=world["master"]["headers"], json=body)
 
     for body in (
         {"color": "azul"},
@@ -273,10 +274,10 @@ async def test_validation(client, factory, world):
 
 @requires_db
 async def test_publish_needs_a_colour(client, factory, world):
-    club, director = await _club(factory, world, "pub")
+    club, _ = await _club(factory, world, "pub")
 
     async def send(body):
-        return await client.patch(_url(club), headers=director["headers"], json=body)
+        return await client.patch(_url(club), headers=world["master"]["headers"], json=body)
 
     refused = await send({"published": True})
     assert refused.status_code == 422, refused.text
@@ -332,6 +333,53 @@ async def test_a_derived_slug_that_is_taken_gets_a_number(client, factory, world
     base = f"{factory.prefix}-twin"
     assert one.json()["slug"] == base[:40].rstrip("-")
     assert two.json()["slug"] == base[:38].rstrip("-") + "-2"
+
+
+@requires_db
+async def test_the_director_does_not_publish_or_rename(client, factory, world):
+    club, director = await _club(factory, world, "reserved")
+    saved = await client.patch(_url(club), headers=director["headers"], json={"color": "#000000"})
+    assert saved.status_code == 200, saved.text
+    before, audit = await _row(club), await _audit(club)
+
+    for body in (
+        {"published": False, "color": "#112233"},  # `published` already is false
+        {"published": True},
+        {"slug": "otro-nombre"},
+        {"slug": before["slug"], "color": "#112233"},
+    ):
+        refused = await client.patch(_url(club), headers=director["headers"], json=body)
+        assert refused.status_code == 403, (body, refused.text)
+        assert refused.json()["detail"] == "club_brand_field_forbidden", body
+
+    assert await _row(club) == before
+    assert await _audit(club) == audit
+
+
+@requires_db
+async def test_the_director_still_edits_the_rest(client, factory, world):
+    club, director = await _club(factory, world, "rest")
+
+    saved = await client.patch(
+        _url(club), headers=director["headers"],
+        json={"color": "#112233", "tagline": "Siempre listos", "font": "lora"})
+
+    assert saved.status_code == 200, saved.text
+    body = saved.json()
+    assert (body["color"], body["tagline"], body["font"]) == ("#112233", "Siempre listos", "lora")
+
+
+@requires_db
+async def test_the_platform_still_can(client, factory, world):
+    club, _ = await _club(factory, world, "platform")
+
+    for user, published in ((world["master"], True), (world["assoc_admin"], False)):
+        slug = f"platform-{uuid.uuid4().hex[:10]}"
+        saved = await client.patch(
+            _url(club), headers=user["headers"],
+            json={"color": "#112233", "published": published, "slug": slug})
+        assert saved.status_code == 200, saved.text
+        assert (saved.json()["published"], saved.json()["slug"]) == (published, slug)
 
 
 # ----------------------------------------------------------------------------

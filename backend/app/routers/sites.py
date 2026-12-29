@@ -42,7 +42,8 @@ async def resolve_site(
     (422 `club_site_query_invalid`); 404 `site_not_found` for anything that does not resolve.
     `slug` is a preview, answered only to the web app's server (`X-Proxy-Auth`), which is
     also the only caller without a rate limit. 304 when `If-None-Match` has the ETag; a
-    preview is never cached and has no ETag."""
+    preview is never cached and has no ETag. `surface` says whether the host is the club's
+    door or one of its spaces (`admin`, `dash`); a preview is always the door, without spaces."""
     trusted = proxy_authenticated(request)
     if not trusted:
         SITE_RESOLVE_LIMIT.hit(client_ip(request))
@@ -109,7 +110,8 @@ async def update_club_brand(
     db: AsyncSession = Depends(get_db),
 ):
     """Changes the fields sent (creating the brand if the club had none). Same rights as the
-    club logo (403 `club_logo_forbidden`, 409 `club_not_active`). 422
+    club logo (403 `club_logo_forbidden`, 409 `club_not_active`); `slug` and `published` only
+    for the platform and the structure (403 `club_brand_field_forbidden`, nothing applied). 422
     `club_brand_slug_invalid` / `club_brand_slug_reserved` / `club_brand_color_required`,
     409 `club_brand_slug_taken`."""
     club = await club_logo.get_club(db, club_id)
@@ -151,11 +153,13 @@ async def add_club_site(
     current_user: User = Depends(_master),
     db: AsyncSession = Depends(get_db),
 ):
-    """A new domain, `pending` until activated. MASTER_GC (403 `club_site_forbidden`). 422
-    `club_site_host_invalid` / `club_site_host_reserved`, 409 `club_site_host_taken` /
-    `club_site_limit`."""
+    """A new domain, `pending` until activated; `surface` (`door`, `admin`, `dash`) is set
+    here for good. MASTER_GC (403 `club_site_forbidden`). 422 `club_site_host_invalid` /
+    `club_site_host_reserved` / `club_site_surface_invalid` / `club_site_surface_host`, 409
+    `club_site_host_taken` / `club_site_limit` / `club_site_domain_shared`."""
     club = await club_logo.get_club(db, club_id)
-    site = await club_sites.create(db, club, payload.host, payload.kind, current_user, request)
+    site = await club_sites.create(db, club, payload.host, payload.kind, current_user, request,
+                                   surface=payload.surface)
     await db.commit()
     return site
 
@@ -169,7 +173,9 @@ async def update_club_site(
     db: AsyncSession = Depends(get_db),
 ):
     """Activate, disable or make primary (in that order, all or nothing). MASTER_GC. 404
-    `club_site_not_found`, 409 `club_site_not_active` / `club_site_primary_conflict`."""
+    `club_site_not_found`, 422 `club_site_surface_host` / `club_site_surface_invalid`, 409
+    `club_site_not_active` / `club_site_primary_conflict` / `club_site_surface_taken` /
+    `club_site_primary_in_use` / `club_site_domain_shared`."""
     site = await club_sites.get(db, site_id)
     if payload.status is not None:
         site = await club_sites.set_status(db, site, payload.status, current_user, request)
@@ -186,7 +192,8 @@ async def delete_club_site(
     current_user: User = Depends(_master),
     db: AsyncSession = Depends(get_db),
 ):
-    """MASTER_GC. If it was the primary, the oldest active one takes over."""
+    """MASTER_GC. If it was the primary, the oldest active door takes over; 409
+    `club_site_primary_in_use` while a space is active."""
     site = await club_sites.get(db, site_id)
     await club_sites.remove(db, site, current_user, request)
     await db.commit()

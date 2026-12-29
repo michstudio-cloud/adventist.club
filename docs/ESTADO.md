@@ -230,14 +230,16 @@ desplegado. Sin una marca creada, todo sigue como hasta hoy.
 - Marca del club: `GET/PATCH /clubs/{id}/brand` (nombre, nombre corto, colores, fuente, aspecto, lema, correo de
   contacto, `slug`, publicada o no) y `POST/DELETE /media/clubs/{id}/brand/{kind}` para las imágenes `icon`,
   `wordmark`, `cover` y `share` (WebP, PNG o JPEG, al almacén público). La cambia quien puede cambiar el logo del
-  club; los miembros activos pueden leerla. Publicar exige color principal.
+  club; los miembros activos pueden leerla. Publicar exige color principal. `slug` y `published` quedan reservados a la
+  plataforma y la estructura (ver «Dos espacios por club»).
 - Esas imágenes se vuelven a escribir antes de guardarlas, sin metadatos: una foto de los niños del club no publica
   dónde ni cuándo se tomó (EXIF, GPS). Una imagen animada se rechaza. El límite de peso se comprueba al subir y otra
   vez sobre lo que se guarda (JPEG y WebP a calidad 90), así que una foto muy comprimida y cerca del límite puede
   dar 413. El logo del club no pasa por esto.
 - Dominios: `GET /clubs/{id}/sites` (quien puede cambiar el logo); alta, activación, principal y borrado **sólo
-  `MASTER_GC`**. Un dominio nace `pending`; hasta 5 por club. El API sólo lo registra: conectar el dominio a la web
-  (DNS, Vercel) es un paso aparte que este código no hace.
+  `MASTER_GC`**. Un dominio nace `pending`; hasta 5 por club (los espacios `admin` y `dash` no cuentan, ver «Dos
+  espacios por club»). El API sólo lo registra: conectar el dominio a la web (DNS, Vercel) es un paso aparte que este
+  código no hace.
 - `GET /sites/resolve?host=` (público, sin sesión): devuelve la marca y lo que pide el registro del sitio (los
   ministerios del club y si recibe solicitudes, ver «Entrada al club»), y nada más del club; sólo si el dominio está
   `active`, la marca publicada y el club activo o pendiente. `?slug=` es una vista previa que sólo se le responde al
@@ -435,12 +437,17 @@ segura con el código anterior ya desplegado y sin filas `LATE` (o convirtiéndo
       secretaría.
 - [ ] `recording_scope` se calcula dos veces por petición en las rutas nuevas de escritura.
 
-## Entrada al club — backend implementado y probado en local, sin desplegar
+## Entrada al club — en producción
 
 Spec: `docs/superpowers/specs/2026-12-26-entrada-club-design.md` (los puntos C1–C9 son su «Contrato del API», el
-acuerdo con la app web). Plan: `docs/superpowers/plans/2026-12-26-entrada-club-backend.md`. Rama `feat/entrada-club`:
-**la 038 no se ha aplicado en producción y nada se ha desplegado**. La brecha que cierra C9 sigue abierta en producción
-hasta que se publique esta API.
+acuerdo con la app web). Plan: `docs/superpowers/plans/2026-12-26-entrada-club-backend.md`. **La 038 se aplicó en la
+base de producción el 28 dic 2026** (tras ensayarla en una copia temporal; el esquema quedó como en el ensayo y no
+cambió ningún dato), **y la API y la app web con el registro nuevo se publicaron el mismo día**.
+
+- Comprobado en la API pública tras el despliegue: `GET /sites/resolve` responde `ministries` y `accepts_requests`,
+  quien lee sin sesión el nodo de un club no recibe la metadata interna ni la dirección, y un token no válido recibe 401.
+- Sin comprobar en producción: un registro real con solicitud de ingreso, la verificación del correo y la aprobación
+  (crearían cuentas reales); sólo se recorrieron en local.
 
 Registrarse en el sitio de un club acaba, al verificar el correo, en una solicitud de ingreso a ese club con el
 ministerio de la persona; la dirección lo ve y lo corrige.
@@ -473,10 +480,10 @@ ministerio de la persona; la dirección lo ve y lo corrige.
 
 1. Aplicar en producción `backend/migrations/038_membership_ministry.sql`, después de la 036 y la 037 y **antes** de
    fusionar, a mano y en una transacción con `SET LOCAL lock_timeout = '5s'`: pide un bloqueo exclusivo breve sobre
-   `club_memberships`. Si vence, se reintenta; es idempotente.
+   `club_memberships`. Si vence, se reintenta; es idempotente. Hecho.
 2. Fusionar y desplegar la API. Con el código nuevo sobre una base sin la 038 falla toda lectura de membresías y la
-   verificación del correo.
-3. Desplegar la app web. La app anterior sigue funcionando con la API nueva, y la nueva tolera la API anterior.
+   verificación del correo. Hecho.
+3. Desplegar la app web. La app anterior sigue funcionando con la API nueva, y la nueva tolera la API anterior. Hecho.
 4. Nodos de evento: actualizarlos **después** de la nube, y en cada nodo **la 038 antes que su código nuevo** (sin
    ella falla toda lectura de membresías, como en la nube). Solo la sincronización **manual** compara las columnas de
    `club_memberships` y se detiene con `SchemaMismatch`, sin pérdida de datos, hasta que el nodo tenga la 038. La vía
@@ -528,6 +535,112 @@ guarden.
 
 **Queda fuera de este sprint:** la página pública del club, las invitaciones con ministerio, el alta de un menor por su
 tutor sin correo, las unidades por ministerio y la columna de ministerio en el CSV.
+
+## Dos espacios por club — backend implementado y probado en local, sin desplegar
+
+Spec: `docs/superpowers/specs/2026-12-28-dos-espacios-club-design.md` (los puntos C1–C8 son su «Contrato del API», el
+acuerdo con la app web). Plan: `docs/superpowers/plans/2026-12-28-dos-espacios-backend.md`. Rama `feat/dos-espacios`:
+**la 039 no se ha aplicado en producción y nada se ha desplegado**.
+
+El dominio propio de un club puede repartirse en tres direcciones con una sola sesión: la puerta (`club.example`),
+`admin.club.example` (personal y padres) y `dash.club.example` (miembros). Ojo al leer la app web: la superficie `dash`
+sirve la app del miembro y la superficie `admin` sirve el panel del personal (las rutas `/dash/*` del código).
+
+**Superficies**
+
+- Cada dirección es una fila de `club_sites` con su `surface`: `door` (por omisión, y todas las que ya existían),
+  `admin` o `dash`. No se deduce del nombre. **Se fija al crear la fila y no cambia nunca**: `PATCH /club-sites/{id}`
+  no la admite; para cambiarla se borra la fila y se crea otra.
+- Un espacio solo puede ser `custom`, con la forma `<una etiqueta>.<dominio principal activo>`; nunca es el principal y
+  hay como mucho un `admin` y un `dash` activos por club. No cuentan para el límite de 5 dominios.
+- Alta: `POST /clubs/{id}/sites` con `surface` (sólo `MASTER_GC`, como antes).
+
+| Código | Cuándo |
+|---|---|
+| 422 `club_site_surface_invalid` | Superficie desconocida, `admin`/`dash` que no es `custom`, o intento de hacer principal un espacio |
+| 422 `club_site_surface_host` | El host no cuelga con una sola etiqueta del principal, o el club no tiene principal activo (se comprueba al crear y al activar) |
+| 409 `club_site_surface_taken` | Ya hay otro activo de esa superficie (se detecta al activar) |
+| 409 `club_site_primary_in_use` | Cambiar, desactivar o borrar el principal con algún espacio activo: primero se desactivan ellos |
+| 409 `club_site_domain_shared` | Activar un espacio cuando otro club tiene un dominio, en cualquier estado, bajo el principal de este; o crear o activar un dominio, de cualquier superficie, bajo el principal de otro club con algún espacio activo |
+
+- `GET /sites/resolve` añade `surface`, `surfaces` (siempre con `door`, `admin` y `dash`; `admin` y `dash` van en
+  `null` si no están activos) y `session_domain`:
+  el dominio principal mientras haya algún espacio activo y el principal sea `custom`; si no, `null`. Sale del registro
+  del club, nunca de la petición. Un espacio activo es canónico (`is_canonical: true`), y la vista previa por `slug` es
+  siempre `door` sin espacios. Como la puerta, sólo resuelve con la marca publicada y el club activo o pendiente.
+- `X-Site-Host` con un espacio activo cuenta como sitio de su club; los correos siguen llevando al dominio principal.
+
+**Dar a un club sus dos espacios** (en este orden, con la web que los entiende ya publicada)
+
+Antes hacen falta dos cosas: el dominio propio del club (`custom`) ya activo como principal, sin el cual no se puede
+crear un espacio, y la marca publicada, sin la cual los espacios no resuelven.
+
+1. Añadir `admin.club.example` y `dash.club.example` al proyecto web en el alojamiento (Vercel) y en el DNS del club.
+2. Crear los dos sitios con su superficie: `POST /clubs/{id}/sites` con `{"host": "admin.club.example", "surface":
+   "admin"}` y con `{"host": "dash.club.example", "surface": "dash"}`.
+3. Activarlos: `PATCH /club-sites/{id}` con `{"status": "active"}`.
+
+Para deshacerlo: desactivar los dos (`{"status": "disabled"}`). `session_domain` vuelve a `null` y la puerta lo sirve
+todo como antes.
+
+**Condición para dárselos a un club.** La sesión de las cuentas de ese club llega a **todos** los subdominios de su
+dominio: el club no puede apuntar ninguno a un tercero (tienda, formularios, correo web ajeno…), porque ese tercero
+recibiría las sesiones. Y desactivar los espacios no las retira al momento: las cookies ya entregadas con el dominio del
+club siguen llegando a sus subdominios hasta que la puerta las reescriba, y según el diseño cada persona puede tener que
+entrar una vez más. Tampoco puede haber otro club bajo ese dominio, y eso lo impide el API (409
+`club_site_domain_shared`): no activa el espacio si otro club ya tiene ahí un dominio, ni deja a otro club crear o
+activar uno mientras haya un espacio activo. Si dos clubes comparten el dominio de una iglesia, hay que dar a cada uno
+el suyo antes de los espacios.
+
+**Lecturas del tutor y marca**
+
+- `GET /users/{user_id}/attendance?club_id=&days=` (`days` 90 por omisión, máximo 365): reuniones de ese club
+  hasta hoy (las de hoy incluidas) en las que la persona estaba en la lista, con totales y `pct`. Un club sin listas
+  suyas da una historia vacía.
+- `GET /users/{user_id}/xp`: total, nivel, por origen y barra de conducta, sin la lista de premios.
+- A las dos entra quien pasa `can_view_portfolio`, sin cambios: la propia persona; `MASTER_GC` y la administración cuyo
+  ámbito la alcanza; el director y los instructores en regla de su club (no la secretaría ni los consejeros), que además
+  son quienes revisan sus especialidades de modalidad club; y su tutor **aprobado** mientras cuente como menor. A
+  cualquier otro, 404 `user_not_found`, igual que si la cuenta no existiera.
+- La asistencia se autoriza además por club: la propia persona, `MASTER_GC` y su tutor aprobado (mientras cuente como
+  menor) piden cualquier club; el personal del club, sólo el suyo; la administración de la jerarquía, sólo uno de su
+  ámbito. Fuera de eso, el mismo 404.
+- `GET /users/guardianships/my-children`: un vínculo sin aprobar, o sobre quien ya no es menor, trae sólo el vínculo
+  (`child_name` y los demás datos del menor en `null`, salvo `guardian_allows_avatar`, que va en `false`, y
+  `pending_consents`, en `[]`). En los aprobados, el club y el estado salen
+  también de una membresía pendiente, y se añaden `unit`, `counselor` y `ministry`.
+- `PATCH /clubs/{id}/brand`: el director cambia la marca, pero si envía `slug` o `published` (aunque sea el valor
+  actual) recibe 403 `club_brand_field_forbidden` y no se cambia nada.
+
+**Orden de publicación (obligatorio, `main` se despliega solo)**
+
+1. Aplicar en producción `backend/migrations/039_club_site_surface.sql` (aditiva, idempotente; columna
+   `club_sites.surface`), después de la 038 y **antes** de fusionar, a mano y en una transacción con
+   `SET LOCAL lock_timeout = '5s'`. Con el código nuevo sobre una base sin la 039 falla toda lectura de dominios,
+   `/sites/resolve` incluido. En cada nodo de evento, igual: la 039 va antes que el código nuevo del nodo, porque sin
+   ella falla allí toda lectura completa de `club_sites`.
+2. Fusionar y desplegar la API. La web anterior ignora los campos nuevos, pero ya recibe `child_name: null` en los
+   vínculos sin aprobar o sobre quien no es menor: hasta el paso 3 no es un fallo.
+3. Desplegar la app web. Sin filas `admin` o `dash` activas, ningún club cambia de direcciones.
+4. Sólo entonces, la lista de arriba, club por club.
+
+**Vuelta atrás** (deducida del código y de la cabecera de la 039; no se ha ensayado). Primero desactivar las filas
+`admin` y `dash`: el código anterior no conoce `surface`, pero sólo resuelve dominios `active`. Después, publicar el
+código anterior y, si hace falta, `ALTER TABLE club_sites DROP COLUMN surface`. Desactivadas, para el código anterior
+siguen siendo dominios corrientes: salen en la lista, cuentan para el límite de 5 y, si alguien las activa, resuelven
+como un dominio más del club. Para evitarlo, borrarlas.
+
+**Pendiente de decisión del propietario**
+
+- [ ] «Es menor» es en toda la plataforma `declared_minor or age < 18` (`app/people.py`): quien se registró como menor
+      sigue contando como tal después de cumplir 18, hasta que un administrador cambie la marca. Su antiguo tutor lo
+      sigue viendo (en `my-children`, en las dos lecturas nuevas y en el portafolio).
+- [ ] `GET /api/v1/users/{user_id}` contesta 403 para una persona que quien pregunta no puede ver y 404 para una que no
+      existe, así que sigue revelando que la cuenta existe. Las dos lecturas nuevas no.
+- [ ] De entre el personal del club, en las dos lecturas nuevas la asistencia y los puntos de un miembro sólo los leen el
+      director y los instructores; la secretaría y los consejeros no, aunque el diseño los cuenta como personal del
+      espacio `admin`.
+- [ ] El API no tiene un cierre de sesión que revoque el refresh token; la app web sólo puede borrar sus cookies.
 
 ## Pendiente — backend
 

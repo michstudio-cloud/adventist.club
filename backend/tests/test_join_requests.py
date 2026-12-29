@@ -428,15 +428,18 @@ async def test_being_approved_elsewhere_is_a_transfer(client, world, factory, ma
         headers=world["director"]["headers"],
     )
     assert approved.status_code == 200, approved.text
+    # By club, not by position: the two rows are stamped by different clocks (`_join` by the
+    # database's, the service by the application's), so `created_at` does not order them.
     rows = await fetch_all(
         "SELECT club_id::text AS club, status, end_reason FROM club_memberships"
-        " WHERE user_id = :id ORDER BY created_at",
+        " WHERE user_id = :id",
         id=person["id"],
     )
-    assert [(r["club"], r["status"], r["end_reason"]) for r in rows] == [
-        (world["other_club"]["id"], "ENDED", "TRANSFERRED"),
-        (world["club"]["id"], "ACTIVE", None),
-    ]
+    assert len(rows) == 2
+    assert {r["club"]: (r["status"], r["end_reason"]) for r in rows} == {
+        world["other_club"]["id"]: ("ENDED", "TRANSFERRED"),
+        world["club"]["id"]: ("ACTIVE", None),
+    }
 
 
 async def test_a_stale_request_expires_when_the_queue_is_read(client, world, factory, mails):

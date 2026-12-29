@@ -5,7 +5,8 @@ media bucket (`IMAGE_KINDS` has each one's limits), so every new image is a new 
 written again before that, so none carries its EXIF (GPS), XMP, ICC profile or comments.
 
 Who changes it is who changes the club logo (`club_logo.require_logo_rights`; the router
-checks). Nothing here commits: the caller does, so the change and its audit row go together.
+checks), except `RESERVED_FIELDS`, which `apply_patch` keeps from the director.
+Nothing here commits: the caller does, so the change and its audit row go together.
 """
 from __future__ import annotations
 
@@ -27,9 +28,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.db import violated_constraint
 from app.config import settings
 from app.models import ClubBrand, Organization, User
+from app.rbac import is_master
 from app.schemas.club_site import ClubBrandOut, ClubBrandPatch
 from app.security import utcnow
-from app.services import club_logo, storage
+from app.services import club_logo, placement, storage
 from app.services.audit import record_audit
 from app.text import slugify
 
@@ -49,6 +51,9 @@ SLUG_TAKEN = "club_brand_slug_taken"
 COLOR_REQUIRED = "club_brand_color_required"
 NOT_SET = "club_brand_not_set"
 FORBIDDEN = "club_brand_forbidden"
+FIELD_FORBIDDEN = "club_brand_field_forbidden"
+# They publish and rename the club's site: only the platform and the structure send them.
+RESERVED_FIELDS = ("slug", "published")
 
 IMAGE_CODES = "club_brand_image"
 IMAGE_UNKNOWN_KIND = f"{IMAGE_CODES}_unknown_kind"
@@ -142,7 +147,11 @@ async def _slug_in_use(db: AsyncSession, slug: str) -> bool:
 
 async def apply_patch(db: AsyncSession, club: Organization, brand: ClubBrand,
                       patch: ClubBrandPatch, actor: User, request: Request | None) -> ClubBrand:
-    """Applies the fields that were sent and audits the ones that changed."""
+    """Applies the fields that were sent and audits the ones that changed. 403 for a patch
+    that sends a reserved field, even with its current value, and then nothing is applied."""
+    if (not patch.model_fields_set.isdisjoint(RESERVED_FIELDS)
+            and not (is_master(actor) or placement.is_structure_admin(actor))):
+        raise HTTPException(status.HTTP_403_FORBIDDEN, FIELD_FORBIDDEN)
     changes = {}
     for field in ClubBrandPatch.model_fields:
         if field not in patch.model_fields_set:
