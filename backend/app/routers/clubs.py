@@ -648,9 +648,16 @@ async def approve_all_requests(
     for membership in await membership_service.pending_requests(db, club.id, reach):
         if membership.role != STUDENT or membership.requested_post is not None:
             continue
-        membership, member = await membership_service.decide_request(
-            db, membership, actor=current_user, reach=reach, approve=True, request=request
-        )
+        try:
+            membership, member = await membership_service.decide_request(
+                db, membership, actor=current_user, reach=reach, approve=True, request=request
+            )
+        except HTTPException as refusal:
+            # The last direction of another club cannot come yet: refused before anything is
+            # written, so theirs waits and the rest of the queue does not.
+            if refusal.detail != membership_service.LAST_CLUB_DIRECTION:
+                raise
+            continue
         await notifications.queue_membership_decision(
             db, background, membership=membership, member=member, club=club, approved=True
         )

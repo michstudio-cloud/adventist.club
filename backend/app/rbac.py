@@ -31,6 +31,7 @@ from app.security import (
     ADMIN_ASSOCIATION,
     ADMIN_ROLES,
     CLUB_APPROVED,
+    CLUB_APPROVED_BY_CLUB,
     CLUB_DIRECTOR,
     CLUB_SECRETARY,
     COORDINATOR_ZONE,
@@ -319,8 +320,10 @@ def director_in_grace(user: User, today: date | None = None) -> bool:
     covers a director for 60 days, counted from the later of that approval and
     the day enforcement was switched on. Without it no club could rule on a
     minor until a zone coordinator existed and acted, and block A would be born
-    standing still."""
+    standing still. A director the club itself named has no such act behind them."""
     if user.role != CLUB_DIRECTOR or director_blocked(user):
+        return False
+    if user.club_approval_via == CLUB_APPROVED_BY_CLUB:
         return False
     started = user.club_approval_at or user.created_at
     if started is None:

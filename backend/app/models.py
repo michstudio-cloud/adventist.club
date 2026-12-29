@@ -317,6 +317,9 @@ class User(Base):
     club_approval: Mapped[str | None] = mapped_column(String(20))
     club_approval_reason: Mapped[str | None] = mapped_column(Text)
     club_approval_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # 041_club_approval_via.sql: 'club' when the club itself named this director (no grace
+    # period, see `rbac.director_in_grace`); NULL when the administration did.
+    club_approval_via: Mapped[str | None] = mapped_column(String(12))
     # 008f_leader_verification.sql (E7): copy of the AUTHORIZED church letter in
     # force, so `rbac.is_verified_leader` is a pure function. Written ONLY by
     # app/services/church_letters.py and app/services/memberships.py.

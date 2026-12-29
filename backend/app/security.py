@@ -65,6 +65,8 @@ SELF_REGISTRATION_ROLES = (STUDENT, PARENT_GUARDIAN, INSTRUCTOR, CLUB_DIRECTOR)
 CLUB_PENDING = "PENDING"
 CLUB_APPROVED = "APPROVED"
 CLUB_REJECTED = "REJECTED"
+# users.club_approval_via (NULL: the administration)
+CLUB_APPROVED_BY_CLUB = "club"
 
 # Higher number = more authority. Used so an admin can never create or edit
 # a peer or a superior.

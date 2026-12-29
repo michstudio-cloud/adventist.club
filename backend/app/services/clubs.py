@@ -76,6 +76,11 @@ async def stage_pending_club(
     if church is not None and (await placement.ancestors_of(db, church)).get(placement.ZONE):
         parent = church
 
+    # Opening a club closes the membership they have (below).
+    current = await membership_service.active_membership(db, director.id)
+    if current is not None:
+        await membership_service.require_a_direction_stays(db, current)
+
     club_id = uuid.uuid4()
     now = utcnow()
     club = Organization(
@@ -134,6 +139,7 @@ async def stage_pending_club(
     director.club_approval = CLUB_PENDING
     director.club_approval_reason = None
     director.club_approval_at = None
+    director.club_approval_via = None
 
     record_audit(
         db,
@@ -190,7 +196,7 @@ DIRECTOR_HAS_CLUB = "director_has_club"
 DIRECTOR_NOT_ELIGIBLE = "director_not_eligible"
 DIRECTOR_OUT_OF_SCOPE = "director_out_of_scope"
 OUTSIDE_SCOPE = "This organization is outside your administrative scope"
-VIA_ADMIN = "admin"
+VIA_ADMIN = membership_service.VIA_ADMIN
 
 
 async def stage_admin_club(
@@ -451,7 +457,8 @@ async def _appoint_director(
     already in this club changes in place. Always without a ministry (D6)."""
     current = await membership_service.active_membership(db, director.id)
     if current is not None and current.club_id == club.id:
-        await membership_service.lock_membership(db, current)
+        current = await membership_service.lock_active(db, current, director)
+    if current is not None and current.club_id == club.id:
         await membership_service.change_in_place(
             db,
             current,
@@ -521,6 +528,7 @@ async def stage_club_decision(
         director.club_approval = CLUB_APPROVED if approve else CLUB_REJECTED
         director.club_approval_reason = None if approve else reason
         director.club_approval_at = now
+        director.club_approval_via = None
 
     record_audit(
         db,

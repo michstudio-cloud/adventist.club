@@ -62,7 +62,8 @@ EVENT_COLUMNS: dict[str, frozenset[str]] = {
 USER_COLUMNS = frozenset((
     "id email password_hash name avatar_url role organization_id is_minor birth_date mfa_secret mfa_enabled "
     "verification_status child_protection_completed child_protection_completed_at status last_login "
-    "legacy_mongo_id created_at updated_at club_approval club_approval_reason club_approval_at notify_progress "
+    "legacy_mongo_id created_at updated_at club_approval club_approval_reason club_approval_at "
+    "club_approval_via notify_progress "
     "leader_verified_until handle bio cover_url profile_visibility guardian_allows_avatar handle_changed_at "
     "onboarding_completed_at signature_url active_ministry_id active_club_id sessions_valid_after").split())
 AUDIT_COLUMNS = frozenset((
