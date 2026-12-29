@@ -309,7 +309,9 @@ se decide donde la sesión ya se lee: el layout de `(app)`, el de `/dash` y el f
 
 Para volver atrás: desactivar las dos filas. `session_domain` pasa a `null` y la puerta vuelve a
 servirlo todo. La sesión compartida deja de valer en cuanto la puerta la toca (ver «Al volver
-atrás»); como mucho, cada persona entra una vez más.
+atrás»); como mucho, cada persona entra una vez más. Antes, confirmar con el personal que nada queda
+pendiente en `admin.`: sin su fila activa esa dirección responde 404, y una lista guardada allí sin
+enviar no se puede enviar ni ver hasta que se reactive.
 
 ## Lo que queda al constructor
 
