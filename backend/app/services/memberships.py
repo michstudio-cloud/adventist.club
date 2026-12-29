@@ -21,7 +21,7 @@ import uuid
 from datetime import timedelta
 
 from fastapi import HTTPException, Request, status
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import (
@@ -39,7 +39,7 @@ from app.rbac import (
     can_grant_club_role,
     ministry_change_refusal,
 )
-from app.reach import Reach, born_with
+from app.reach import Reach, born_with, reach_of
 from app.security import (
     CLUB_APPROVED,
     CLUB_APPROVED_BY_CLUB,
@@ -1410,8 +1410,8 @@ async def pending_requests(
     return list((await db.execute(stmt)).scalars().all())
 
 
-async def club_directors(db: AsyncSession, club_id: uuid.UUID) -> list[User]:
-    stmt = (
+def _directors_of(club_id: uuid.UUID):
+    return (
         select(User)
         .join(ClubMembership, ClubMembership.user_id == User.id)
         .where(
@@ -1420,7 +1420,33 @@ async def club_directors(db: AsyncSession, club_id: uuid.UUID) -> list[User]:
             ClubMembership.role == CLUB_DIRECTOR,
         )
     )
-    return list((await db.execute(stmt)).scalars().all())
+
+
+async def directors_reaching(
+    db: AsyncSession, club: Organization, ministry_id: uuid.UUID | None
+) -> list[tuple[User, Reach]]:
+    """The directors who see a row of `ministry_id` (None: of no ministry), each with their
+    reach: whoever tells them something counts only what they see."""
+    directors = (await db.execute(_directors_of(club.id))).scalars().all()
+    reaches = [(director, await reach_of(db, director, club)) for director in directors]
+    return [(director, reach) for director, reach in reaches if reach.covers(ministry_id)]
+
+
+async def director_for(
+    db: AsyncSession, club_id: uuid.UUID, ministry_id: uuid.UUID | None
+) -> User | None:
+    """Who answers for somebody of `ministry_id`: the direction of that ministry, or else the
+    direction of the whole club; the oldest of them. A suspended account comes up only when
+    there is nobody else."""
+    stmt = _directors_of(club_id).where(
+        or_(ClubMembership.ministry_id.is_(None), ClubMembership.ministry_id == ministry_id)
+    )
+    stmt = stmt.order_by(
+        User.status != "ACTIVE",
+        ClubMembership.ministry_id.is_(None),
+        ClubMembership.started_at,
+    )
+    return (await db.execute(stmt.limit(1))).scalars().first()
 
 
 # ----------------------------------------------------------------------------

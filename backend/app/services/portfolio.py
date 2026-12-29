@@ -78,11 +78,11 @@ from app.schemas.portfolio import (
     SignedUrl,
     UploadTarget,
 )
-from app.security import CLUB_APPROVED, CLUB_DIRECTOR, utcnow
+from app.security import CLUB_DIRECTOR, utcnow
 from app.services import private_storage
 # Bloque F: the requirement adapter (§1.1) and everything a program adds on top of block A.
 # Neither module imports this one at import time, so there is no cycle.
-from app.services import certificate_signatures, curriculum, programs
+from app.services import certificate_signatures, curriculum, memberships, programs
 from app.services.audit import record_audit
 from app.services.certificates import (
     get_or_create_club,
@@ -1158,22 +1158,24 @@ async def _course_signatures(
     )
 
 
-async def _director_name(db: AsyncSession, actor: User, club: Organization | None) -> str | None:
+async def _director_name(
+    db: AsyncSession, actor: User, member: User, club: Organization | None
+) -> str | None:
+    """The issuer's own name when they are a director (the signature is theirs); otherwise the
+    director who answers for `member` in `club`."""
     if actor.role == CLUB_DIRECTOR:
         return actor.name
     if club is None:
         return None
-    stmt = (
-        select(User.name)
-        .where(
-            User.role == CLUB_DIRECTOR,
-            User.organization_id == club.id,
-            User.status == "ACTIVE",
-            or_(User.club_approval.is_(None), User.club_approval == CLUB_APPROVED),
-        )
-        .order_by(User.created_at)
+    membership = await memberships.active_membership(db, member.id)
+    # Somebody attached to the club without a membership has no ministry there.
+    in_club = membership is not None and membership.club_id == club.id
+    director = await memberships.director_for(
+        db, club.id, membership.ministry_id if in_club else None
     )
-    return (await db.execute(stmt.limit(1))).scalar_one_or_none()
+    if director is None or not club_staff_in_good_standing(director, (CLUB_DIRECTOR,)):
+        return None
+    return director.name
 
 
 async def issue(
@@ -1255,7 +1257,7 @@ async def issue(
         instructor_name, director_name = await _course_signatures(db, enrollment)
     else:
         instructor_name = payload.instructor_name
-        director_name = await _director_name(db, actor, member_org)
+        director_name = await _director_name(db, actor, member, member_org)
     certificate = await issue_certificate(
         db,
         ministry_id=award.ministry_id,

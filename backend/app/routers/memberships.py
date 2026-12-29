@@ -12,7 +12,6 @@ at /join or /consent must learn nothing about who or what exists.
 import uuid
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, status
-from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
@@ -38,7 +37,6 @@ from app.schemas.membership import (
     as_club_ref,
 )
 from app.schemas.ministry import MinistryRef
-from app.security import CLUB_DIRECTOR
 from app.services import invitations as invitation_service
 from app.services import memberships as membership_service
 from app.services import ministries as ministry_service
@@ -251,30 +249,17 @@ async def preview_consent(request: Request, payload: TokenIn, db: AsyncSession =
     club = await db.get(Organization, membership.club_id)
     if member is None or club is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Solicitud no válida o vencida")
+    # The guardian is told who is responsible for the minor inside the club.
+    director = await membership_service.director_for(db, club.id, membership.ministry_id)
     return ConsentPreview(
         membership_id=str(membership.id),
         child=ChildRef(id=str(member.id), name=member.name, age=age_in_years(member.birth_date)),
-        club=as_club_ref(club, ConsentClub, director_name=await _director_name(db, club)),
+        club=as_club_ref(club, ConsentClub, director_name=director.name if director else None),
         role=membership.role,
         club_will_see=CLUB_WILL_SEE,
         seen_by=SEEN_BY,
         expires_at=membership.consent_expires_at,
     )
-
-
-async def _director_name(db: AsyncSession, club: Organization) -> str | None:
-    """The guardian is told who is responsible for the club."""
-    stmt = (
-        select(User.name)
-        .join(ClubMembership, ClubMembership.user_id == User.id)
-        .where(
-            ClubMembership.club_id == club.id,
-            ClubMembership.status == membership_service.ACTIVE,
-            ClubMembership.role == CLUB_DIRECTOR,
-        )
-        .limit(1)
-    )
-    return (await db.execute(stmt)).scalars().first()
 
 
 @router.post("/consents/decide", response_model=MembershipOut)
@@ -313,7 +298,9 @@ async def decide_consent(
         and not membership_service.is_stale_request(membership)
     ):
         # Only now may the club know: a count and a link, as for an adult's request.
-        await notifications.queue_waiting_for_club(db, background, club=club)
+        await notifications.queue_waiting_for_club(
+            db, background, club=club, membership=membership
+        )
     await db.commit()
     return await membership_service.membership_out(db, membership, club)
 
