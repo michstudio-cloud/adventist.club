@@ -30,7 +30,7 @@ from app.rbac import (
     profile_is_minor,
     visible_avatar,
 )
-from app.reach import Reach, reach_of
+from app.reach import Reach, born_with, reach_of, require_club_wide
 from app.schemas.membership import (
     BulkApproval,
     ClubProfileOut,
@@ -66,6 +66,7 @@ from app.services import attendance as attendance_service
 from app.services import club_logo
 from app.services import email as email_service
 from app.services import invitations as invitation_service
+from app.services import join_rules
 from app.services import memberships as membership_service
 from app.services import ministries as ministry_service
 from app.services import notifications
@@ -870,14 +871,19 @@ async def list_units(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """Active units with their headcount, cap, age bracket and counselor."""
+    """Active units with their headcount, cap, age bracket, counselor and ministry: those
+    within the caller's reach."""
     club = await membership_service.get_club(db, club_id)
     if not await can_view_roster(db, current_user, club):
         raise HTTPException(status.HTTP_403_FORBIDDEN, NOT_ROSTER_DETAIL)
+    units = await unit_service.active_units(db, club.id, await reach_of(db, current_user, club))
     counts = await unit_service.member_counts(db, club.id)
+    ministries = await ministry_service.refs_by_id(db, [unit.ministry_id for unit in units])
     return [
-        await unit_service.as_out(db, unit, members=counts.get(unit.id, 0))
-        for unit in await unit_service.active_units(db, club.id)
+        await unit_service.as_out(
+            db, unit, members=counts.get(unit.id, 0), ministries=ministries
+        )
+        for unit in units
     ]
 
 
@@ -889,7 +895,7 @@ async def create_unit(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    club, _ = await _club_for_manager(db, current_user, club_id)
+    club, reach = await _club_for_manager(db, current_user, club_id)
     unit = await unit_service.create(
         db,
         club=club,
@@ -898,6 +904,7 @@ async def create_unit(
         min_age=payload.min_age,
         max_age=payload.max_age,
         capacity=payload.capacity,
+        ministry=await born_with(db, reach, club, payload.ministry),
         request=request,
     )
     await db.commit()
@@ -913,13 +920,21 @@ async def update_unit(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """The cap is hard, so it never drops below the people already inside."""
-    club, _ = await _club_for_manager(db, current_user, club_id)
-    unit = await unit_service.get_unit(db, club, unit_id)
+    """The cap is hard, so it never drops below the people already inside. Which ministry a
+    unit belongs to is decided by whoever reaches the whole club."""
+    club, reach = await _club_for_manager(db, current_user, club_id)
     changes = payload.model_dump(exclude_unset=True)
+    if "ministry" in changes:
+        await require_club_wide(db, current_user, club)
+    # Locked, so nobody enters or takes charge of it while its ministry changes.
+    unit = await unit_service.get_unit(db, club, unit_id, lock=True, reach=reach)
     if not changes:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "No hay nada que actualizar")
-    await unit_service.update(db, unit, actor=current_user, changes=changes, request=request)
+    if changes.get("ministry") is not None:
+        changes["ministry"] = await join_rules.club_ministry(db, club, changes["ministry"])
+    await unit_service.update(
+        db, unit, club=club, actor=current_user, changes=changes, request=request
+    )
     await db.commit()
     return await unit_service.as_out(db, unit)
 
@@ -933,8 +948,8 @@ async def archive_unit(
     db: AsyncSession = Depends(get_db),
 ):
     """Archive, never delete: the year's history stays and the name is freed."""
-    club, _ = await _club_for_manager(db, current_user, club_id)
-    unit = await unit_service.get_unit(db, club, unit_id)
+    club, reach = await _club_for_manager(db, current_user, club_id)
+    unit = await unit_service.get_unit(db, club, unit_id, reach=reach)
     await unit_service.archive(db, unit, actor=current_user, request=request)
     await db.commit()
 
@@ -955,11 +970,10 @@ async def set_unit_counselor(
         raise HTTPException(
             status.HTTP_403_FORBIDDEN, "Sólo la dirección del club nombra consejeros de unidad"
         )
-    unit = await unit_service.get_unit(db, club, unit_id)
+    reach = await reach_of(db, current_user, club)
+    unit = await unit_service.get_unit(db, club, unit_id, lock=True, reach=reach)
     membership = (
-        await membership_service.get_membership_of_club(
-            db, club, payload.membership_id, await reach_of(db, current_user, club)
-        )
+        await membership_service.get_membership_of_club(db, club, payload.membership_id, reach)
         if payload.membership_id is not None
         else None
     )
@@ -989,6 +1003,7 @@ async def set_member_unit(
         membership=membership,
         unit_id=payload.unit_id,
         actor=current_user,
+        reach=reach,
         request=request,
     )
     await db.commit()
