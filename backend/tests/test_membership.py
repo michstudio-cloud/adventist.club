@@ -251,12 +251,16 @@ async def test_admin_move_between_clubs_is_a_transfer(client, world, factory):
     assert moved.status_code == 200, moved.text
     assert moved.json()["organization_id"] == world["club_b"]["id"]
 
+    # By club, not by position: the two rows are stamped by different clocks (`_join` by the
+    # database's, the service by the application's), so `created_at` does not order them.
     rows = await _memberships_of(person)
-    assert [(row["club"], row["status"], row["end_reason"]) for row in rows] == [
-        (world["club_a"]["id"], "ENDED", "TRANSFERRED"),
-        (world["club_b"]["id"], "ACTIVE", None),
-    ]
-    assert rows[1]["source"] == "ADMIN"
+    assert len(rows) == 2
+    by_club = {row["club"]: row for row in rows}
+    assert {club: (row["status"], row["end_reason"]) for club, row in by_club.items()} == {
+        world["club_a"]["id"]: ("ENDED", "TRANSFERRED"),
+        world["club_b"]["id"]: ("ACTIVE", None),
+    }
+    assert by_club[world["club_b"]["id"]]["source"] == "ADMIN"
     audited = await fetch_one(
         "SELECT count(*) AS n FROM audit_log WHERE action = 'MEMBERSHIP_TRANSFER'"
         " AND entity_id = :id",
