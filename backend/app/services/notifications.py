@@ -1046,8 +1046,9 @@ async def queue_pending_reviews(db: AsyncSession, background, *, enrollment_id) 
 
     * the reviewers of the member's club (directors and verified instructors with
       jurisdiction who see that member): ONE unread notice per club whose count is the
-      reviewer's own queue, and by e-mail at most one message per club every 12 hours
-      (kind PENDING_REVIEWS, entity = the club), with that count and the link to the queue;
+      reviewer's own queue, and by e-mail at most one message every 12 hours (kind
+      PENDING_REVIEWS, entity = `_review_window`: the club, or the ministry of whoever only
+      sees one), with that count and the link to the queue;
     * when the enrollment belongs to a course (mode COURSE), ALSO the instructor of that
       course — who may review it with no club at all: one unread notice per course whose
       count is the course's queue, linking to `/teach/courses/{id}`, and by e-mail at most
@@ -1072,6 +1073,12 @@ async def queue_pending_reviews(db: AsyncSession, background, *, enrollment_id) 
     return queued
 
 
+def _review_window(club, reach: Reach) -> str:
+    """What the 12-hour cap of the reviewers' e-mail is counted by: the club for whoever sees all
+    of it, the ministry for the rest, so no queue they do not see closes their window."""
+    return str(club.id) if reach.club_wide else f"{club.id}:{reach.ministry_id}"
+
+
 async def _queue_club_pending_reviews(db: AsyncSession, background, *, club, enrollment) -> bool:
     reviewers = await club_reviewers(db, club, enrollment)
     queues: dict[uuid.UUID | None, int] = {}  # by reach: most reviewers share theirs
@@ -1093,15 +1100,24 @@ async def _queue_club_pending_reviews(db: AsyncSession, background, *, club, enr
             entity_type=ORGANIZATION,
             entity_id=club.id,
         )
-    if background is None or not await _email_allowed(db, kind=PENDING_REVIEWS, entity_id=club.id):
+    if background is None:
         return False
+    # Every window is asked before any log is staged: the first log would close it for the rest.
+    windows = {_review_window(club, reach) for _, reach in reviewers}
+    is_open = {
+        window: await _email_allowed(db, kind=PENDING_REVIEWS, entity_id=window)
+        for window in windows
+    }
     for reviewer, reach in reviewers:
+        window = _review_window(club, reach)
+        if not is_open[window]:
+            continue
         log = stage_log(
             db,
             kind=PENDING_REVIEWS,
             email=reviewer.email,
             entity_type=ORGANIZATION,
-            entity_id=club.id,
+            entity_id=window,
             user_id=reviewer.id,
         )
         background.add_task(
@@ -1114,7 +1130,7 @@ async def _queue_club_pending_reviews(db: AsyncSession, background, *, club, enr
             queues[reach.ministry_id],
             review_queue_url(),
         )
-    return True
+    return any(is_open.values())
 
 
 def course_path(course_id) -> str:

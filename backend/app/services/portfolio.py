@@ -1173,9 +1173,7 @@ async def _director_name(
     director = await memberships.director_for(
         db, club.id, membership.ministry_id if in_club else None
     )
-    if director is None or not club_staff_in_good_standing(director, (CLUB_DIRECTOR,)):
-        return None
-    return director.name
+    return director.name if director is not None else None
 
 
 async def issue(

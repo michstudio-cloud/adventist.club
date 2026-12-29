@@ -154,6 +154,13 @@ async def test_the_directors_who_reach_a_ministry_come_with_their_reach(factory)
             assert reach.club_wide is (str(user.id) != w["dir_a"]["id"])
 
 
+async def _suspend(*people: dict) -> None:
+    for person in people:
+        await execute(
+            "UPDATE users SET status = 'SUSPENDED' WHERE id = :u", u=uuid.UUID(person["id"])
+        )
+
+
 async def _ministry(slug: str) -> dict:
     [row] = await fetch_all("SELECT id::text AS id FROM ministries WHERE slug = :s", s=slug)
     return row
@@ -224,6 +231,23 @@ async def test_each_reviewer_is_mailed_the_count_of_their_own_queue(client, fact
     assert _mailed(w, review_mails) == {"director": 2, "ja": 2, "dir_a": 1, "ins_a": 1}
 
 
+async def test_each_ministry_has_its_own_mail_window(client, factory, review_mails):
+    w = await _world(factory, "window")
+    honor = await _honor(factory, "window", (True,))
+    await _send_one(client, w["p1"], honor)
+    assert _mailed(w, review_mails) == {"director": 1, "ja": 1, "dir_p": 1, "ins_p": 1}
+
+    # Inside the window of the whole club, the first of adventurers.
+    review_mails.clear()
+    await _send_one(client, w["a1"], honor)
+    assert _mailed(w, review_mails) == {"dir_a": 1, "ins_a": 1}
+
+    review_mails.clear()
+    await _send_one(client, w["a2"], honor)
+    assert _mailed(w, review_mails) == {}
+    assert (await _told(w, "PENDING_REVIEWS"))["dir_a"] == 2
+
+
 async def test_the_instructor_of_a_course_hears_of_the_course_and_not_of_another_ministry(
     client, factory, review_mails
 ):
@@ -264,16 +288,34 @@ async def test_the_instructor_of_a_course_hears_of_the_course_and_not_of_another
 # ----------------------------------------------------------------------------
 # The name of the direction
 # ----------------------------------------------------------------------------
+async def _named_to_a_guardian(client, factory, mails, label: str, club: dict, **payload):  # noqa: F811
+    _, token = await _minor_asks(client, factory, mails, label, club, **payload)
+    preview = await client.post(f"{MEMBERSHIPS}/consents/preview", json={"token": token})
+    assert preview.status_code == 200, preview.text
+    return preview.json()["club"]["director_name"]
+
+
+async def _named_on_a_certificate(client, issuer_: dict, member: dict, honor: dict):
+    enrollment = await _enroll(client, member, honor)
+    await execute(
+        "UPDATE honor_enrollments SET status = 'READY', ready_at = now() WHERE id = :e",
+        e=uuid.UUID(enrollment["id"]),
+    )
+    issued = await client.post(
+        f"{ENROLLMENTS}/{enrollment['id']}/certificate",
+        json={"issued_date": utcnow().date().isoformat()}, headers=issuer_["headers"],
+    )
+    assert issued.status_code == 201, issued.text
+    return issued.json()["director_name"]
+
+
 async def test_the_guardian_reads_the_direction_of_the_ministry(client, factory, mails):  # noqa: F811
     w = await _world(factory, "guardian", pathfinders_direction=False)
 
-    async def named(label: str, **payload) -> str:
-        _, token = await _minor_asks(
+    async def named(label: str, **payload) -> str | None:
+        return await _named_to_a_guardian(
             client, factory, mails, f"guardian-{label}", w["club"], **payload
         )
-        preview = await client.post(f"{MEMBERSHIPS}/consents/preview", json={"token": token})
-        assert preview.status_code == 200, preview.text
-        return preview.json()["club"]["director_name"]
 
     assert await named("a", ministry="adventurers") == factory.name("guardian-dir_a")
     # No direction of its own, and no ministry: the oldest direction of the whole club.
@@ -281,13 +323,19 @@ async def test_the_guardian_reads_the_direction_of_the_ministry(client, factory,
     assert await named("p", ministry="pathfinders") == club_direction
     assert await named("n") == club_direction
 
+    # A suspended account answers for nobody.
+    await _suspend(w["dir_a"])
+    assert await named("a2", ministry="adventurers") == club_direction
+    await _suspend(w["director"], w["ja"])
+    assert await named("a3", ministry="adventurers") is None
+
 
 @pytest_asyncio.fixture
 async def issuer(factory, monkeypatch):
     from app.config import settings
 
     organization = await factory.org("issuer", "association")
-    code = f"{factory.prefix}-ISS"
+    code = f"ISS-{uuid.uuid4().hex[:12]}"
     await execute(
         "UPDATE organizations SET code = :code WHERE id = :id",
         code=code, id=uuid.UUID(organization["id"]),
@@ -298,20 +346,10 @@ async def issuer(factory, monkeypatch):
 async def test_the_default_director_on_a_certificate(client, factory, issuer):
     w = await _world(factory, "cert")
     master = await factory.user("cert-master", "MASTER_GC")
-    honors = iter([await _honor(factory, f"cert-{n}", (True,)) for n in range(5)])
+    honors = iter([await _honor(factory, f"cert-{n}", (True,)) for n in range(7)])
 
     async def signed(issuer_: dict, member: dict) -> str | None:
-        enrollment = await _enroll(client, member, next(honors))
-        await execute(
-            "UPDATE honor_enrollments SET status = 'READY', ready_at = now() WHERE id = :e",
-            e=uuid.UUID(enrollment["id"]),
-        )
-        issued = await client.post(
-            f"{ENROLLMENTS}/{enrollment['id']}/certificate",
-            json={"issued_date": utcnow().date().isoformat()}, headers=issuer_["headers"],
-        )
-        assert issued.status_code == 201, issued.text
-        return issued.json()["director_name"]
+        return await _named_on_a_certificate(client, issuer_, member, next(honors))
 
     club_direction = factory.name("cert-club-director")
     assert await signed(master, w["a1"]) == factory.name("cert-dir_a")
@@ -320,8 +358,41 @@ async def test_the_default_director_on_a_certificate(client, factory, issuer):
     assert await signed(w["dir_a"], w["a1"]) == factory.name("cert-dir_a")
     assert await signed(w["ja"], w["a1"]) == factory.name("cert-ja")
 
-    # As before, nobody whose account is suspended is named on a certificate.
-    await execute(
-        "UPDATE users SET status = 'SUSPENDED' WHERE id = :u", u=uuid.UUID(w["dir_a"]["id"])
-    )
+    # As before, nobody suspended or not approved is named, and the next one is.
+    await _suspend(w["dir_a"])
     assert await signed(master, w["a1"]) == club_direction
+    await execute(
+        "UPDATE users SET club_approval = 'PENDING' WHERE id = :u",
+        u=uuid.UUID(w["director"]["id"]),
+    )
+    assert await signed(master, w["a1"]) == factory.name("cert-ja")
+    await _suspend(w["director"], w["ja"])
+    assert await signed(master, w["a1"]) is None
+
+
+async def test_a_one_ministry_club_names_its_director_as_before(
+    client, factory, mails, issuer  # noqa: F811
+):
+    club = await club_with(factory, "only", ["adventurers"])
+    member = await staff(factory, "only-member", club, "STUDENT")
+    master = await factory.user("only-master", "MASTER_GC")
+    director = factory.name("only-director")
+    # `adventurers` is the club's only ministry; `pathfinders`, one the club no longer has.
+    for slug in ("adventurers", "pathfinders"):
+        await execute(
+            "UPDATE club_memberships SET ministry_id = :m WHERE user_id = :u",
+            m=uuid.UUID((await _ministry(slug))["id"]), u=uuid.UUID(club["director"]["id"]),
+        )
+        label = f"only-{slug}"
+        named = await _named_to_a_guardian(client, factory, mails, label, club)
+        assert named == director, slug
+        # A request to a club of one ministry is born in it: one without it is older.
+        await execute(
+            "UPDATE club_memberships SET ministry_id = NULL"
+            " WHERE club_id = :c AND status = 'PENDING_CONSENT'", c=uuid.UUID(club["id"]),
+        )
+        token = [m for m in mails if m["kind"] == "consent"][-1]["link"].rsplit("=", 1)[1]
+        preview = await client.post(f"{MEMBERSHIPS}/consents/preview", json={"token": token})
+        assert preview.json()["club"]["director_name"] == director, slug
+        honor = await _honor(factory, label, (True,))
+        assert await _named_on_a_certificate(client, master, member, honor) == director, slug

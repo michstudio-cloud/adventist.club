@@ -1436,16 +1436,21 @@ async def director_for(
     db: AsyncSession, club_id: uuid.UUID, ministry_id: uuid.UUID | None
 ) -> User | None:
     """Who answers for somebody of `ministry_id`: the direction of that ministry, or else the
-    direction of the whole club; the oldest of them. A suspended account comes up only when
-    there is nobody else."""
+    direction of the whole club; the oldest of them. In a club with fewer than two ministries
+    every direction is of the whole club (D1), whatever its membership says. Never a suspended
+    account nor one whose club is not approved."""
     stmt = _directors_of(club_id).where(
-        or_(ClubMembership.ministry_id.is_(None), ClubMembership.ministry_id == ministry_id)
+        User.status == "ACTIVE",
+        or_(User.club_approval.is_(None), User.club_approval == CLUB_APPROVED),
     )
-    stmt = stmt.order_by(
-        User.status != "ACTIVE",
-        ClubMembership.ministry_id.is_(None),
-        ClubMembership.started_at,
-    )
+    oldest = (ClubMembership.started_at, ClubMembership.id)
+    club = await db.get(Organization, club_id)
+    if club is not None and len(await ministry_service.list_of(db, club)) >= 2:
+        stmt = stmt.where(
+            or_(ClubMembership.ministry_id.is_(None), ClubMembership.ministry_id == ministry_id)
+        ).order_by(ClubMembership.ministry_id.is_(None), *oldest)
+    else:
+        stmt = stmt.order_by(*oldest)
     return (await db.execute(stmt.limit(1))).scalars().first()
 
 
