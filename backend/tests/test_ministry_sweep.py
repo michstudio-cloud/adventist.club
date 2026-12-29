@@ -3,7 +3,11 @@ ministry about a row of another (D3, D4, D10).
 
 `TABLE` is the sweep: one `Row` per call. A route added later under a club fails
 `test_the_sweep_names_every_club_route` until it is in `TABLE` or, with its reason, in
-`NOT_STAFF`. When a row fails, the hole is in the route, not in the table."""
+`NOT_STAFF`. When a row fails, the hole is in the route, not in the table.
+
+That guard sees only the routes with a club in their path. The staff's routes outside it (a
+portfolio, an exam, an hours log) are covered by the PERSON rows, added by hand. And a wrong
+counter is not seen here: counters are tested in each task's own file."""
 import json
 import re
 import uuid
@@ -17,6 +21,7 @@ from tests.conftest import auth_headers, fetch_all, fetch_one, module_factory, r
 from tests.join_helpers import execute, mails, verified  # noqa: F401 (mails: fixture)
 from tests.reach_helpers import into_unit, staff, unit, world
 from tests.test_club_classes import _program
+from tests.test_portfolio import _honor
 from tests.test_portfolio import r2 as private_r2  # noqa: F401 (fixture)
 from tests.test_reach_person import _furnish
 
@@ -35,6 +40,7 @@ CLASS = f"{CLUB}/classes/{{program_id}}"
 MEDIA = f"{API}/media/clubs/{{club_id}}"
 NODE = f"{API}/org-nodes/clubs/{{club_id}}"
 PORTFOLIO = f"{API}/portfolio"
+EXAMS = f"{API}/exams"
 LOGS = f"{API}/activity/logs"
 
 CLUB_WIDE_ONLY = "club_wide_only"
@@ -147,6 +153,10 @@ TABLE = [
     Row(PERSON, "GET", f"{PORTFOLIO}/users/{{user_id}}"),
     Row(PERSON, "GET", f"{PORTFOLIO}/enrollments/{{enrollment_id}}"),
     Row(PERSON, "GET", f"{PORTFOLIO}/evidences/{{evidence_id}}/url"),
+    Row(PERSON, "GET", f"{PORTFOLIO}/enrollments/{{enrollment_id}}/evidence"),
+    Row(PERSON, "GET", f"{PORTFOLIO}/albums", params=lambda t: {"user_id": t["user_id"]}),
+    Row(PERSON, "GET", f"{EXAMS}/enrollments/{{exam_enrollment_id}}"),
+    Row(PERSON, "GET", f"{EXAMS}/attempts/{{attempt_id}}"),
     Row(PERSON, "GET", LOGS, params=lambda t: {"user_id": t["user_id"]}),
     Row(PERSON, "POST", f"{PORTFOLIO}/enrollments/{{enrollment_id}}/requirements/1/review",
         body=lambda t: {"verdict": "COMPLETE"}),
@@ -306,8 +316,41 @@ async def _asks(factory, label: str, club_id: str, ministry: str | None) -> dict
     return {**person, "membership_id": str(membership_id)}
 
 
+async def _course(factory, label: str) -> dict:
+    """A published course with an exam, of an instructor who is a stranger to both clubs."""
+    honor = await _honor(factory, f"{label}-course", (True,))
+    organizer = await factory.org(f"{label}-course-org", "association")
+    instructor = await factory.user(f"{label}-course-teacher", "INSTRUCTOR", organizer["id"])
+    course_id = uuid.uuid4()
+    await execute(
+        "INSERT INTO courses (id, honor_id, instructor_id, org_scope_id, title, status)"
+        " VALUES (:id, :honor, :instructor, :org, :title, 'PUBLISHED')",
+        id=course_id, honor=uuid.UUID(honor["id"]), instructor=uuid.UUID(instructor["id"]),
+        org=uuid.UUID(organizer["id"]), title=factory.name(f"{label}-course"),
+    )
+    return {"id": course_id, "honor_id": uuid.UUID(honor["id"])}
+
+
+async def _sits_the_exam(person: dict, club_id: str, course: dict) -> dict:
+    """`person` takes the course and has failed its exam once: the ids of both."""
+    enrollment_id, attempt_id = uuid.uuid4(), uuid.uuid4()
+    await execute(
+        "INSERT INTO honor_enrollments (id, user_id, honor_id, mode, club_id, course_id)"
+        " VALUES (:id, :u, :honor, 'COURSE', :club, :course)",
+        id=enrollment_id, u=uuid.UUID(person["id"]), honor=course["honor_id"],
+        club=uuid.UUID(club_id), course=course["id"],
+    )
+    await execute(
+        "INSERT INTO exam_attempts (id, enrollment_id, course_id, user_id, attempt_no, status,"
+        " deadline_at, finished_at, passing_score, score_percent)"
+        " VALUES (:id, :e, :course, :u, 1, 'FAILED', now(), now(), 80, 40)",
+        id=attempt_id, e=enrollment_id, course=course["id"], u=uuid.UUID(person["id"]),
+    )
+    return {"exam_enrollment_id": str(enrollment_id), "attempt_id": str(attempt_id)}
+
+
 async def _rows_of(client, factory, label: str, club_id: str, director: dict, person: dict,
-                   unit_id: str, ministry: str, program: dict) -> dict:
+                   unit_id: str, ministry: str, program: dict, course: dict) -> dict:
     """One row of `ministry` of every kind in `club_id`, made by its `director` around `person`,
     a member of the unit `unit_id`: the ids the routes take."""
     base = f"{API}/clubs/{club_id}"
@@ -358,6 +401,7 @@ async def _rows_of(client, factory, label: str, club_id: str, director: dict, pe
         "evidence_id": person["evidence"],
         "log_id": person["log"],
         "class_enrollment_id": enrolled["enrolled"][0]["enrollment_id"],
+        **await _sits_the_exam(person, club_id, course),
     }
 
 
@@ -382,13 +426,14 @@ async def _sweep_world(client, factory, label: str) -> dict:
     program = await _program(factory, f"{label}-class", ministry="adventurers")
     idle = await _program(factory, f"{label}-idle", ministry="adventurers")
     theirs = await _program(factory, f"{label}-theirs", ministry="pathfinders")
+    course = await _course(factory, label)
     director = w["director"]
     a = await _rows_of(client, factory, f"{label}-adv", club_id, director, w["a1"], w["ua"],
-                       "adventurers", program)
+                       "adventurers", program, course)
     p = await _rows_of(client, factory, f"{label}-pat", club_id, director, w["p1"], w["up"],
-                       "pathfinders", program)
+                       "pathfinders", program, course)
     x = await _rows_of(client, factory, f"{label}-out", other_id, other_director, w["x1"], ux,
-                       "adventurers", program)
+                       "adventurers", program, course)
     base = f"{API}/clubs/{club_id}"
     await _ok(client, director, "PUT", f"{base}/meetings/{p['meeting_id']}/units/{w['up']}/plan",
               {"program_id": theirs["id"]})
@@ -570,6 +615,8 @@ async def test_the_club_direction_crosses_freely(client, factory, r2, private_r2
         elif row.kind == LIST:
             # Alive: what the sweep must not find there is there to be found.
             wrong = status != 200 or not _anywhere(response, w["foreign"])
+        elif row.kind == PERSON:
+            wrong = status >= 400
         else:
             wrong = status == 404 or detail == CLUB_WIDE_ONLY
         if wrong:
