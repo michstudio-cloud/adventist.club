@@ -360,8 +360,9 @@ esto.
   club seguiría enseñando a quien ya no lo es.
 - **El correo de requisitos por revisar tiene su tope de 12 horas por alcance** (D11): con uno por
   club, el aviso de un ministerio callaría el de los demás.
-- **Nunca se nombra como director a una cuenta suspendida o sin aprobar** (D11): el tutor leería el
-  nombre de alguien que no puede responder. Si no hay otra, no sale ninguno.
+- **El director que lee el tutor, y el que va por defecto en un certificado, nunca es una cuenta
+  suspendida o sin aprobar** (D11): el tutor leería el nombre de alguien que no puede responder. Si
+  no hay otra, no sale ninguno.
 - **Una fila fuera de alcance contesta lo que esa ruta contesta para la de otro club** (D3): en
   algunas rutas de una persona es un 403, no un 404, y cambiarlo delataría la diferencia.
 - **Códigos que se añadieron**, para que la web distinga cada caso: `post_only_for_director` (422),

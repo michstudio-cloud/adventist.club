@@ -695,6 +695,17 @@ quien llega a un solo ministerio.
   pidiendo un club nuevo. El traslado que hace la propia administración sigue funcionando. Una dirección JA que invitó el
   club no cuenta: ni basta para que la otra se vaya, ni se le impide salir a ella. Así el relevo de la dirección del club
   sigue siendo de la administración.
+- **El relevo, si la asociación elige a la JA que invitó el club.** Volver a nombrarla sin más no cambia nada: ya dirige ese
+  club sin ministerio, así que aceptar una invitación de la administración, o reenviar `role: CLUB_DIRECTOR` por
+  `PATCH /users/{id}`, contesta bien (y gasta el enlace), pero ella sigue sin contar y el director no puede salir. Hay dos
+  caminos, los dos de la administración:
+  1. bajarle el rol y nombrarla de nuevo, mejor con una invitación de la administración: así cuenta y empiezan sus 60
+     días. Por `PATCH` también cuenta, pero no queda fecha de aprobación y los 60 días se miden desde el alta de su cuenta.
+     Al bajarle el rol se cierra su cargo `DIRECTOR_JA`;
+  2. trasladar ella misma al director que se va.
+
+  Lo mismo vale para una dirección de ministerio que nombró el club y a la que la administración le quita después el
+  ministerio.
 - **Sin gracia.** Una dirección que nombra el **club** (desde la nómina o con una invitación del club; de ministerio o JA)
   queda aprobada, pero sin los 60 días de gracia para tratar con menores sin carta de la iglesia: esos días solo los da
   un nombramiento de la administración. Lo guarda `users.club_approval_via` y solo se nota cuando
@@ -760,7 +771,7 @@ quien llega a un solo ministerio.
 | 403 `staff_ministry_forbidden` | Cambiar el del personal sin ser director sin ministerio ni administración |
 | 403 `direction_ministry_forbidden` | Cambiar desde el club el de una dirección |
 | 403 `direction_title_fixed` | Un director del club edita o cierra el cargo `DIRECTOR_JA`: solo la administración puede |
-| 409 `last_club_direction` | Aprobar la solicitud de quien es la última dirección sin ministerio de otro club |
+| 409 `last_club_direction` | Aprobar la solicitud de quien es, en otro club, la última dirección sin ministerio que nombró la administración |
 | 409 `unit_ministry_mismatch` | Persona, consejero, invitación o plan de otro ministerio que la unidad |
 | 409 `meeting_has_attendance` | Cambiar el ministerio de una reunión que ya tiene filas de asistencia |
 | 422 `director_kind_required` | Nombrar una dirección sin ministerio ni `DIRECTOR_JA`, o invitar con los dos |
@@ -809,6 +820,9 @@ quien llega a un solo ministerio.
 - Un director suspendido sigue recibiendo el aviso de solicitudes pendientes.
 - La cuenta de direcciones es de membresías: una dirección suspendida que nombró la administración sigue contando, y la
   otra podría irse.
+- Una dirección JA que invitó el club no releva a la del club aunque la administración la invite o le reenvíe el rol: hay
+  que bajarle el rol y nombrarla de nuevo, o trasladar a quien se va (ver «El relevo», en «Las tres direcciones»). Igual
+  una dirección de ministerio que nombró el club y se quedó sin ministerio.
 - La actividad que ve la administración enseña una dirección que nombró el club como un `CLUB_DIRECTOR_ASSIGN` corriente,
   y no tiene entrada para `CLUB_DIRECTOR_RELEASE`. Las dos están en la auditoría.
 - Quien ve el club entero puede cambiar el ministerio de una unidad aunque una reunión de otro ministerio tenga un
