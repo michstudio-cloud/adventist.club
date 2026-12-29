@@ -144,19 +144,18 @@ async def _officer_to_change(
     db: AsyncSession, actor: User, club_id: uuid.UUID, officer_id: uuid.UUID
 ) -> ClubOfficer:
     """A cargo `actor` may edit or close: one within their reach (404 otherwise) and of a title
-    they handle. The JA cargo is refused to every director of the club, whatever their reach."""
+    they handle. The JA cargo is refused to every director of the club who reaches it."""
     club = await membership_service.get_club(db, club_id)
     if not await can_manage_members(db, actor, club):
         raise HTTPException(status.HTTP_403_FORBIDDEN, OFFICERS_FORBIDDEN)
     reach = await reach_of(db, actor, club)
-    officer = await officer_service.get_officer(db, club, officer_id)
+    officer = await officer_service.get_officer(db, club, officer_id, reach)
     if (
         officer.title == DIRECTOR_JA
         and not reach.administration
         and actor.role != CLUB_SECRETARY  # answered by the gate below, like every direction title
     ):
         raise HTTPException(status.HTTP_403_FORBIDDEN, DIRECTION_TITLE_FIXED)
-    officer = await officer_service.get_officer(db, club, officer_id, reach)
     await _officer_gate(db, actor, club, officer.title)
     return officer
 

@@ -238,6 +238,11 @@ async def test_the_ja_title(client, factory):
     w = await world(factory, "title", association)
     cargo = await _ja(factory, "title", w)
     w["secretary"] = await staff(factory, "title-sec", w["club"], "CLUB_SECRETARY")
+    single = {"club": await club_with(factory, "title-single", ["adventurers"])}
+    single["only"] = await staff(
+        factory, "title-only", single["club"], "CLUB_DIRECTOR", "adventurers"
+    )
+    of_single = await _ja(factory, "title-single", single)
     w["master"] = await factory.user("title-master", "MASTER_GC")
     w["admin"] = await factory.user("title-admin", "ADMIN_ASSOCIATION", association["id"])
 
@@ -251,15 +256,20 @@ async def test_the_ja_title(client, factory):
 
     # Nobody of the club edits or closes it: not even who holds it.
     tail = f"/officers/{cargo}"
-    for actor, detail in (
-        ("secretary", DIRECTION_ONLY),
-        ("director", TITLE_FIXED),
-        ("ja", TITLE_FIXED),
-        ("dir_a", TITLE_FIXED),
+    # Out of reach it is a cargo like any other: not found.
+    for world_, actor, officer_id, status, detail in (
+        (w, "secretary", cargo, 403, DIRECTION_ONLY),
+        (w, "director", cargo, 403, TITLE_FIXED),
+        (w, "ja", cargo, 403, TITLE_FIXED),
+        (w, "dir_a", cargo, 404, OFFICER_NOT_FOUND),
+        (w, "sec_a", cargo, 404, OFFICER_NOT_FOUND),
+        (single, "only", of_single, 403, TITLE_FIXED),
     ):
-        _refused(await _call(client, w, actor, "PATCH", tail, {"until": "2099-01-01"}), 403, detail)
-        _refused(await _call(client, w, actor, "DELETE", tail), 403, detail)
-    assert await _open(cargo)
+        path = f"/officers/{officer_id}"
+        _refused(await _call(client, world_, actor, "PATCH", path, {"until": "2099-01-01"}),
+                 status, detail)
+        _refused(await _call(client, world_, actor, "DELETE", path), status, detail)
+    assert await _open(cargo) and await _open(of_single)
 
     page = _ok(await _call(client, w, "director", "GET", "/profile"))
     assert [row["title"] for row in page["officers"]] == ["DIRECTOR_JA"]
