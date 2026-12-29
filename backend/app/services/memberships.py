@@ -130,10 +130,11 @@ async def get_membership_of_club(
     db: AsyncSession,
     club: Organization,
     membership_id: uuid.UUID,
-    reach: Reach | None = None,
+    *,
+    reach: Reach | None,
 ) -> ClubMembership:
-    """404 for a membership of another club, and for one out of the caller's `reach`: an
-    outsider learns nothing."""
+    """404 for a membership of another club, and for one out of the caller's `reach` (None: the
+    whole club): an outsider learns nothing."""
     stmt = select(ClubMembership).where(
         ClubMembership.id == membership_id, ClubMembership.club_id == club.id
     )
@@ -144,9 +145,10 @@ async def get_membership_of_club(
 
 
 async def lock_membership(
-    db: AsyncSession, membership: ClubMembership, reach: Reach | None = None
+    db: AsyncSession, membership: ClubMembership, *, reach: Reach | None
 ) -> None:
-    """Read the row again and hold it until the commit. Whether somebody may change it depends
+    """Read the row again and hold it until the commit; 404 when it left the caller's `reach`
+    meanwhile (None: whoever calls answers for that). Whether somebody may change it depends
     on its role and its ministry, so neither may move between the check and the write: a
     promotion crossing a cleared ministry would make a direction of the whole club."""
     await db.refresh(membership, with_for_update=True)
@@ -159,7 +161,8 @@ async def lock_active(
 ) -> ClubMembership | None:
     """`lock_membership`, with the account read again too. None when they left the club while
     this waited: to the caller, somebody who is not a member any more."""
-    await lock_membership(db, membership)
+    # No reach: it is the person's own acceptance, or an act of the administration.
+    await lock_membership(db, membership, reach=None)
     await db.refresh(member)
     return membership if membership.status == ACTIVE else None
 
@@ -202,7 +205,9 @@ async def _lock_director(db: AsyncSession, membership: ClubMembership) -> None:
     await db.execute(
         _active_directors(membership.club_id).order_by(ClubMembership.id).with_for_update()
     )
-    await lock_membership(db, membership)
+    # No reach: a director who leaves does it themselves, maybe for a club whose direction is the
+    # one deciding, and only somebody who reaches the whole club changes the ministry of one.
+    await lock_membership(db, membership, reach=None)
 
 
 def _is_club_direction(membership: ClubMembership) -> bool:
@@ -665,7 +670,7 @@ async def change_role(
 ) -> ClubMembership:
     """`PATCH /clubs/{club_id}/members/{id}`: the role inside the club, which
     is also the account's role while the membership lasts."""
-    await lock_membership(db, membership, reach)
+    await lock_membership(db, membership, reach=reach)
     member = await member_known_to_club(db, membership)
     if member.id == actor.id:
         raise HTTPException(status.HTTP_403_FORBIDDEN, "No puedes cambiar tu propio rol.")
@@ -742,7 +747,7 @@ async def remove_member(
     request: Request | None = None,
 ) -> tuple[ClubMembership, User]:
     """`POST /clubs/{club_id}/members/{id}/remove`, always with a reason."""
-    await lock_membership(db, membership, reach)
+    await lock_membership(db, membership, reach=reach)
     member = await db.get(User, membership.user_id)
     if member is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, MEMBERSHIP_NOT_FOUND)
@@ -1289,7 +1294,13 @@ async def _set_ministry(
         if not units.fits(unit, membership):
             club = await get_club(db, membership.club_id)
             await units.assign_member(
-                db, club=club, membership=membership, unit_id=None, actor=actor, request=request
+                db,
+                club=club,
+                membership=membership,
+                unit_id=None,
+                actor=actor,
+                reach=None,  # they only leave a unit: none is looked up
+                request=request,
             )
     led = select(ClubUnit).where(
         ClubUnit.club_id == membership.club_id, ClubUnit.counselor_id == membership.user_id
@@ -1314,7 +1325,7 @@ async def change_ministry(
     if membership.role == CLUB_DIRECTOR:
         await _lock_director(db, membership)
     else:
-        await lock_membership(db, membership, reach)
+        await lock_membership(db, membership, reach=reach)
     await member_known_to_club(db, membership)
     refusal = ministry_change_refusal(actor, membership, reach)
     if refusal is not None:
@@ -1392,9 +1403,9 @@ async def decide_request(
 
 
 async def pending_requests(
-    db: AsyncSession, club_id: uuid.UUID, reach: Reach | None = None
+    db: AsyncSession, club_id: uuid.UUID, *, reach: Reach | None
 ) -> list[ClubMembership]:
-    """What the club has to decide, cut by the caller's `reach`. Minors appear ONLY once
+    """What the club has to decide, cut by the caller's `reach` (None: all of it). Minors appear ONLY once
     their guardian authorized: a minor who asks is invisible to the club until then (§7)."""
     await expire_stale_requests(db, club_id=club_id)
     stmt = (

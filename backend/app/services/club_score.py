@@ -77,7 +77,7 @@ _MEMBERS_SQL = text(
 
 
 async def score(
-    db: AsyncSession, club: Organization, season: int, reach: Reach | None = None
+    db: AsyncSession, club: Organization, season: int, *, reach: Reach | None
 ) -> ClubScore:
     params = {"club": club.id, "starts": date(season, 1, 1), "ends": date(season, 12, 31)}
     # (user_id, month) -> points, per source

@@ -80,9 +80,10 @@ async def list_officers(
     club_id: uuid.UUID,
     *,
     include_closed: bool = False,
-    reach: Reach | None = None,
+    reach: Reach | None,
 ) -> list[tuple[ClubOfficer, User]]:
-    """A cargo has the ministry of its holder's membership: only those within `reach`."""
+    """A cargo has the ministry of its holder's membership: only those within `reach` (None: the
+    whole club)."""
     stmt = (
         select(ClubOfficer, User)
         .join(ClubMembership, ClubMembership.id == ClubOfficer.membership_id)
@@ -119,10 +120,10 @@ async def titles_by_membership(
 
 
 async def get_officer(
-    db: AsyncSession, club: Organization, officer_id: uuid.UUID, reach: Reach | None = None
+    db: AsyncSession, club: Organization, officer_id: uuid.UUID, *, reach: Reach | None
 ) -> ClubOfficer:
     """404 for a cargo of another club, and for one whose holder is out of the caller's
-    `reach`."""
+    `reach` (None: the whole club)."""
     stmt = select(ClubOfficer).where(ClubOfficer.id == officer_id, ClubOfficer.club_id == club.id)
     if reach is not None:
         stmt = stmt.join(ClubMembership, ClubMembership.id == ClubOfficer.membership_id).where(

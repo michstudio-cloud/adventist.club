@@ -138,7 +138,7 @@ async def award_xp(
 ):
     club = await membership_service.get_club(db, club_id)
     membership = await membership_service.get_membership_of_club(
-        db, club, membership_id, await reach_of(db, current_user, club)
+        db, club, membership_id, reach=await reach_of(db, current_user, club)
     )
     member = await db.get(User, membership.user_id)
     if member is None or not await can_award_xp(db, current_user, club, membership, member):

@@ -409,7 +409,9 @@ async def change_member_role(
     db: AsyncSession = Depends(get_db),
 ) -> MemberRow | ManagedMemberRow:
     club, reach = await _club_for_manager(db, current_user, club_id)
-    membership = await membership_service.get_membership_of_club(db, club, membership_id, reach)
+    membership = await membership_service.get_membership_of_club(
+        db, club, membership_id, reach=reach
+    )
     await membership_service.change_role(
         db, membership, new_role=payload.role, actor=current_user, reach=reach, request=request
     )
@@ -430,7 +432,9 @@ async def change_member_ministry(
     before the row is looked up. Whose ministry, in `rbac.ministry_change_refusal`."""
     club, _ = await _club_for_manager(db, current_user, club_id)
     reach = await require_club_wide(db, current_user, club)
-    membership = await membership_service.get_membership_of_club(db, club, membership_id, reach)
+    membership = await membership_service.get_membership_of_club(
+        db, club, membership_id, reach=reach
+    )
     await membership_service.change_ministry(
         db,
         membership,
@@ -465,7 +469,9 @@ async def remove_member(
 ):
     """Take somebody off the roster, always with a reason: it reaches them."""
     club, reach = await _club_for_manager(db, current_user, club_id)
-    membership = await membership_service.get_membership_of_club(db, club, membership_id, reach)
+    membership = await membership_service.get_membership_of_club(
+        db, club, membership_id, reach=reach
+    )
     membership, member = await membership_service.remove_member(
         db, membership, reason=payload.reason, actor=current_user, reach=reach, request=request
     )
@@ -499,7 +505,7 @@ async def list_requests(
     """What the club has to decide. A minor who asked is NOT here until their
     guardian authorized: the club does not get to know about them first (§7)."""
     club, reach = await _club_for_manager(db, current_user, club_id)
-    rows = await membership_service.pending_requests(db, club.id, reach)
+    rows = await membership_service.pending_requests(db, club.id, reach=reach)
     # `pending_requests` gives up on stale ones; that write belongs to this read.
     await db.commit()
     ministries = await ministry_service.refs_by_id(db, [row.ministry_id for row in rows])
@@ -551,7 +557,9 @@ async def _decide(
     request: Request,
     ministry: str | None = None,
 ) -> ClubMembership:
-    membership = await membership_service.get_membership_of_club(db, club, membership_id, reach)
+    membership = await membership_service.get_membership_of_club(
+        db, club, membership_id, reach=reach
+    )
     membership, member = await membership_service.decide_request(
         db,
         membership,
@@ -645,7 +653,7 @@ async def approve_all_requests(
     who says they come to serve (`requested_post`)."""
     club, reach = await _club_for_manager(db, current_user, club_id)
     approved = 0
-    for membership in await membership_service.pending_requests(db, club.id, reach):
+    for membership in await membership_service.pending_requests(db, club.id, reach=reach):
         if membership.role != STUDENT or membership.requested_post is not None:
             continue
         try:
@@ -912,7 +920,9 @@ async def list_units(
     club = await membership_service.get_club(db, club_id)
     if not await can_view_roster(db, current_user, club):
         raise HTTPException(status.HTTP_403_FORBIDDEN, NOT_ROSTER_DETAIL)
-    units = await unit_service.active_units(db, club.id, await reach_of(db, current_user, club))
+    units = await unit_service.active_units(
+        db, club.id, reach=await reach_of(db, current_user, club)
+    )
     counts = await unit_service.member_counts(db, club.id)
     ministries = await ministry_service.refs_by_id(db, [unit.ministry_id for unit in units])
     return [
@@ -1009,7 +1019,9 @@ async def set_unit_counselor(
     reach = await reach_of(db, current_user, club)
     unit = await unit_service.get_unit(db, club, unit_id, lock=True, reach=reach)
     membership = (
-        await membership_service.get_membership_of_club(db, club, payload.membership_id, reach)
+        await membership_service.get_membership_of_club(
+            db, club, payload.membership_id, reach=reach
+        )
         if payload.membership_id is not None
         else None
     )
@@ -1032,7 +1044,9 @@ async def set_member_unit(
     """Put a member in a unit, move them, or take them out (`unit_id: null`).
     The cap is hard; the age bracket only comes back as `age_warning`."""
     club, reach = await _club_for_manager(db, current_user, club_id)
-    membership = await membership_service.get_membership_of_club(db, club, membership_id, reach)
+    membership = await membership_service.get_membership_of_club(
+        db, club, membership_id, reach=reach
+    )
     result = await unit_service.assign_member(
         db,
         club=club,

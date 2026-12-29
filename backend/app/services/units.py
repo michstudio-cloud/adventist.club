@@ -62,10 +62,10 @@ async def get_unit(
     unit_id: uuid.UUID,
     *,
     lock: bool = False,
-    reach: Reach | None = None,
+    reach: Reach | None,
 ) -> ClubUnit:
-    """404 for a unit of another club, and for one out of the caller's `reach`: an outsider
-    learns nothing."""
+    """404 for a unit of another club, and for one out of the caller's `reach` (None: the whole
+    club): an outsider learns nothing."""
     stmt = select(ClubUnit).where(ClubUnit.id == unit_id, ClubUnit.club_id == club.id)
     if lock:
         # Serializes two people taking the last place of the same unit.
@@ -81,7 +81,7 @@ def _in_reach(unit: ClubUnit, reach: Reach | None) -> bool:
 
 
 async def active_units(
-    db: AsyncSession, club_id: uuid.UUID, reach: Reach | None = None
+    db: AsyncSession, club_id: uuid.UUID, *, reach: Reach | None
 ) -> list[ClubUnit]:
     stmt = (
         select(ClubUnit)
@@ -450,7 +450,7 @@ async def assign_member(
     membership: ClubMembership,
     unit_id: uuid.UUID | None,
     actor: User,
-    reach: Reach | None = None,
+    reach: Reach | None,
     request: Request | None = None,
 ) -> MemberUnitOut:
     """Put a member in a unit, move them, or take them out (`unit_id = null`)."""
@@ -501,7 +501,7 @@ async def _unit_of_this_club(
     unit_id: uuid.UUID,
     *,
     lock: bool = False,
-    reach: Reach | None = None,
+    reach: Reach | None,
 ) -> ClubUnit:
     """A unit and a member always belong to the same club (rule 5). A unit of
     somebody else's club is a 400, not a 404: the caller named it themselves. One
@@ -559,7 +559,7 @@ async def release_counselor_posts(db: AsyncSession, club_id: uuid.UUID, user_id:
 
 
 async def unit_of_club_or_400(
-    db: AsyncSession, club: Organization, unit_id: uuid.UUID | None, reach: Reach | None = None
+    db: AsyncSession, club: Organization, unit_id: uuid.UUID | None, *, reach: Reach | None
 ) -> ClubUnit | None:
     """Used when a unit id arrives on something else (an invitation)."""
     if unit_id is None:

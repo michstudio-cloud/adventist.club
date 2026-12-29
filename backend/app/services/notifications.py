@@ -417,7 +417,7 @@ async def queue_pending_requests_notice(
     for director, reach in await memberships.directors_reaching(db, club, ministry_id):
         if reach.ministry_id not in queues:
             queues[reach.ministry_id] = len(
-                await memberships.pending_requests(db, club.id, reach)
+                await memberships.pending_requests(db, club.id, reach=reach)
             )
         pending = queues[reach.ministry_id]
         await stage_inbox(
@@ -986,7 +986,7 @@ def review_queue_url() -> str:
     return f"{settings.admin_url}/admin/portafolio"
 
 
-async def club_pending_reviews(db: AsyncSession, club_id, reach: Reach | None = None) -> int:
+async def club_pending_reviews(db: AsyncSession, club_id, *, reach: Reach | None) -> int:
     """What the club's queue holds right now for somebody of that `reach` (None: all of it):
     requirements SENT by its members, in cards that are still open. The same rows
     `portfolio.review_queue` lists to its staff."""
@@ -1084,7 +1084,9 @@ async def _queue_club_pending_reviews(db: AsyncSession, background, *, club, enr
     queues: dict[uuid.UUID | None, int] = {}  # by reach: most reviewers share theirs
     for _, reach in reviewers:
         if reach.ministry_id not in queues:
-            queues[reach.ministry_id] = await club_pending_reviews(db, club.id, reach)
+            queues[reach.ministry_id] = await club_pending_reviews(
+                db, club.id, reach=reach
+            )
     reviewers = [(person, reach) for person, reach in reviewers if queues[reach.ministry_id]]
     if not reviewers:
         return False

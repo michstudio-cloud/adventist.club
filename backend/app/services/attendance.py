@@ -266,9 +266,10 @@ async def meeting_sight(db: AsyncSession, actor: User, club: Organization) -> Si
 
 
 async def get_meeting(
-    db: AsyncSession, club: Organization, meeting_id: uuid.UUID, sight: Sight | None = None
+    db: AsyncSession, club: Organization, meeting_id: uuid.UUID, *, sight: Sight | None
 ) -> ClubMeeting:
-    """404 for a meeting of another club, and for one out of the caller's `sight`."""
+    """404 for a meeting of another club, and for one out of the caller's `sight` (None:
+    every meeting of the club)."""
     stmt = select(ClubMeeting).where(ClubMeeting.id == meeting_id, ClubMeeting.club_id == club.id)
     if sight is not None:
         stmt = stmt.where(sight.where())

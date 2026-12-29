@@ -614,7 +614,7 @@ async def test_a_promotion_never_runs_on_a_ministry_being_taken_away(client, fac
     async with SessionLocal() as db:
         membership = await db.get(ClubMembership, uuid.UUID(ins_a["membership_id"]))
         actor = await db.get(User, uuid.UUID(w["director"]["id"]))
-        await membership_service.lock_membership(db, membership)
+        await membership_service.lock_membership(db, membership, reach=None)  # the raw lock
         await membership_service._set_ministry(db, membership, None, actor=actor)
         await db.flush()
         other = asyncio.create_task(_role(client, club, w["director"], ins_a, "CLUB_DIRECTOR"))

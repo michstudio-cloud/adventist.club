@@ -83,7 +83,7 @@ async def _meeting_to_record(
     club = await membership_service.get_club(db, club_id)
     await attendance_service.recording_scope(db, actor, club)
     sight = await attendance_service.meeting_sight(db, actor, club)
-    return club, await attendance_service.get_meeting(db, club, meeting_id, sight), sight
+    return club, await attendance_service.get_meeting(db, club, meeting_id, sight=sight), sight
 
 
 async def _officer_gate(db: AsyncSession, actor: User, club: Organization, title: str) -> None:
@@ -124,7 +124,7 @@ async def create_officer(
     club = await membership_service.get_club(db, club_id)
     await _officer_gate(db, current_user, club, payload.title)
     membership = await membership_service.get_membership_of_club(
-        db, club, payload.membership_id, await reach_of(db, current_user, club)
+        db, club, payload.membership_id, reach=await reach_of(db, current_user, club)
     )
     officer, member = await officer_service.create(
         db,
@@ -149,7 +149,7 @@ async def _officer_to_change(
     if not await can_manage_members(db, actor, club):
         raise HTTPException(status.HTTP_403_FORBIDDEN, OFFICERS_FORBIDDEN)
     reach = await reach_of(db, actor, club)
-    officer = await officer_service.get_officer(db, club, officer_id, reach)
+    officer = await officer_service.get_officer(db, club, officer_id, reach=reach)
     if (
         officer.title == DIRECTOR_JA
         and not reach.administration
@@ -256,7 +256,7 @@ async def get_meeting(
     status."""
     club = await _club_for_reader(db, current_user, club_id)
     sight = await attendance_service.meeting_sight(db, current_user, club)
-    meeting = await attendance_service.get_meeting(db, club, meeting_id, sight)
+    meeting = await attendance_service.get_meeting(db, club, meeting_id, sight=sight)
     return await attendance_service.meeting_detail(db, current_user, club, meeting)
 
 
@@ -541,5 +541,5 @@ async def get_score(
         raise HTTPException(status.HTTP_403_FORBIDDEN, SCORE_FORBIDDEN)
     reach = await reach_of(db, current_user, club)
     if reach.membership is not None and reach.membership.role == STUDENT:
-        reach = None
-    return await club_score.score(db, club, season or utcnow().date().year, reach)
+        reach = None  # the whole club: its score is every member's to read (D10)
+    return await club_score.score(db, club, season or utcnow().date().year, reach=reach)

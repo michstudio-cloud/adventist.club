@@ -171,7 +171,7 @@ async def create(
             await membership_service.require_ministry_to_direct(db, club, ministry_id)
     # E5: a link may already point at a unit, and only at one of this club's, within reach and
     # of the ministry the person will be in.
-    unit = await units.unit_of_club_or_400(db, club, unit_id, reach)
+    unit = await units.unit_of_club_or_400(db, club, unit_id, reach=reach)
     if unit is not None and not units.takes(unit, ministry_id):
         raise HTTPException(status.HTTP_409_CONFLICT, units.UNIT_MINISTRY_MISMATCH)
     if await live_count(db, club.id, ministry_id) >= MAX_LIVE_PER_CLUB:
