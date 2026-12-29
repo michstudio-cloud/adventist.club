@@ -9,7 +9,7 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
-from app.schemas.ministry import MinistryRef
+from app.schemas.ministry import MINISTRY_SLUG_PATTERN, MinistryRef
 from app.schemas.org import OrgRef
 from app.schemas.unit import UnitRef
 
@@ -110,6 +110,8 @@ class MeetingCreate(BaseModel):
     title: str | None = Field(default=None, max_length=120)
     notes: str | None = Field(default=None, max_length=500)
     programme: list[ProgrammeLine] = Field(default_factory=list, max_length=MAX_PROGRAMME_LINES)
+    # A slug; without one, the meeting is born in the creator's ministry, if they have only one.
+    ministry: str | None = Field(default=None, pattern=MINISTRY_SLUG_PATTERN)
 
     model_config = {"extra": "forbid"}
 
@@ -118,11 +120,12 @@ class MeetingCreate(BaseModel):
 
 class MeetingUpdate(BaseModel):
     """Only what comes changes. A null `title` or `notes` empties it; the programme is emptied
-    with an empty list."""
+    with an empty list. A null `ministry` makes it a meeting of the whole club."""
 
     title: str | None = Field(default=None, max_length=120)
     notes: str | None = Field(default=None, max_length=500)
     programme: list[ProgrammeLine] = Field(default_factory=list, max_length=MAX_PROGRAMME_LINES)
+    ministry: str | None = Field(default=None, pattern=MINISTRY_SLUG_PATTERN)
 
     model_config = {"extra": "forbid"}
 
@@ -146,6 +149,8 @@ class MeetingOut(BaseModel):
     created_at: datetime
     counts: MeetingCounts
     programme: list[ProgrammeLine] = []
+    # null = a meeting of the whole club.
+    ministry: MinistryRef | None = None
 
 
 class MeetingSheetMark(BaseModel):

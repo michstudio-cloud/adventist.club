@@ -12,13 +12,19 @@ previous app, replaces the list and knows no marks. Both write rows through `_wr
 Who records: the director and the secretary for the whole club, a counselor for their own
 unit (`rbac.can_record_attendance`). Nobody records themselves — the log is an approval,
 and nobody approves their own attendance (`rbac.can_approve_activity`).
+
+A meeting belongs to one ministry of the club (`ministry_id`; NULL = the whole club). Its list
+is the ACTIVE members of that ministry (`on_list`), who sees it is `meeting_sight`, and nobody
+writes or removes the row of a person they do not reach, or who is no longer on the list
+(`entry_refusal`).
 """
 import uuid
+from collections.abc import Sequence
 from datetime import date, datetime, timedelta
 from typing import NamedTuple
 
 from fastapi import HTTPException, Request, status
-from sqlalchemy import and_, delete, func, or_, select, update
+from sqlalchemy import ColumnElement, and_, delete, exists, func, or_, select, true, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -35,7 +41,8 @@ from app.models import (
 )
 from app.people import is_minor_user
 from app.rbac import can_manage_members, can_record_attendance, may_handle_minors
-from app.reach import Reach, reach_of
+from app.reach import CLUB_WIDE_ONLY, Reach, born_with, reach_of, require_club_wide
+from app.schemas.ministry import MinistryRef
 from app.schemas.secretaria import (
     AttendanceSummary,
     AttendanceSummaryMember,
@@ -55,6 +62,8 @@ from app.schemas.secretaria import (
     UnitPoints,
 )
 from app.security import COUNSELOR, utcnow
+from app.services import join_rules
+from app.services import ministries as ministry_service
 from app.services import units as unit_service
 from app.services import xp
 from app.services.audit import record_audit
@@ -78,6 +87,7 @@ MEETING_NOT_FOUND = "Reunión no encontrada en este club"
 DUPLICATE_MEETING = "Ya existe una reunión con esa fecha, tipo y título"
 FUTURE_MEETING = "No se pasa lista de una reunión futura"
 MEETING_TOO_FAR = "meeting_too_far"
+MEETING_HAS_ATTENDANCE = "meeting_has_attendance"
 OUTSIDE_UNIT = "Sólo puedes pasar lista de los miembros de tu unidad"
 OWN_ENTRY = "Nadie pasa lista de sí mismo: otra persona del club marca tu asistencia"
 NOT_ACTIVE = "Sólo se pasa lista de miembros activos del club"
@@ -85,6 +95,7 @@ MINOR_WITHOUT_LETTER = "Sin carta de iglesia vigente no se pasa lista de menores
 MEMBERSHIP_NOT_FOUND = "Membresía no encontrada en este club"
 # Why one entry is refused (`entry_refusal`) -> what `record` answers.
 _REFUSALS = {
+    "not_found": (status.HTTP_404_NOT_FOUND, MEMBERSHIP_NOT_FOUND),
     "own_entry": (status.HTTP_403_FORBIDDEN, OWN_ENTRY),
     "not_active": (status.HTTP_400_BAD_REQUEST, NOT_ACTIVE),
     "outside_unit": (status.HTTP_403_FORBIDDEN, OUTSIDE_UNIT),
@@ -106,17 +117,33 @@ def pct(present: int, meetings: int) -> float | None:
 # ----------------------------------------------------------------------------
 # Who may record, and for whom
 # ----------------------------------------------------------------------------
-async def recording_scope(
-    db: AsyncSession, actor: User, club: Organization
-) -> set[uuid.UUID] | None:
-    """None = the whole club; a set = only the members of those units. 403 otherwise."""
-    if await can_record_attendance(db, actor, club):
-        return None
-    led = await unit_service.counselor_unit_ids(db, club.id, actor.id)
-    units = {unit_id for unit_id in led if await can_record_attendance(db, actor, club, unit_id)}
-    if not units:
+class Recording(NamedTuple):
+    """Whose rows somebody writes in a club. Both narrow, one on top of the other."""
+
+    # None = every member; a set = only the members of those units.
+    units: set[uuid.UUID] | None
+    reach: Reach
+
+
+async def _recording(db: AsyncSession, actor: User, club: Organization) -> Recording | None:
+    """None: this person records nothing in the club."""
+    units = None
+    if not await can_record_attendance(db, actor, club):
+        led = await unit_service.counselor_unit_ids(db, club.id, actor.id)
+        units = {
+            unit_id for unit_id in led if await can_record_attendance(db, actor, club, unit_id)
+        }
+        if not units:
+            return None
+    return Recording(units, await reach_of(db, actor, club))
+
+
+async def recording_scope(db: AsyncSession, actor: User, club: Organization) -> Recording:
+    """What `actor` records in the club; 403 when it is nothing."""
+    recording = await _recording(db, actor, club)
+    if recording is None:
         raise HTTPException(status.HTTP_403_FORBIDDEN, FORBIDDEN)
-    return units
+    return recording
 
 
 class Reading(NamedTuple):
@@ -151,16 +178,27 @@ def narrowed(stmt, reading: Reading):
     return stmt.where(reading.reach.where(ClubMembership.ministry_id))
 
 
+def on_list(meeting: ClubMeeting, membership: ClubMembership) -> bool:
+    """Is this member of the club on the list of the meeting, as far as ministries go?"""
+    return meeting.ministry_id is None or meeting.ministry_id == membership.ministry_id
+
+
 def entry_refusal(
-    actor: User, scope: set[uuid.UUID] | None, membership: ClubMembership, member: User
+    actor: User,
+    recording: Recording,
+    membership: ClubMembership,
+    member: User,
+    meeting: ClubMeeting,
 ) -> str | None:
-    """Why `actor`, recording within `scope` (`recording_scope`), may not write the entry of
-    this member: the code the web app reads, or None when they may."""
+    """Why `actor`, recording within `recording` (`recording_scope`), may not write the entry of
+    this member in this meeting: the code the web app reads, or None when they may."""
+    if not on_list(meeting, membership) or not recording.reach.covers(membership.ministry_id):
+        return "not_found"
     if member.id == actor.id:
         return "own_entry"
     if membership.status != "ACTIVE":
         return "not_active"
-    if scope is not None and membership.unit_id not in scope:
+    if recording.units is not None and membership.unit_id not in recording.units:
         return "outside_unit"
     if is_minor_user(member) and not may_handle_minors(actor):
         return "minor_without_letter"
@@ -176,8 +214,58 @@ def is_future(meeting: ClubMeeting) -> bool:
     return meeting.held_on > _today() + timedelta(days=1)
 
 
-async def get_meeting(db: AsyncSession, club: Organization, meeting_id: uuid.UUID) -> ClubMeeting:
+class Sight(NamedTuple):
+    """Which meetings of a club somebody sees."""
+
+    everything: bool
+    # Those of these ministries, and with `club_wide` those of the whole club.
+    ministries: frozenset[uuid.UUID]
+    club_wide: bool
+
+    def where(self) -> ColumnElement[bool]:
+        """The WHERE clause over `ClubMeeting`."""
+        if self.everything:
+            return true()
+        seen = ClubMeeting.ministry_id.in_(self.ministries)
+        return or_(seen, ClubMeeting.ministry_id.is_(None)) if self.club_wide else seen
+
+
+def _unit_bound(actor: User, recording: Recording | None) -> bool:
+    """A counselor, or whoever records only the units they lead."""
+    return actor.role == COUNSELOR or (recording is not None and recording.units is not None)
+
+
+async def _led_ministries(
+    db: AsyncSession, actor: User, club: Organization
+) -> frozenset[uuid.UUID]:
+    """The ministries of the units this person leads; units without one add nothing."""
+    led = await unit_service.counselor_unit_ids(db, club.id, actor.id)
+    stmt = select(ClubUnit.ministry_id).where(
+        ClubUnit.id.in_(led), ClubUnit.ministry_id.is_not(None)
+    )
+    return frozenset((await db.execute(stmt)).scalars())
+
+
+async def meeting_sight(db: AsyncSession, actor: User, club: Organization) -> Sight:
+    """Whoever is bound to their units sees the meetings of those units' ministries and of the
+    whole club, whatever their own ministry; anybody else, those of their reach. It never
+    refuses: who may read the club at all is asked before."""
+    recording = await _recording(db, actor, club)
+    if _unit_bound(actor, recording):
+        return Sight(False, await _led_ministries(db, actor, club), club_wide=True)
+    reach = recording.reach if recording is not None else await reach_of(db, actor, club)
+    if reach.club_wide:
+        return Sight(True, frozenset(), club_wide=True)
+    return Sight(False, frozenset({reach.ministry_id}), club_wide=False)
+
+
+async def get_meeting(
+    db: AsyncSession, club: Organization, meeting_id: uuid.UUID, sight: Sight | None = None
+) -> ClubMeeting:
+    """404 for a meeting of another club, and for one out of the caller's `sight`."""
     stmt = select(ClubMeeting).where(ClubMeeting.id == meeting_id, ClubMeeting.club_id == club.id)
+    if sight is not None:
+        stmt = stmt.where(sight.where())
     meeting = (await db.execute(stmt)).scalar_one_or_none()
     if meeting is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, MEETING_NOT_FOUND)
@@ -200,7 +288,9 @@ async def counts_by_meeting(
     return out
 
 
-def as_out(meeting: ClubMeeting, counts: MeetingCounts) -> MeetingOut:
+def as_out(
+    meeting: ClubMeeting, counts: MeetingCounts, ministry: MinistryRef | None = None
+) -> MeetingOut:
     return MeetingOut(
         id=str(meeting.id),
         club_id=str(meeting.club_id),
@@ -211,20 +301,33 @@ def as_out(meeting: ClubMeeting, counts: MeetingCounts) -> MeetingOut:
         created_at=meeting.created_at,
         counts=counts,
         programme=meeting.programme,
+        ministry=ministry,
     )
+
+
+async def cards(db: AsyncSession, meetings: Sequence[ClubMeeting]) -> list[MeetingOut]:
+    """The meetings with their counts and their ministry, in two queries whatever the number."""
+    counts = await counts_by_meeting(db, [meeting.id for meeting in meetings])
+    refs = await ministry_service.refs_by_id(db, [meeting.ministry_id for meeting in meetings])
+    return [
+        as_out(meeting, counts[meeting.id], refs.get(meeting.ministry_id)) for meeting in meetings
+    ]
 
 
 async def _title_taken(
     db: AsyncSession,
     club_id: uuid.UUID,
+    ministry_id: uuid.UUID | None,
     held_on: date,
     kind: str,
     title: str | None,
     but: uuid.UUID | None = None,
 ) -> bool:
-    """Whether another meeting of the club has that day, kind and title (in any case)."""
+    """Whether another meeting of that ministry of the club (None: of the whole club) has that
+    day, kind and title (in any case)."""
     stmt = select(ClubMeeting.id).where(
         ClubMeeting.club_id == club_id,
+        ClubMeeting.ministry_id.is_not_distinct_from(ministry_id),
         ClubMeeting.held_on == held_on,
         ClubMeeting.kind == kind,
         func.lower(func.coalesce(ClubMeeting.title, "")) == (title or "").lower(),
@@ -243,6 +346,24 @@ async def _flush_meeting(db: AsyncSession) -> None:
         raise HTTPException(status.HTTP_409_CONFLICT, DUPLICATE_MEETING)
 
 
+async def _birth_ministry(
+    db: AsyncSession, actor: User, club: Organization, recording: Recording, slug: str | None
+) -> MinistryRef | None:
+    """The ministry a new meeting is born in. For whoever is bound to their units, it is the one
+    of those units, and they name it only when there are several."""
+    if not _unit_bound(actor, recording):
+        return await born_with(db, recording.reach, club, slug)
+    led = (await ministry_service.refs_by_id(db, await _led_ministries(db, actor, club))).values()
+    if slug is not None:
+        named = next((ref for ref in led if ref.slug == slug), None)
+        if named is None:
+            raise HTTPException(status.HTTP_403_FORBIDDEN, CLUB_WIDE_ONLY)
+        return named
+    if len(led) > 1:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, join_rules.MINISTRY_REQUIRED)
+    return next(iter(led), None)
+
+
 async def create_meeting(
     db: AsyncSession,
     *,
@@ -253,16 +374,21 @@ async def create_meeting(
     title: str | None,
     notes: str | None,
     programme: list[dict],
+    ministry: str | None = None,
     request: Request | None = None,
 ) -> ClubMeeting:
-    await recording_scope(db, actor, club)
+    """`ministry`: the slug the request names, if any (`_birth_ministry`)."""
+    recording = await recording_scope(db, actor, club)
     if held_on > _today() + timedelta(days=MAX_DAYS_AHEAD):
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, MEETING_TOO_FAR)
-    if await _title_taken(db, club.id, held_on, kind, title):
+    born = await _birth_ministry(db, actor, club, recording, ministry)
+    ministry_id = uuid.UUID(born.id) if born is not None else None
+    if await _title_taken(db, club.id, ministry_id, held_on, kind, title):
         raise HTTPException(status.HTTP_409_CONFLICT, DUPLICATE_MEETING)
     meeting = ClubMeeting(
         id=uuid.uuid4(),
         club_id=club.id,
+        ministry_id=ministry_id,
         held_on=held_on,
         kind=kind,
         title=title,
@@ -280,11 +406,27 @@ async def create_meeting(
         actor=actor,
         details=f"{kind} {held_on.isoformat()} of club {club.id}",
         metadata={"club_id": str(club.id), "held_on": held_on.isoformat(), "kind": kind,
-                  "title": title},
+                  "title": title, "ministry": born.slug if born is not None else None},
         request=request,
     )
     await _flush_meeting(db)
     return meeting
+
+
+async def _ministry_for_change(
+    db: AsyncSession, club: Organization, meeting: ClubMeeting, slug: str | None
+) -> uuid.UUID | None:
+    """The ministry the meeting may take: one of the club (None: the whole club), and another
+    than its own only while nobody has a row on its list."""
+    ref = await join_rules.club_ministry(db, club, slug) if slug is not None else None
+    ministry_id = uuid.UUID(ref.id) if ref is not None else None
+    # Whoever is saving its list finishes first, and whoever comes next reads the new ministry.
+    await _lock(db, meeting)
+    if ministry_id != meeting.ministry_id:
+        has_rows = select(exists().where(ClubAttendance.meeting_id == meeting.id))
+        if (await db.execute(has_rows)).scalar_one():
+            raise HTTPException(status.HTTP_409_CONFLICT, MEETING_HAS_ATTENDANCE)
+    return ministry_id
 
 
 async def update_meeting(
@@ -296,15 +438,27 @@ async def update_meeting(
     changes: dict,
     request: Request | None = None,
 ) -> ClubMeeting:
-    """`title`, `notes` and `programme`, whatever the date of the meeting. For whoever records
-    the whole club (director and secretary), not a counselor."""
-    if await recording_scope(db, actor, club) is not None:
+    """`title`, `notes` and `programme`, whatever the date of the meeting, for whoever records
+    more than units (director and secretary), not a counselor. And `ministry` (a slug or None),
+    for those of them who reach the whole club."""
+    recording = await recording_scope(db, actor, club)
+    if "ministry" in changes:
+        if _unit_bound(actor, recording):
+            raise HTTPException(status.HTTP_403_FORBIDDEN, CLUB_WIDE_ONLY)
+        await require_club_wide(db, actor, club)
+    if recording.units is not None:
         raise HTTPException(status.HTTP_403_FORBIDDEN, FORBIDDEN)
-    if "title" in changes and await _title_taken(
-        db, club.id, meeting.held_on, meeting.kind, changes["title"], but=meeting.id
+    values = dict(changes)
+    if "ministry" in values:
+        values["ministry_id"] = await _ministry_for_change(
+            db, club, meeting, values.pop("ministry")
+        )
+    if ("title" in values or "ministry_id" in values) and await _title_taken(
+        db, club.id, values.get("ministry_id", meeting.ministry_id), meeting.held_on,
+        meeting.kind, values.get("title", meeting.title), but=meeting.id,
     ):
         raise HTTPException(status.HTTP_409_CONFLICT, DUPLICATE_MEETING)
-    for field, value in changes.items():
+    for field, value in values.items():
         setattr(meeting, field, value)
     record_audit(
         db,
@@ -321,9 +475,13 @@ async def update_meeting(
 
 
 async def list_meetings(
-    db: AsyncSession, club: Organization, starts_on: date | None, ends_on: date | None
+    db: AsyncSession,
+    club: Organization,
+    starts_on: date | None,
+    ends_on: date | None,
+    sight: Sight,
 ) -> list[MeetingOut]:
-    stmt = select(ClubMeeting).where(ClubMeeting.club_id == club.id)
+    stmt = select(ClubMeeting).where(ClubMeeting.club_id == club.id, sight.where())
     if starts_on is not None:
         stmt = stmt.where(ClubMeeting.held_on >= starts_on)
     if ends_on is not None:
@@ -331,8 +489,7 @@ async def list_meetings(
     meetings = (
         await db.execute(stmt.order_by(ClubMeeting.held_on.desc(), ClubMeeting.created_at.desc()))
     ).scalars().all()
-    counts = await counts_by_meeting(db, [meeting.id for meeting in meetings])
-    return [as_out(meeting, counts[meeting.id]) for meeting in meetings]
+    return await cards(db, meetings)
 
 
 async def active_members(
@@ -365,16 +522,25 @@ async def sheet_of(
 
 
 async def _unit_points(
-    db: AsyncSession, meeting: ClubMeeting, unit_rows: dict[uuid.UUID, ClubUnit]
+    db: AsyncSession, meeting: ClubMeeting, unit_rows: dict[uuid.UUID, ClubUnit], reach: Reach
 ) -> list[UnitPoints]:
-    """Over every row of the meeting, whoever reads, by the unit of the day."""
+    """Over every row of the units within `reach`, by the unit of the day. A row without a unit
+    is of its person's ministry."""
     attended = func.count().filter(ClubAttendance.status.in_(ATTENDED))
     stmt = (
         select(
             ClubAttendance.unit_id,
             xp.XP_ATTENDANCE * attended + func.sum(ClubAttendance.points),
         )
-        .where(ClubAttendance.meeting_id == meeting.id)
+        .join(ClubMembership, ClubMembership.id == ClubAttendance.membership_id)
+        .outerjoin(ClubUnit, ClubUnit.id == ClubAttendance.unit_id)
+        .where(
+            ClubAttendance.meeting_id == meeting.id,
+            or_(
+                reach.where(ClubUnit.ministry_id),
+                and_(ClubAttendance.unit_id.is_(None), reach.where(ClubMembership.ministry_id)),
+            ),
+        )
         .group_by(ClubAttendance.unit_id)
     )
     totals = [
@@ -392,20 +558,15 @@ async def _unit_points(
 async def meeting_detail(
     db: AsyncSession, actor: User, club: Organization, meeting: ClubMeeting
 ) -> MeetingDetail:
-    """Every ACTIVE member the caller may read, with their row on this meeting's sheet. Whoever
-    manages members also reads the rows of those who are no longer active."""
+    """Every ACTIVE member on the meeting's list whom the caller may read, with their row on its
+    sheet. Whoever manages members also reads the rows of those who are no longer active. The
+    counts are those of the whole meeting."""
     from app.services import meeting_plans  # it imports this module
 
     reading = await reading_scope(db, actor, club)
     manages = await can_manage_members(db, actor, club)
     # Reading is wider than recording: someone who records nothing here edits no row.
-    records, scope = True, None
-    try:
-        scope = await recording_scope(db, actor, club)
-    except HTTPException as error:
-        if error.status_code != status.HTTP_403_FORBIDDEN:
-            raise
-        records = False
+    recording = await _recording(db, actor, club)
 
     # Columns, not the ORM row: a save in this same session must be seen.
     recorder = aliased(User)
@@ -435,15 +596,14 @@ async def meeting_detail(
         .where(ClubMembership.club_id == club.id, listed)
         .order_by(User.name, User.id)
     )
-    if reading.units is not None:
-        stmt = stmt.where(ClubMembership.unit_id.in_(reading.units))
     rows = [
-        row for row in (await db.execute(stmt)).all()
-        if not (reading.hide_minors and is_minor_user(row.User))
+        row for row in (await db.execute(narrowed(stmt, reading))).all()
+        if on_list(meeting, row.ClubMembership)
+        and not (reading.hide_minors and is_minor_user(row.User))
     ]
 
     unit_rows = await unit_service.units_by_id(db, club.id)
-    counts = (await counts_by_meeting(db, [meeting.id]))[meeting.id]
+    (card,) = await cards(db, [meeting])
     sheet, frozen = await sheet_of(db, club, meeting)
     attendees = []
     for row in rows:
@@ -461,19 +621,22 @@ async def meeting_detail(
                 points=row.points or 0,
                 recorded_by_name=row.recorded_by_name,
                 recorded_at=row.recorded_at,
-                editable=records and entry_refusal(actor, scope, membership, member) is None,
+                editable=(
+                    recording is not None
+                    and entry_refusal(actor, recording, membership, member, meeting) is None
+                ),
             )
         )
     return MeetingDetail(
-        **as_out(meeting, counts).model_dump(),
+        **card.model_dump(),
         attendees=attendees,
         sheet=MeetingSheet(**sheet, attendance_points=xp.XP_ATTENDANCE, frozen=frozen),
         unit_points=(
-            await _unit_points(db, meeting, unit_rows) if sheet["points_enabled"] else []
+            await _unit_points(db, meeting, unit_rows, reading.reach)
+            if sheet["points_enabled"]
+            else []
         ),
-        plans=await meeting_plans.plans_of(
-            db, club, meeting, units=reading.units, hide_minors=reading.hide_minors
-        ),
+        plans=await meeting_plans.plans_of(db, club, meeting, reading),
     )
 
 
@@ -499,13 +662,14 @@ async def record(
     entries: dict[uuid.UUID, str],
     request: Request | None = None,
 ) -> None:
-    """REPLACE the list of `meeting` within what `actor` may record (the whole club, or
-    their units; never their own entry) and keep `activity_logs` in step. Idempotent.
+    """REPLACE the list of `meeting` within what `actor` may record (everybody on it whom they
+    reach, or of their units; never their own entry) and keep `activity_logs` in step.
+    Idempotent.
 
     This is the save of the previous app: it sets no marks and freezes no sheet. On a meeting
     whose sheet is already frozen, the rows it writes are scored as `save_sheet` would, with
     the marks they had."""
-    scope = await recording_scope(db, actor, club)
+    recording = await recording_scope(db, actor, club)
     if is_future(meeting):
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, FUTURE_MEETING)
     await _lock(db, meeting)
@@ -527,22 +691,24 @@ async def record(
         ).all()
     }
     for membership_id, (membership, member) in requested.items():
-        refusal = entry_refusal(actor, scope, membership, member)
+        refusal = entry_refusal(actor, recording, membership, member, meeting)
         if refusal is None:
             continue
         # The previous app sends back every row the detail showed it, also of someone who has
-        # left the club. The same status asks for nothing, and that row is not written below.
-        if refusal == "not_active" and membership_id in existing:
+        # left the club, or the ministry, since. The same status asks for nothing, and that row
+        # is not written below.
+        if refusal in ("not_active", "not_found") and membership_id in existing:
             if existing[membership_id][0].status == entries[membership_id]:
                 continue
         raise HTTPException(*_REFUSALS[refusal])
     # Not in the payload although the caller could have sent it: off the list. A row they
-    # could not send (someone who left the club, a minor hidden from them) stays.
+    # could not send (someone who left the club, somebody of another ministry or who moved to
+    # it, a member of another unit, a minor hidden from them) stays.
     removed = [
         _Change(membership, entry.status, None, entry.marks, [])
         for membership_id, (entry, membership, member) in existing.items()
         if membership_id not in entries
-        and entry_refusal(actor, scope, membership, member) is None
+        and entry_refusal(actor, recording, membership, member, meeting) is None
     ]
 
     rows = []
@@ -578,7 +744,7 @@ async def save_sheet(
     conflict (someone else changed that row) or rejected (with its reason). The first save
     freezes the club's settings into the meeting; one without entries saves nothing, so it
     does not. Idempotent."""
-    scope = await recording_scope(db, actor, club)
+    recording = await recording_scope(db, actor, club)
     if is_future(meeting):
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, FUTURE_MEETING)
     if not entries:
@@ -619,7 +785,7 @@ async def save_sheet(
             rejected.append(SheetRejected(membership_id=membership_id, reason="not_found"))
             continue
         membership, member = members[entry.membership_id]
-        refusal = entry_refusal(actor, scope, membership, member)
+        refusal = entry_refusal(actor, recording, membership, member, meeting)
         if refusal is not None:
             rejected.append(SheetRejected(membership_id=membership_id, reason=refusal))
             continue
@@ -659,9 +825,10 @@ async def save_sheet(
 
 
 async def _lock(db: AsyncSession, meeting: ClubMeeting) -> None:
-    """Serializes the saves of one meeting: the second one reads the rows of the first, and
-    its frozen sheet (`meeting` may have been loaded before it)."""
-    await db.refresh(meeting, attribute_names=["sheet"], with_for_update=True)
+    """Serializes the saves of one meeting, and the change of its ministry: the second one reads
+    the rows of the first, its frozen sheet and whose list it is (`meeting` may have been loaded
+    before it)."""
+    await db.refresh(meeting, attribute_names=["sheet", "ministry_id"], with_for_update=True)
 
 
 async def _members(
@@ -980,11 +1147,14 @@ async def summary(
     starts_on: date | None,
     ends_on: date | None,
 ) -> AttendanceSummary:
+    """`meetings` counts those the caller sees; the figures of each person, every meeting of the
+    club they were on the list of."""
     ends_on = ends_on or _today()
     starts_on = starts_on or ends_on - timedelta(days=SUMMARY_DEFAULT_DAYS)
     if starts_on > ends_on:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "invalid_range")
     reading = await reading_scope(db, actor, club)
+    sight = await meeting_sight(db, actor, club)
     members = await active_members(db, club, reading)
     counted = await tallies(db, club.id, starts_on, ends_on, [m.id for m, _ in members])
     meetings = (
@@ -993,6 +1163,7 @@ async def summary(
                 ClubMeeting.club_id == club.id,
                 ClubMeeting.held_on >= starts_on,
                 ClubMeeting.held_on <= ends_on,
+                sight.where(),
             )
         )
     ).scalar_one()
