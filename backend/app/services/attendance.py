@@ -470,6 +470,12 @@ async def update_meeting(
         meeting.kind, values.get("title", meeting.title), but=meeting.id,
     ):
         raise HTTPException(status.HTTP_409_CONFLICT, DUPLICATE_MEETING)
+    moved = {}
+    if "ministry_id" in values:
+        # It decides who sees the meeting, so the trail says from which to which.
+        ends = {"ministry_from": meeting.ministry_id, "ministry_to": values["ministry_id"]}
+        refs = await ministry_service.refs_by_id(db, ends.values())
+        moved = {key: refs[id_].slug if id_ else None for key, id_ in ends.items()}
     for field, value in values.items():
         setattr(meeting, field, value)
     record_audit(
@@ -479,7 +485,7 @@ async def update_meeting(
         entity_id=meeting.id,
         actor=actor,
         metadata={"club_id": str(club.id), "held_on": meeting.held_on.isoformat(),
-                  "fields": sorted(changes), "title": meeting.title},
+                  "fields": sorted(changes), "title": meeting.title, **moved},
         request=request,
     )
     await _flush_meeting(db)

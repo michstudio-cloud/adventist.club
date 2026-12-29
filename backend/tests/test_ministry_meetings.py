@@ -162,7 +162,13 @@ async def test_a_meeting_is_born_in_the_creators_ministry(client, factory):
             await _create(client, w, actor, title="Ajena", ministry="pathfinders"),
             403, CLUB_WIDE_ONLY,
         )
-    assert _slug(_ok(await _create(client, w, "director", title="Del club"), 201)) is None
+    plain = _ok(await _create(client, w, "director", title="Del club"), 201)
+    assert _slug(plain) is None
+    row = await fetch_one(
+        "SELECT metadata_json FROM audit_log WHERE action = 'MEETING_CREATE' AND entity_id = :id",
+        id=plain["id"],
+    )
+    assert row["metadata_json"]["ministry"] is None
     _refused(
         await _create(client, w, "director", title="De nadie", ministry="unknown-one"),
         422, "ministry_not_in_club",
@@ -416,12 +422,17 @@ async def test_the_ministry_of_a_meeting_changes_only_while_empty(client, factor
     assert _slug(_ok(await patch("director", meeting, ministry="pathfinders"))) == "pathfinders"
     assert _slug(_ok(await patch("director", meeting, ministry=None))) is None
     assert _slug(_ok(await patch("director", meeting, ministry="adventurers"))) == "adventurers"
-    audit = await fetch_one(
-        "SELECT metadata_json FROM audit_log WHERE entity_id = :id AND action = 'MEETING_UPDATE'"
-        " ORDER BY created_at DESC LIMIT 1",
+    audit = await fetch_all(
+        "SELECT metadata_json AS m FROM audit_log WHERE entity_id = :id"
+        " AND action = 'MEETING_UPDATE' ORDER BY created_at",
         id=meeting,
     )
-    assert audit["metadata_json"]["fields"] == ["ministry"]
+    assert [(row["m"]["fields"], row["m"]["ministry_from"], row["m"]["ministry_to"])
+            for row in audit] == [
+        (["ministry"], None, "pathfinders"),
+        (["ministry"], "pathfinders", None),
+        (["ministry"], None, "adventurers"),
+    ]
     _refused(await patch("director", meeting, ministry="unknown-one"), 422, "ministry_not_in_club")
 
     # The other two of the day have the same kind and no title.

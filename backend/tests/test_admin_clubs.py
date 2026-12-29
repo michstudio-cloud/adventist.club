@@ -19,6 +19,8 @@ from sqlalchemy import text
 
 from app.db import SessionLocal
 from tests.conftest import fetch_all, fetch_one, module_factory, requires_db
+from tests.join_helpers import club_with, execute
+from tests.reach_helpers import TWO, staff
 
 pytestmark = requires_db
 factory = module_factory("adminclubs")
@@ -587,3 +589,45 @@ async def test_an_admin_club_is_renamed_and_placed_later(client, factory, world)
     assert (await _node(club_id))["parent"] == placed.json()["church"]["id"]
     unplaced = await client.get(f"{ORG}/unplaced-clubs", headers=world["assoc_admin"]["headers"])
     assert club_id not in [item["id"] for item in unplaced.json()]
+
+
+async def test_the_list_names_the_direction_of_the_club(client, factory, world):
+    """The older direction of one ministry is not «the director» of a club of two; in a club of
+    one ministry every direction is of the whole club."""
+    clubs = {}
+    for label, slugs in (("dos", TWO), ("uno", ["pathfinders"])):
+        club = clubs[label] = await club_with(
+            factory, f"direccion-{label}", slugs, world["association"]
+        )
+        older = await staff(
+            factory, f"direccion-{label}-ministerio", club, "CLUB_DIRECTOR", "pathfinders"
+        )
+        await execute(
+            "UPDATE users SET created_at = now() - interval '1 year' WHERE id = :id",
+            id=uuid.UUID(older["id"]),
+        )
+        await execute(
+            "UPDATE club_memberships SET started_at = now() - interval '1 year' WHERE id = :id",
+            id=uuid.UUID(older["membership_id"]),
+        )
+        club["older"] = older
+
+    async def listed(label: str) -> str | None:
+        response = await client.get(
+            ADMIN_CLUBS,
+            params={"q": factory.name(f"direccion-{label}")},
+            headers=world["assoc_admin"]["headers"],
+        )
+        assert response.status_code == 200, response.text
+        [row] = [row for row in response.json() if row["id"] == clubs[label]["id"]]
+        return row["director"]["id"] if row["director"] else None
+
+    assert await listed("dos") == clubs["dos"]["director"]["id"]
+    assert await listed("uno") == clubs["uno"]["older"]["id"]
+
+    # Never a suspended account: here there is no other of the whole club.
+    await execute(
+        "UPDATE users SET status = 'SUSPENDED' WHERE id = :id",
+        id=uuid.UUID(clubs["dos"]["director"]["id"]),
+    )
+    assert await listed("dos") is None

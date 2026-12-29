@@ -84,6 +84,24 @@ async def _accept(client, person, token):
     )
 
 
+async def _ja_by_the_club(client, factory, label: str, club: dict) -> dict:
+    """A JA direction that the club's own director invited: `staff`'s shape."""
+    person = await verified(factory, label)
+    invited = await _call(
+        client, club, club["director"], "POST", "/invitations",
+        {"role": "CLUB_DIRECTOR", "post": "DIRECTOR_JA", "email": person["email"]},
+    )
+    assert invited.status_code == 201, invited.text
+    accepted = await client.post(
+        "/api/v1/memberships/invitations/accept",
+        json={"token": invited.json()["token"]},
+        headers=person["headers"],
+    )
+    assert accepted.status_code == 200, accepted.text
+    [membership_id] = await _active_of(person)
+    return {**person, "membership_id": membership_id}
+
+
 async def _membership(membership_id: str) -> dict:
     row = await fetch_one(
         "SELECT c.role, c.status, c.unit_id::text AS unit, m.slug AS ministry"
@@ -368,6 +386,147 @@ async def test_a_ministry_direction_that_stops_being_one(client, factory, mails)
     await _ask(client, other, second)
 
 
+async def _released(club: dict, person: dict, org: str | None) -> None:
+    """Nothing of having directed `club` is left on the account, now a STUDENT of `org`."""
+    assert await _account(person) == {
+        "role": "STUDENT", "org": org, "club_approval": None, "reason": None, "approved_at": None
+    }
+    assert (await _grace(person))[1] is None
+    assert len(await _direction_audits("CLUB_DIRECTOR_RELEASE", club, person)) == 1
+
+
+async def test_a_ja_direction_named_by_the_club_that_leaves_can_join_again(client, factory, mails):
+    w, club, _, admin = await _full(factory, "jaleaves")
+    other = await club_with(factory, "jaleaves-elsewhere", TWO)
+
+    leaver = await _ja_by_the_club(client, factory, "jaleaves-one", club)
+    assert (await _grace(leaver))[:2] == ("APPROVED", "club")
+    _ok(await _leave(client, leaver))
+    await _released(club, leaver, None)
+    await _ask(client, other, leaver, ministry="pathfinders")
+
+    # The club cannot take the direction from her; the administration can.
+    lowered = await _ja_by_the_club(client, factory, "jaleaves-two", club)
+    _refused(await _role(client, club, w["director"], lowered, "STUDENT"), 403, CANNOT_ACT)
+    _refused(await _remove(client, club, w["director"], lowered), 403, CANNOT_REMOVE)
+    _ok(await _patch_user(client, admin, lowered, role="STUDENT"))
+    await _released(club, lowered, club["id"])
+    await _ask(client, other, lowered, ministry="pathfinders", confirm_transfer=True)
+
+
+async def test_a_direction_the_club_named_that_is_moved_and_lowered_is_released(
+    client, factory, mails
+):
+    w, club, _, _ = await _full(factory, "movedlow")
+    ja = await _ja_by_the_club(client, factory, "movedlow-invited", club)
+    _ok(await _role(client, club, w["director"], w["ins_a"], "CLUB_DIRECTOR"))
+    master = await factory.user("movedlow-master", "MASTER_GC")
+    other = await club_with(factory, "movedlow-elsewhere", TWO)
+    for person in (ja, w["ins_a"]):
+        _ok(await _patch_user(client, master, person, role="STUDENT", organization_id=other["id"]))
+        assert (await _membership(person["membership_id"]))["status"] == "ENDED"
+        await _released(club, person, other["id"])
+
+
+async def test_whoever_leaves_while_being_named_a_direction_is_released(client, factory):
+    w = await world(factory, "named")
+    club, ins_a = w["club"], w["ins_a"]
+    async with SessionLocal() as db:
+        membership = await db.get(ClubMembership, uuid.UUID(ins_a["membership_id"]))
+        await membership_service.lock_membership(db, membership, reach=None)  # the raw lock
+        [own] = (
+            await membership_service.ministry_service.refs_by_id(db, [membership.ministry_id])
+        ).values()
+        await membership_service.change_in_place(
+            db,
+            membership,
+            member=await db.get(User, uuid.UUID(ins_a["id"])),
+            role="CLUB_DIRECTOR",
+            ministry=own,
+            actor=await db.get(User, uuid.UUID(w["director"]["id"])),
+            via=membership_service.VIA_ROSTER,
+        )
+        other = asyncio.create_task(_leave(client, ins_a))
+        try:
+            await asyncio.sleep(0.5)
+            assert not other.done()
+        finally:
+            await db.commit()
+    _ok(await asyncio.wait_for(other, 10))
+    await _released(club, ins_a, None)
+
+
+async def test_a_club_direction_the_administration_named_ends_as_before(client, factory):
+    _, club, ja, admin = await _full(factory, "asadmin")
+    lowered = await staff(factory, "asadmin-lowered", club, "CLUB_DIRECTOR")
+    for person in (ja, lowered):
+        await execute(
+            "UPDATE users SET club_approval = 'APPROVED', club_approval_at = now() WHERE id = :id",
+            id=uuid.UUID(person["id"]),
+        )
+    _ok(await _leave(client, ja))
+    _ok(await _patch_user(client, admin, lowered, role="STUDENT"))
+    for person, role, org in ((ja, "CLUB_DIRECTOR", None), (lowered, "STUDENT", club["id"])):
+        account = await _account(person)
+        assert (account["role"], account["org"]) == (role, org)
+        assert account["club_approval"] == "APPROVED" and account["approved_at"] is not None
+        assert await _direction_audits("CLUB_DIRECTOR_RELEASE", club, person) == []
+
+
+async def test_the_ja_cargo_ends_with_the_ja_direction(client, factory, mails):
+    w, club, _, admin = await _full(factory, "jacargo")
+    other = await club_with(factory, "jacargo-elsewhere", TWO)
+    master = await factory.user("jacargo-master", "MASTER_GC")
+    # Somebody else's stays open all along.
+    stays = await _ja_by_the_club(client, factory, "jacargo-stays", club)
+    lowered, moved, gone, transferred = [
+        await _ja_by_the_club(client, factory, f"jacargo-{key}", club)
+        for key in ("lowered", "moved", "gone", "transferred")
+    ]
+
+    async def on_the_page() -> set[str]:
+        page = _ok(await _call(client, club, w["director"], "GET", "/profile"))
+        return {row["name"] for row in page["officers"] if row["title"] == "DIRECTOR_JA"}
+
+    async def on_the_roster(person: dict) -> list[str] | None:
+        rows = _ok(await _call(client, club, w["director"], "GET", "/members"))
+        titles = {row["membership_id"]: row["officer_titles"] for row in rows}
+        return titles.get(person["membership_id"])
+
+    names = {
+        key: factory.name(f"jacargo-{key}")
+        for key in ("stays", "lowered", "moved", "gone", "transferred")
+    }
+    assert await on_the_page() == set(names.values())
+
+    for key, person, change, on_roster in (
+        ("lowered", lowered, _patch_user(client, admin, lowered, role="STUDENT"), []),
+        ("moved", moved, _move(client, club, admin, moved, "pathfinders"), []),
+        ("gone", gone, _leave(client, gone), None),
+        (
+            "transferred",
+            transferred,
+            _patch_user(
+                client, master, transferred, role="STUDENT", organization_id=other["id"]
+            ),
+            None,
+        ),
+    ):
+        assert await on_the_roster(person) == ["DIRECTOR_JA"]
+        _ok(await change)
+        del names[key]
+        assert await on_the_page() == set(names.values()), key
+        assert await on_the_roster(person) == on_roster, key
+        cargo = await fetch_one(
+            "SELECT id::text AS id, until FROM club_officers WHERE membership_id = :m",
+            m=uuid.UUID(person["membership_id"]),
+        )
+        assert cargo["until"] is not None
+        [closed] = await _audits("OFFICER_CLOSE", cargo["id"])
+        assert closed["title"] == "DIRECTOR_JA"
+    assert await on_the_roster(stays) == ["DIRECTOR_JA"]
+
+
 async def test_a_direction_without_ministry_is_not_touched_from_the_club(client, factory):
     w, club, ja, admin = await _full(factory, "untouched")
     director = w["director"]
@@ -384,7 +543,7 @@ async def test_a_direction_without_ministry_is_not_touched_from_the_club(client,
 # ----------------------------------------------------------------------------
 # There is always somebody with the whole club in view
 # ----------------------------------------------------------------------------
-async def test_the_last_club_direction_stays(client, factory):
+async def test_the_last_club_direction_stays(client, factory, mails):
     association = await factory.org("last-assoc", "association")
     w = await world(factory, "last", association)
     club, director, dir_a = w["club"], w["director"], w["dir_a"]
@@ -402,9 +561,27 @@ async def test_the_last_club_direction_stays(client, factory):
     account = await _account(dir_a)
     assert (account["role"], account["org"], account["club_approval"]) == ("STUDENT", None, None)
 
-    ja = await staff(factory, "last-ja", club, "CLUB_DIRECTOR")
+    # Nor does a JA direction the club itself invited, and nothing holds her.
+    ja = await _ja_by_the_club(client, factory, "last-ja", club)
+    _refused(await _leave(client, director), 409, ONLY_DIRECTOR)
+    _refused(await _move(client, club, admin, director, "pathfinders"), 409, ONLY_DIRECTOR)
+    _ok(await _leave(client, ja))
+
+    # One the administration named does.
+    second = await staff(factory, "last-second", club, "CLUB_DIRECTOR")
     _ok(await _leave(client, director))
-    _refused(await _leave(client, ja), 409, ONLY_DIRECTOR)
+    _refused(await _leave(client, second), 409, ONLY_DIRECTOR)
+
+
+async def test_the_only_director_of_a_one_ministry_club_stays_beside_a_ja(client, factory, mails):
+    association = await factory.org("lone-assoc", "association")
+    club = await _club_in(factory, "lone", association, ["pathfinders"])
+    ja = await _ja_by_the_club(client, factory, "lone-ja", club)
+    _refused(await _leave(client, club["director"]), 409, ONLY_DIRECTOR)
+    _ok(await _leave(client, ja))
+    # Its other doors are not guarded, as before.
+    other = await _club_in(factory, "lone-other", association, TWO)
+    _ok(await _move_by_invitation(client, club["director"], other))
 
 
 @pytest.mark.parametrize("second", ["leaves", "is given a ministry"])
@@ -491,9 +668,10 @@ async def test_the_last_club_direction_does_not_leave_by_another_door(client, fa
         await _club_in(factory, f"doors-{door}", association, TWO)
         for door in ("accept", "approve", "open")
     ]
-    # The direction of a ministry does not count.
+    # Neither the direction of a ministry nor a JA the club invited counts.
     for label, club in (("accept", accept), ("approve", approve), ("open", opens)):
         await staff(factory, f"doors-{label}-dir", club, "CLUB_DIRECTOR", "adventurers")
+        await _ja_by_the_club(client, factory, f"doors-{label}-invited", club)
     _refused(await _move_by_invitation(client, accept["director"], other), 409, ONLY_DIRECTOR)
     _refused(await _ask_to_move(client, accept["director"], other), 409, ONLY_DIRECTOR)
 
@@ -526,7 +704,7 @@ async def test_the_last_club_direction_does_not_leave_by_another_door(client, fa
         row = await _membership(club["director"]["membership_id"])
         assert (row["role"], row["status"]) == ("CLUB_DIRECTOR", "ACTIVE")
 
-    # With a second direction of the whole club, the three doors open.
+    # With a second direction the administration named, the three doors open.
     for label, club in (("accept", accept), ("approve", approve), ("open", opens)):
         await staff(factory, f"doors-{label}-ja", club, "CLUB_DIRECTOR")
     _ok(await _move_by_invitation(client, accept["director"], other))

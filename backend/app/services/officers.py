@@ -16,7 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import ClubMembership, ClubOfficer, Organization, User
 from app.reach import Reach
-from app.schemas.secretaria import OTHER_TITLE, OfficerOut
+from app.schemas.secretaria import JA_TITLE, OTHER_TITLE, OfficerOut
 from app.security import utcnow
 from app.services.audit import record_audit
 
@@ -49,8 +49,11 @@ def active_condition(today: date | None = None):
 
 
 def label(title: str, custom_title: str | None) -> str:
-    """The pill of the roster: the code, or the free text of OTRO."""
-    return custom_title if title == OTHER_TITLE and custom_title else title
+    """The pill of the roster: the code, or the free text of OTRO. Free text that reads as the
+    JA code (stored before it was refused) is not one: whoever reads the pill trusts it."""
+    if title != OTHER_TITLE or not custom_title or custom_title.strip().upper() == JA_TITLE:
+        return title
+    return custom_title
 
 
 def as_out(officer: ClubOfficer, member: User) -> OfficerOut:
@@ -308,3 +311,16 @@ async def close(
     )
     await db.flush()
     return officer
+
+
+async def close_ja(
+    db: AsyncSession, membership_id: uuid.UUID, *, actor: User, request: Request | None = None
+) -> None:
+    """Closes the JA cargo of that membership, if it has one open."""
+    stmt = select(ClubOfficer).where(
+        ClubOfficer.membership_id == membership_id,
+        ClubOfficer.title == JA_TITLE,
+        active_condition(),
+    )
+    for officer in (await db.execute(stmt)).scalars().all():
+        await close(db, officer, actor=actor, request=request)

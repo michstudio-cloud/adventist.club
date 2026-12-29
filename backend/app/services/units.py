@@ -282,7 +282,8 @@ async def create(
         entity_id=unit.id,
         actor=actor,
         details=f"Unit {unit.name} of club {club.id}",
-        metadata={"club_id": str(club.id), "capacity": capacity},
+        metadata={"club_id": str(club.id), "capacity": capacity,
+                  "ministry": ministry.slug if ministry is not None else None},
         request=request,
     )
     return unit
@@ -325,6 +326,12 @@ async def update(
             status.HTTP_422_UNPROCESSABLE_ENTITY, "La edad mínima no puede superar la máxima"
         )
 
+    metadata = {"club_id": str(unit.club_id), "fields": sorted(changes)}
+    if "ministry" in changes:
+        # It decides who sees the unit, so the trail says from which to which.
+        before = await ministry_service.refs_by_id(db, [unit.ministry_id])
+        metadata["ministry_from"] = before[unit.ministry_id].slug if unit.ministry_id else None
+        metadata["ministry_to"] = changes["ministry"].slug if changes["ministry"] else None
     for column in ("name", "min_age", "max_age", "capacity"):
         if column in changes:
             setattr(unit, column, changes[column])
@@ -337,7 +344,7 @@ async def update(
         entity_id=unit.id,
         actor=actor,
         details=f"Updated fields: {', '.join(sorted(changes))}",
-        metadata={"club_id": str(unit.club_id), "fields": sorted(changes)},
+        metadata=metadata,
         request=request,
     )
     return unit

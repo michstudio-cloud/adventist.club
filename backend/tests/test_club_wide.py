@@ -283,6 +283,39 @@ async def test_the_ja_title(client, factory):
     assert closed.status_code == 204, closed.text
 
 
+async def test_a_free_text_cargo_is_not_a_title_code(client, factory):
+    w = await world(factory, "freetext")
+    a1 = w["a1"]["membership_id"]
+    for custom in ("DIRECTOR_JA", " director_ja ", "Director", "SUBDIRECTOR", "tesorero", "otro"):
+        response = await _call(
+            client, w, "director", "POST", "/officers",
+            {"membership_id": a1, "title": "OTRO", "custom_title": custom},
+        )
+        assert response.status_code == 422, (custom, response.text)
+    made = await _call(
+        client, w, "director", "POST", "/officers",
+        {"membership_id": a1, "title": "OTRO", "custom_title": "Director de coro"},
+    )
+    assert made.status_code == 201, made.text
+    tail = f"/officers/{made.json()['id']}"
+    renamed = await _call(client, w, "director", "PATCH", tail, {"custom_title": "Director_JA"})
+    assert renamed.status_code == 422, renamed.text
+
+    async def titles() -> tuple[list[str], list[str]]:
+        roster = _ok(await _call(client, w, "director", "GET", "/members"))
+        mine = _ok(await client.get("/api/v1/memberships/me", headers=w["a1"]["headers"]))
+        [row] = [row for row in roster if row["membership_id"] == a1]
+        return row["officer_titles"], mine["active"]["titles"]
+
+    assert await titles() == (["Director de coro"], ["Director de coro"])
+    # One stored before the rule is not read as the code either.
+    await execute(
+        "UPDATE club_officers SET custom_title = 'DIRECTOR_JA' WHERE id = :id",
+        id=uuid.UUID(made.json()["id"]),
+    )
+    assert await titles() == (["OTRO"], ["OTRO"])
+
+
 async def test_a_ministry_direction_enters_only_events_of_its_ministry(client, factory):
     w = await world(factory, "events")
     club_id = uuid.UUID(w["club"]["id"])

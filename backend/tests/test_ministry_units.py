@@ -89,9 +89,16 @@ async def test_a_unit_is_born_in_the_creators_ministry(client, factory):
             CLUB_WIDE_ONLY,
         )
 
-    assert _slug(await _create(client, w, "director", "Del club"), 201) is None
+    plain = await _create(client, w, "director", "Del club")
+    assert _slug(plain, 201) is None
     named = await _create(client, w, "director", "De aventureros", ministry="adventurers")
     assert _slug(named, 201) == "adventurers"
+    for created, ministry in ((plain, None), (named, "adventurers")):
+        row = await fetch_one(
+            "SELECT metadata_json FROM audit_log WHERE action = 'UNIT_CREATE' AND entity_id = :id",
+            id=created.json()["id"],
+        )
+        assert row["metadata_json"]["ministry"] == ministry
     _refused(
         await _create(client, w, "director", "De nadie", ministry="unknown-one"),
         422,
@@ -200,7 +207,10 @@ async def test_giving_a_unit_its_ministry(client, factory):
         "SELECT metadata_json FROM audit_log WHERE action = 'UNIT_UPDATE' AND entity_id = :id",
         id=u0,
     )
-    assert [row["metadata_json"]["fields"] for row in audit] == [["ministry"]]
+    assert [row["metadata_json"] for row in audit] == [
+        {"club_id": w["club"]["id"], "fields": ["ministry"],
+         "ministry_from": None, "ministry_to": "adventurers"}
+    ]
 
     # What is not named stays.
     assert _slug(await _patch(client, w, "director", u0, capacity=9)) == "adventurers"
@@ -230,6 +240,16 @@ async def test_giving_a_unit_its_ministry(client, factory):
 
     # Clearing it asks nothing of the people inside.
     assert _slug(await _patch(client, w, "director", u0, ministry=None)) is None
+    audit = await fetch_all(
+        "SELECT metadata_json FROM audit_log WHERE action = 'UNIT_UPDATE' AND entity_id = :id"
+        " ORDER BY created_at",
+        id=u0,
+    )
+    # The capacity in between says nothing of ministries.
+    assert [
+        {key: value for key, value in row["metadata_json"].items() if key.startswith("ministry")}
+        for row in audit[1:]
+    ] == [{}, {"ministry_from": "adventurers", "ministry_to": None}]
     assert await _unit_of(w["a2"]) == u0
 
 

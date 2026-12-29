@@ -462,16 +462,9 @@ async def _admin_rows(db: AsyncSession, clubs: list[Organization]) -> list[Admin
     refs = await placement.refs_for(db, clubs)
     lists = await ministry_service.lists_for(db, clubs)
 
-    directors: dict[uuid.UUID, User] = {}
-    director_rows = (
-        await db.execute(
-            select(User)
-            .where(User.organization_id.in_(ids), User.role == CLUB_DIRECTOR)
-            .order_by(User.created_at, User.id)
-        )
-    ).scalars()
-    for person in director_rows:
-        directors.setdefault(person.organization_id, person)
+    directors = await membership_service.directors_for(
+        db, {club.id: lists.get(club.id, []) for club in clubs}
+    )
 
     counts = dict(
         (
