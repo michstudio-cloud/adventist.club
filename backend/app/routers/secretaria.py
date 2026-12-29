@@ -23,6 +23,7 @@ from app.rbac import (
     can_view_roster,
     profile_is_minor,
 )
+from app.reach import reach_of
 from app.schemas.secretaria import (
     AttendanceSummary,
     AttendanceUpdate,
@@ -45,7 +46,7 @@ from app.schemas.secretaria import (
     UnitPlanIn,
     UnitPlanOut,
 )
-from app.security import utcnow
+from app.security import STUDENT, utcnow
 from app.services import attendance as attendance_service
 from app.services import club_score
 from app.services import meeting_plans
@@ -105,7 +106,9 @@ async def create_officer(
 ):
     club = await membership_service.get_club(db, club_id)
     await _officer_gate(db, current_user, club, payload.title)
-    membership = await membership_service.get_membership_of_club(db, club, payload.membership_id)
+    membership = await membership_service.get_membership_of_club(
+        db, club, payload.membership_id, await reach_of(db, current_user, club)
+    )
     officer, member = await officer_service.create(
         db,
         club=club,
@@ -503,8 +506,12 @@ async def get_score(
     db: AsyncSession = Depends(get_db),
 ):
     """The club's points in a season (calendar year; default: this one), by unit and month.
-    For the club — staff and active members — and the hierarchy above it."""
+    For the club — staff and active members — and the hierarchy above it. Staff with a
+    ministry read their ministry's; a member, the whole club's."""
     club = await membership_service.get_club(db, club_id)
     if not await can_view_club_score(db, current_user, club):
         raise HTTPException(status.HTTP_403_FORBIDDEN, SCORE_FORBIDDEN)
-    return await club_score.score(db, club, season or utcnow().date().year)
+    reach = await reach_of(db, current_user, club)
+    if reach.membership is not None and reach.membership.role == STUDENT:
+        reach = None
+    return await club_score.score(db, club, season or utcnow().date().year, reach)

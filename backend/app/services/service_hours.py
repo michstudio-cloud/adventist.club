@@ -9,7 +9,7 @@ portfolio (`can_view_portfolio`).
 Only the logs recorded FOR this club count (`activity_logs.club_id`): what a member did in
 a previous club is that club's business. Reading follows the roster
 (`attendance.reading_scope`): a counselor reads their units, staff without a church letter
-in force do not see minors.
+in force do not see minors, staff with a ministry read that ministry.
 """
 import calendar
 from datetime import date
@@ -47,8 +47,8 @@ async def summary(
     db: AsyncSession, actor: User, club: Organization, month: str | None
 ) -> ServiceHoursSummary:
     label, starts_on, ends_on = month_bounds(month)
-    units, hide_minors = await attendance.reading_scope(db, actor, club)
-    members = await attendance._active_members(db, club, units, hide_minors)
+    reading = await attendance.reading_scope(db, actor, club)
+    members = await attendance.active_members(db, club, reading)
     user_ids = [user.id for _, user in members]
 
     in_month = ActivityLog.performed_on.between(starts_on, ends_on)

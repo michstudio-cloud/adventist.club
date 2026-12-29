@@ -9,7 +9,8 @@
 A season is a calendar year. Each fact belongs to the club where it happened (`club_id` of
 the award, of the log and of the enrollment), to the month it happened in, and to the unit
 the person is in TODAY (their ACTIVE membership of this club; `null` otherwise). Four
-aggregate queries, whatever the size of the club. Comparing clubs is the association's
+aggregate queries, whatever the size of the club. Staff with a ministry read the facts of
+the people who are in it TODAY, and its units. Comparing clubs is the association's
 business (a later block).
 """
 import uuid
@@ -20,6 +21,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import Organization
+from app.reach import Reach
 from app.schemas.secretaria import ClubScore, ScoreBySource, ScoreMonth, ScoreUnit
 from app.services import units as unit_service
 from app.services import xp
@@ -66,15 +68,17 @@ _BADGES_SQL = text(
     """
 )
 
-_UNITS_SQL = text(
+_MEMBERS_SQL = text(
     """
-    SELECT user_id, unit_id FROM club_memberships
+    SELECT user_id, unit_id, ministry_id FROM club_memberships
     WHERE club_id = :club AND status = 'ACTIVE'
     """
 )
 
 
-async def score(db: AsyncSession, club: Organization, season: int) -> ClubScore:
+async def score(
+    db: AsyncSession, club: Organization, season: int, reach: Reach | None = None
+) -> ClubScore:
     params = {"club": club.id, "starts": date(season, 1, 1), "ends": date(season, 12, 31)}
     # (user_id, month) -> points, per source
     facts: list[tuple[str, uuid.UUID, date, int]] = []
@@ -90,11 +94,13 @@ async def score(db: AsyncSession, club: Organization, season: int) -> ClubScore:
     for row in (await db.execute(_BADGES_SQL, badge_params)).mappings():
         facts.append(("badges", row["user_id"], row["month"], xp.honor_xp(row["skill_level"])))
 
-    unit_of = {
-        row["user_id"]: row["unit_id"]
-        for row in (await db.execute(_UNITS_SQL, {"club": club.id})).mappings()
-    }
+    members = (await db.execute(_MEMBERS_SQL, {"club": club.id})).mappings().all()
+    unit_of = {row["user_id"]: row["unit_id"] for row in members}
     units = await unit_service.units_by_id(db, club.id)
+    if reach is not None and not reach.club_wide:
+        inside = {row["user_id"] for row in members if reach.covers(row["ministry_id"])}
+        facts = [fact for fact in facts if fact[1] in inside]
+        units = {key: unit for key, unit in units.items() if reach.covers(unit.ministry_id)}
 
     by_source: dict[str, int] = defaultdict(int)
     by_unit: dict[uuid.UUID | None, int] = defaultdict(int)

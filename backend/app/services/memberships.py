@@ -27,6 +27,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.models import ClubInvitation, ClubMembership, Guardianship, Organization, User
 from app.people import is_minor_user
 from app.rbac import CONSENT_GRANTED, can_grant_club_role
+from app.reach import Reach
 from app.security import (
     CLUB_DIRECTOR,
     CLUB_LEVEL_ROLES,
@@ -101,14 +102,18 @@ async def get_club(db: AsyncSession, club_id: uuid.UUID) -> Organization:
 
 
 async def get_membership_of_club(
-    db: AsyncSession, club: Organization, membership_id: uuid.UUID
+    db: AsyncSession,
+    club: Organization,
+    membership_id: uuid.UUID,
+    reach: Reach | None = None,
 ) -> ClubMembership:
-    """404 for a membership of another club: an outsider learns nothing."""
+    """404 for a membership of another club, and for one out of the caller's `reach`: an
+    outsider learns nothing."""
     stmt = select(ClubMembership).where(
         ClubMembership.id == membership_id, ClubMembership.club_id == club.id
     )
     membership = (await db.execute(stmt)).scalar_one_or_none()
-    if membership is None:
+    if membership is None or (reach is not None and not reach.covers(membership.ministry_id)):
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Membresía no encontrada en este club")
     return membership
 
@@ -1077,9 +1082,11 @@ async def decide_request(
     return membership, member
 
 
-async def pending_requests(db: AsyncSession, club_id: uuid.UUID) -> list[ClubMembership]:
-    """What the club has to decide. Minors appear ONLY once their guardian
-    authorized: a minor who asks is invisible to the club until then (§7)."""
+async def pending_requests(
+    db: AsyncSession, club_id: uuid.UUID, reach: Reach | None = None
+) -> list[ClubMembership]:
+    """What the club has to decide, cut by the caller's `reach`. Minors appear ONLY once
+    their guardian authorized: a minor who asks is invisible to the club until then (§7)."""
     await expire_stale_requests(db, club_id=club_id)
     stmt = (
         select(ClubMembership)
@@ -1089,6 +1096,8 @@ async def pending_requests(db: AsyncSession, club_id: uuid.UUID) -> list[ClubMem
         )
         .order_by(ClubMembership.created_at)
     )
+    if reach is not None:
+        stmt = stmt.where(reach.where(ClubMembership.ministry_id))
     return list((await db.execute(stmt)).scalars().all())
 
 

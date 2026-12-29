@@ -3,7 +3,7 @@ import uuid
 
 import anyio
 from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, Query, Request, UploadFile, status
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -31,6 +31,7 @@ from app.rbac import (
     org_in_user_scope,
     outranks,
 )
+from app.reach import reach_of
 from app.schemas.auth import MFAResetRequest, RoleName
 from app.schemas.membership import as_club_ref
 from app.schemas.ministry import PreferencesUpdate
@@ -494,6 +495,10 @@ async def list_users(
             is_staff = club is not None and club_staff_in_good_standing(current_user)
             if is_staff and requested_org is not None and requested_org != club.id:
                 raise HTTPException(status.HTTP_403_FORBIDDEN, "Solo puedes ver a los miembros de tu club")
+            if is_staff:
+                # Staff with a ministry see the people of that ministry, and themselves.
+                reach = await reach_of(db, current_user, club)
+                stmt = stmt.where(or_(reach.where_person(User.id), User.id == current_user.id))
         else:
             is_staff = is_master(current_user) or current_user.role in ADMIN_ROLES
         if scope_path is None or director_blocked(current_user) or not is_staff:

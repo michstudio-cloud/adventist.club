@@ -35,6 +35,7 @@ from app.models import (
 )
 from app.people import is_minor_user
 from app.rbac import can_manage_members, can_record_attendance, may_handle_minors
+from app.reach import Reach, reach_of
 from app.schemas.secretaria import (
     AttendanceSummary,
     AttendanceSummaryMember,
@@ -118,16 +119,36 @@ async def recording_scope(
     return units
 
 
-async def reading_scope(
-    db: AsyncSession, actor: User, club: Organization
-) -> tuple[list[uuid.UUID] | None, bool]:
+class Reading(NamedTuple):
+    """Whose rows somebody reads in a club. The three narrow, one on top of the other."""
+
+    # None = every unit, and the members without one.
+    units: list[uuid.UUID] | None
+    hide_minors: bool
+    reach: Reach
+
+
+async def reading_scope(db: AsyncSession, actor: User, club: Organization) -> Reading:
     """The roster's reading rules (`GET /clubs/{id}/members`): a counselor reads their units,
-    and staff who may not handle minors (E7) do not see minors. -> (units or None, hide_minors)."""
+    staff who may not handle minors (E7) do not see minors, and staff with a ministry read
+    that ministry."""
     manages = await can_manage_members(db, actor, club)
     units = None
     if not manages and actor.role == COUNSELOR:
         units = await unit_service.counselor_unit_ids(db, club.id, actor.id)
-    return units, (not manages and not may_handle_minors(actor))
+    return Reading(
+        units=units,
+        hide_minors=not manages and not may_handle_minors(actor),
+        reach=await reach_of(db, actor, club),
+    )
+
+
+def narrowed(stmt, reading: Reading):
+    """`stmt`, over `ClubMembership`, cut to the units and the ministry of `reading`. Minors
+    are left to the caller: who is one is decided per person (`is_minor_user`)."""
+    if reading.units is not None:
+        stmt = stmt.where(ClubMembership.unit_id.in_(reading.units))
+    return stmt.where(reading.reach.where(ClubMembership.ministry_id))
 
 
 def entry_refusal(
@@ -314,20 +335,18 @@ async def list_meetings(
     return [as_out(meeting, counts[meeting.id]) for meeting in meetings]
 
 
-async def _active_members(
-    db: AsyncSession, club: Organization, units: list[uuid.UUID] | None, hide_minors: bool
+async def active_members(
+    db: AsyncSession, club: Organization, reading: Reading
 ) -> list[tuple[ClubMembership, User]]:
+    """The ACTIVE members of the club within `reading`, by name."""
     stmt = (
         select(ClubMembership, User)
         .join(User, User.id == ClubMembership.user_id)
         .where(ClubMembership.club_id == club.id, ClubMembership.status == "ACTIVE")
     )
-    if units is not None:
-        if not units:
-            return []
-        stmt = stmt.where(ClubMembership.unit_id.in_(units))
-    rows = (await db.execute(stmt.order_by(User.name, User.id))).all()
-    return [(m, u) for m, u in rows if not (hide_minors and is_minor_user(u))]
+    stmt = narrowed(stmt, reading).order_by(User.name, User.id)
+    rows = (await db.execute(stmt)).all()
+    return [(m, u) for m, u in rows if not (reading.hide_minors and is_minor_user(u))]
 
 
 async def sheet_of(
@@ -377,7 +396,7 @@ async def meeting_detail(
     manages members also reads the rows of those who are no longer active."""
     from app.services import meeting_plans  # it imports this module
 
-    units, hide_minors = await reading_scope(db, actor, club)
+    reading = await reading_scope(db, actor, club)
     manages = await can_manage_members(db, actor, club)
     # Reading is wider than recording: someone who records nothing here edits no row.
     records, scope = True, None
@@ -416,11 +435,11 @@ async def meeting_detail(
         .where(ClubMembership.club_id == club.id, listed)
         .order_by(User.name, User.id)
     )
-    if units is not None:
-        stmt = stmt.where(ClubMembership.unit_id.in_(units))
+    if reading.units is not None:
+        stmt = stmt.where(ClubMembership.unit_id.in_(reading.units))
     rows = [
         row for row in (await db.execute(stmt)).all()
-        if not (hide_minors and is_minor_user(row.User))
+        if not (reading.hide_minors and is_minor_user(row.User))
     ]
 
     unit_rows = await unit_service.units_by_id(db, club.id)
@@ -453,7 +472,7 @@ async def meeting_detail(
             await _unit_points(db, meeting, unit_rows) if sheet["points_enabled"] else []
         ),
         plans=await meeting_plans.plans_of(
-            db, club, meeting, units=units, hide_minors=hide_minors
+            db, club, meeting, units=reading.units, hide_minors=reading.hide_minors
         ),
     )
 
@@ -965,8 +984,8 @@ async def summary(
     starts_on = starts_on or ends_on - timedelta(days=SUMMARY_DEFAULT_DAYS)
     if starts_on > ends_on:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "invalid_range")
-    units, hide_minors = await reading_scope(db, actor, club)
-    members = await _active_members(db, club, units, hide_minors)
+    reading = await reading_scope(db, actor, club)
+    members = await active_members(db, club, reading)
     counted = await tallies(db, club.id, starts_on, ends_on, [m.id for m, _ in members])
     meetings = (
         await db.execute(

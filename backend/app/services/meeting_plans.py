@@ -95,8 +95,10 @@ async def set_plan(
                   "note": payload.note},
         request=request,
     )
-    _, hide_minors = await attendance.reading_scope(db, actor, club)
-    (plan,) = await plans_of(db, club, meeting, units={unit.id}, hide_minors=hide_minors)
+    reading = await attendance.reading_scope(db, actor, club)
+    (plan,) = await plans_of(
+        db, club, meeting, units={unit.id}, hide_minors=reading.hide_minors
+    )
     return plan
 
 

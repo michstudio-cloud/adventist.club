@@ -146,7 +146,8 @@ def _live_in_club(club: Organization):
 async def list_classes(db: AsyncSession, actor: User, club: Organization) -> ClubClasses:
     """Every class with at least one member enrolled (counted within the reader's reach),
     and the published classes nobody follows yet."""
-    units, hide_minors = await attendance.reading_scope(db, actor, club)
+    reading = await attendance.reading_scope(db, actor, club)
+    units, hide_minors = reading.units, reading.hide_minors
     counts: dict[uuid.UUID, dict[str, int]] = {}
     if units is None or units:
         stmt = (
@@ -336,26 +337,29 @@ async def matrix(
     unit_id: uuid.UUID | None,
 ) -> ClassMatrix:
     """Members (within the reader's reach) × requirements. A fixed number of queries,
-    whatever the members: program, requirements, members, progress."""
-    units, hide_minors = await attendance.reading_scope(db, actor, club)
+    whatever the members: reach, program with its requirements, members, progress."""
+    reading = await attendance.reading_scope(db, actor, club)
+    units, hide_minors = reading.units, reading.hide_minors
     if unit_id is not None:
         if units is not None and unit_id not in units:
             raise HTTPException(status.HTTP_403_FORBIDDEN, UNIT_FORBIDDEN)
         if units is None:
             await unit_service.get_unit(db, club, unit_id)
         units = [unit_id]
-    program = await club_program(db, program_id)
 
     sections: dict[uuid.UUID, MatrixSection] = {}
     requirement_rows = (
         await db.execute(
-            select(ProgramRequirement, ProgramSection)
+            select(ProgramRequirement, ProgramSection, Program)
             .join(ProgramSection, ProgramSection.id == ProgramRequirement.section_id)
-            .where(ProgramRequirement.program_id == program.id)
+            .join(Program, Program.id == ProgramRequirement.program_id)
+            .where(ProgramRequirement.program_id == program_id)
             .order_by(ProgramSection.position, ProgramRequirement.position)
         )
     ).all()
-    for requirement, section in requirement_rows:
+    # Loaded with its requirements: `club_program` finds it in the session, without a query.
+    program = await club_program(db, program_id)
+    for requirement, section, _ in requirement_rows:
         sections.setdefault(
             section.id, MatrixSection(slug=section.slug, name=section.name, requirements=[])
         ).requirements.append(
@@ -364,7 +368,7 @@ async def matrix(
                 label=requirement.label or str(requirement.position), kind=requirement.kind,
             )
         )
-    by_position = {requirement.position: str(requirement.id) for requirement, _ in requirement_rows}
+    by_position = {requirement.position: str(requirement.id) for requirement, *_ in requirement_rows}
 
     members = []
     if units is None or units:
@@ -443,7 +447,7 @@ async def _approved_hours(
     from the day the enrollment started. Nothing is asked when the class has no `HOURS`."""
     goals = [
         (str(requirement.id), requirement.activity_category, float(requirement.target_quantity))
-        for requirement, _ in requirement_rows
+        for requirement, *_ in requirement_rows
         if requirement.kind == curriculum.HOURS and requirement.target_quantity
     ]
     if not goals or not enrollment_ids:
