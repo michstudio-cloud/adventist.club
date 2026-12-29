@@ -7,7 +7,9 @@
 -- como mucho un espacio activo de cada tipo. No toca otras tablas.
 --
 -- APLICAR ANTES DE DESPLEGAR EL CÓDIGO, después de 038. Idempotente.
--- Vuelta atrás (con el código anterior ya publicado):
+-- Vuelta atrás (con el código anterior ya publicado). Antes hay que borrar las filas 'admin' y
+-- 'dash': sin la columna pasan, sin avisar, a ser dominios corrientes y cuentan para el límite de 5.
+--   DELETE FROM club_sites WHERE surface IN ('admin', 'dash');
 --   ALTER TABLE club_sites DROP COLUMN surface;   -- se lleva sus reglas y su índice
 
 ALTER TABLE club_sites ADD COLUMN IF NOT EXISTS surface varchar(10) NOT NULL DEFAULT 'door';

@@ -614,7 +614,8 @@ el suyo antes de los espacios.
 1. Aplicar en producción `backend/migrations/039_club_site_surface.sql` (aditiva, idempotente; columna
    `club_sites.surface`), después de la 038 y **antes** de fusionar, a mano y en una transacción con
    `SET LOCAL lock_timeout = '5s'`. Con el código nuevo sobre una base sin la 039 falla toda lectura de dominios,
-   `/sites/resolve` incluido.
+   `/sites/resolve` incluido. En cada nodo de evento, igual: la 039 va antes que el código nuevo del nodo, porque sin
+   ella falla allí toda lectura completa de `club_sites`.
 2. Fusionar y desplegar la API. La web anterior ignora los campos nuevos, pero ya recibe `child_name: null` en los
    vínculos sin aprobar o sobre quien no es menor: hasta el paso 3 no es un fallo.
 3. Desplegar la app web. Sin filas `admin` o `dash` activas, ningún club cambia de direcciones.
