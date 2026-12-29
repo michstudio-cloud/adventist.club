@@ -669,6 +669,36 @@ async def approve_all_requests(
 # ----------------------------------------------------------------------------
 # Invitations (E3)
 # ----------------------------------------------------------------------------
+async def _invitation_in_reach(
+    db: AsyncSession, club: Organization, reach: Reach, invitation_id: uuid.UUID
+) -> ClubInvitation:
+    """404 for an invitation of another club, and for one out of the caller's reach."""
+    stmt = select(ClubInvitation).where(
+        ClubInvitation.id == invitation_id,
+        ClubInvitation.club_id == club.id,
+        reach.where(ClubInvitation.ministry_id),
+    )
+    invitation = (await db.execute(stmt)).scalar_one_or_none()
+    if invitation is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Invitación no encontrada en este club")
+    return invitation
+
+
+async def _invitations_out(
+    db: AsyncSession, invitations: list[ClubInvitation]
+) -> list[InvitationOut]:
+    refs = await ministry_service.refs_by_id(db, [row.ministry_id for row in invitations])
+    return [
+        as_invitation_out(
+            row,
+            state=invitation_service.state_of(row),
+            requires_approval=invitation_service.requires_approval(row),
+            ministry=refs.get(row.ministry_id),
+        )
+        for row in invitations
+    ]
+
+
 @router.post(
     "/{club_id}/invitations",
     response_model=InvitationCreated,
@@ -697,6 +727,8 @@ async def create_invitation(
         expires_in_days=payload.expires_in_days,
         email=payload.email,
         unit_id=payload.unit_id,
+        ministry=payload.ministry,
+        post=payload.post,
         request=request,
     )
     log = None
@@ -724,11 +756,7 @@ async def create_invitation(
             **site_context.brand_kwargs(brand),
         )
     return InvitationCreated(
-        invitation=as_invitation_out(
-            invitation,
-            state=invitation_service.state_of(invitation),
-            requires_approval=invitation_service.requires_approval(invitation),
-        ),
+        invitation=(await _invitations_out(db, [invitation]))[0],
         token=token,
         url=invitation_service.join_url(token, origin),
         whatsapp_url=invitation_service.whatsapp_url(club.name, token, origin),
@@ -741,20 +769,13 @@ async def list_invitations(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    club, _ = await _club_for_manager(db, current_user, club_id)
+    club, reach = await _club_for_manager(db, current_user, club_id)
     stmt = (
         select(ClubInvitation)
-        .where(ClubInvitation.club_id == club.id)
+        .where(ClubInvitation.club_id == club.id, reach.where(ClubInvitation.ministry_id))
         .order_by(ClubInvitation.created_at.desc())
     )
-    return [
-        as_invitation_out(
-            row,
-            state=invitation_service.state_of(row),
-            requires_approval=invitation_service.requires_approval(row),
-        )
-        for row in (await db.execute(stmt)).scalars().all()
-    ]
+    return await _invitations_out(db, list((await db.execute(stmt)).scalars().all()))
 
 
 @router.delete("/{club_id}/invitations/{invitation_id}", status_code=status.HTTP_204_NO_CONTENT)
@@ -767,12 +788,7 @@ async def revoke_invitation(
 ):
     """Kill a link. Idempotent: a link that was already dead answers the same."""
     club, reach = await _club_for_manager(db, current_user, club_id)
-    stmt = select(ClubInvitation).where(
-        ClubInvitation.id == invitation_id, ClubInvitation.club_id == club.id
-    )
-    invitation = (await db.execute(stmt)).scalar_one_or_none()
-    if invitation is None:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "Invitación no encontrada en este club")
+    invitation = await _invitation_in_reach(db, club, reach, invitation_id)
     if not can_grant_club_role(current_user, invitation.role, reach):
         raise HTTPException(
             status.HTTP_403_FORBIDDEN, "No puedes revocar invitaciones de ese rol."
@@ -793,15 +809,10 @@ async def renew_invitation(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """Bloque H §4: a new multi-use link with the same rules (role, uses, unit, length,
+    """Bloque H §4: a new multi-use link with the same rules (role, uses, unit, ministry, length,
     within the 90-day maximum); the old one is revoked. Its token comes back ONCE."""
     club, reach = await _club_for_manager(db, current_user, club_id)
-    stmt = select(ClubInvitation).where(
-        ClubInvitation.id == invitation_id, ClubInvitation.club_id == club.id
-    )
-    invitation = (await db.execute(stmt)).scalar_one_or_none()
-    if invitation is None:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "Invitación no encontrada en este club")
+    invitation = await _invitation_in_reach(db, club, reach, invitation_id)
     if not can_grant_club_role(current_user, invitation.role, reach):
         raise HTTPException(
             status.HTTP_403_FORBIDDEN, "No puedes renovar invitaciones de ese rol."
@@ -813,11 +824,7 @@ async def renew_invitation(
     )
     await db.commit()
     return InvitationCreated(
-        invitation=as_invitation_out(
-            renewed,
-            state=invitation_service.state_of(renewed),
-            requires_approval=invitation_service.requires_approval(renewed),
-        ),
+        invitation=(await _invitations_out(db, [renewed]))[0],
         token=token,
         url=invitation_service.join_url(token, origin),
         whatsapp_url=invitation_service.whatsapp_url(club.name, token, origin),

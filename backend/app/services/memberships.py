@@ -714,11 +714,19 @@ async def _require_a_ministry_to_direct(db: AsyncSession, membership: ClubMember
         raise _cannot_grant(CLUB_DIRECTOR)
     if membership.ministry_id is None:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, DIRECTOR_KIND_REQUIRED)
+    await require_ministry_to_direct(db, club, membership.ministry_id)
+
+
+async def require_ministry_to_direct(
+    db: AsyncSession, club: Organization, ministry_id: uuid.UUID
+) -> None:
+    """A ministry has a direction of its own only in a club of two or more, and one of them."""
+    ministries = await ministry_service.list_of(db, club)
     if len(ministries) < 2:
         raise HTTPException(
             status.HTTP_422_UNPROCESSABLE_ENTITY, MINISTRY_DIRECTION_NEEDS_MINISTRIES
         )
-    if str(membership.ministry_id) not in {ref.id for ref in ministries}:
+    if str(ministry_id) not in {ref.id for ref in ministries}:
         raise HTTPException(
             status.HTTP_422_UNPROCESSABLE_ENTITY, join_rules.MINISTRY_NOT_IN_CLUB
         )
@@ -775,6 +783,12 @@ def _is_administrative(user: User) -> bool:
     return user.role not in CLUB_LEVEL_ROLES
 
 
+def already_a_member() -> join_rules.JoinRefused:
+    return join_rules.JoinRefused(
+        status.HTTP_409_CONFLICT, "Ya eres miembro de este club.", join_rules.ALREADY_MEMBER
+    )
+
+
 async def check_can_join(
     db: AsyncSession, member: User, club: Organization, *, confirm_transfer: bool
 ) -> ClubMembership | None:
@@ -794,11 +808,7 @@ async def check_can_join(
     current = await active_membership(db, member.id)
     if current is not None:
         if current.club_id == club.id:
-            raise join_rules.JoinRefused(
-                status.HTTP_409_CONFLICT,
-                "Ya eres miembro de este club.",
-                join_rules.ALREADY_MEMBER,
-            )
+            raise already_a_member()
         if not confirm_transfer:
             raise join_rules.JoinRefused(
                 status.HTTP_409_CONFLICT,
@@ -838,6 +848,21 @@ def stage_consent_token(membership: ClubMembership) -> str:
     return token
 
 
+async def check_can_start(
+    db: AsyncSession, member: User, *, role: str, guardian_email: str | None
+) -> None:
+    """What `start_membership` asks of a minor: only STUDENT, and somebody to authorize them."""
+    if not is_minor_user(member):
+        return
+    if role != STUDENT:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, MINOR_ROLE_DETAIL)
+    if not (guardian_email or "").strip() and not await approved_guardians(db, member.id):
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_ENTITY,
+            "Indica el correo de tu madre, padre o tutor para pedir su autorización.",
+        )
+
+
 async def start_membership(
     db: AsyncSession,
     *,
@@ -859,17 +884,9 @@ async def start_membership(
     Create the membership in the state its origin and the member's age dictate.
     Returns the row and, for a minor, the plain consent token to e-mail.
     """
+    await check_can_start(db, member, role=role, guardian_email=guardian_email)
     minor = is_minor_user(member)
-    if minor and role != STUDENT:
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, MINOR_ROLE_DETAIL)
-
     guardian_email = (guardian_email or "").strip().lower() or None
-    guardians = await approved_guardians(db, member.id) if minor else []
-    if minor and guardian_email is None and not guardians:
-        raise HTTPException(
-            status.HTTP_422_UNPROCESSABLE_ENTITY,
-            "Indica el correo de tu madre, padre o tutor para pedir su autorización.",
-        )
 
     # The row is always born pending and only `activate` turns it ACTIVE: that
     # is what closes a previous membership first, so the "one active club"

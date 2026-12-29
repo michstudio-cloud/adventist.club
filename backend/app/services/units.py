@@ -176,9 +176,14 @@ async def as_out(
 # ----------------------------------------------------------------------------
 # A unit and its ministry (D8)
 # ----------------------------------------------------------------------------
+def takes(unit: ClubUnit, ministry_id: uuid.UUID | None) -> bool:
+    """May somebody of that ministry (None: of none) sit in the unit?"""
+    return unit.ministry_id is None or unit.ministry_id == ministry_id
+
+
 def fits(unit: ClubUnit, membership: ClubMembership) -> bool:
     """May this member sit in the unit?"""
-    return unit.ministry_id is None or unit.ministry_id == membership.ministry_id
+    return takes(unit, membership.ministry_id)
 
 
 def may_lead(unit: ClubUnit, membership: ClubMembership) -> bool:
@@ -554,9 +559,9 @@ async def release_counselor_posts(db: AsyncSession, club_id: uuid.UUID, user_id:
 
 
 async def unit_of_club_or_400(
-    db: AsyncSession, club: Organization, unit_id: uuid.UUID | None
+    db: AsyncSession, club: Organization, unit_id: uuid.UUID | None, reach: Reach | None = None
 ) -> ClubUnit | None:
     """Used when a unit id arrives on something else (an invitation)."""
     if unit_id is None:
         return None
-    return await _unit_of_this_club(db, club, unit_id)
+    return await _unit_of_this_club(db, club, unit_id, reach=reach)

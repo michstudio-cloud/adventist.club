@@ -11,7 +11,7 @@ from typing import Literal
 from pydantic import BaseModel, EmailStr, Field, field_validator, model_validator
 
 from app.config import settings
-from app.schemas.ministry import MinistryRef
+from app.schemas.ministry import MINISTRY_SLUG_PATTERN, MinistryRef
 from app.schemas.secretaria import Completeness
 from app.schemas.unit import PersonRef, UnitRef
 
@@ -204,7 +204,7 @@ class ClubProfileOut(BaseModel):
 # What a link may grant. Since E8 that includes CLUB_SECRETARY, which — like
 # every staff role — is always single-use and nominal (spec §5.7). Who may
 # actually hand each one out is decided in `rbac.can_grant_club_role`.
-InvitableRole = Literal["STUDENT", "COUNSELOR", "INSTRUCTOR", "CLUB_SECRETARY"]
+InvitableRole = Literal["STUDENT", "COUNSELOR", "INSTRUCTOR", "CLUB_SECRETARY", "CLUB_DIRECTOR"]
 
 
 class InvitationCreate(BaseModel):
@@ -216,6 +216,10 @@ class InvitationCreate(BaseModel):
     # E5: the link may already point at a unit. If it is full when the person
     # arrives, they still join the club — without a unit.
     unit_id: uuid_module.UUID | None = None
+    # The slug of the ministry the person joins; whoever reaches one ministry may leave it out.
+    ministry: str | None = Field(default=None, pattern=MINISTRY_SLUG_PATTERN)
+    # A CLUB_DIRECTOR directs a ministry or holds this post, never both nor neither.
+    post: Literal["DIRECTOR_JA"] | None = None
 
     model_config = {"extra": "forbid"}
 
@@ -236,6 +240,8 @@ class InvitationOut(BaseModel):
     requires_approval: bool
     created_by: str | None = None
     created_at: datetime
+    ministry: MinistryRef | None = None
+    post: str | None = None
 
 
 class InvitationCreated(BaseModel):
@@ -259,6 +265,8 @@ class InvitationPreview(BaseModel):
     role: str
     requires_approval: bool
     expires_at: datetime
+    ministry: MinistryRef | None = None
+    post: str | None = None
 
 
 class InvitationAccept(BaseModel):
@@ -413,7 +421,9 @@ def as_club_ref(club, model=ClubRef, **extra):
     )
 
 
-def as_invitation_out(invitation, *, state: str, requires_approval: bool) -> InvitationOut:
+def as_invitation_out(
+    invitation, *, state: str, requires_approval: bool, ministry: MinistryRef | None = None
+) -> InvitationOut:
     return InvitationOut(
         id=str(invitation.id),
         club_id=str(invitation.club_id),
@@ -427,6 +437,8 @@ def as_invitation_out(invitation, *, state: str, requires_approval: bool) -> Inv
         requires_approval=requires_approval,
         created_by=str(invitation.created_by_id) if invitation.created_by_id else None,
         created_at=invitation.created_at,
+        ministry=ministry,
+        post=invitation.post,
     )
 
 

@@ -114,11 +114,14 @@ async def preview_invitation(
     club = await db.get(Organization, invitation.club_id)
     if club is None or club.status != "active":
         raise invitation_service.invalid_invitation()
+    refs = await ministry_service.refs_by_id(db, [invitation.ministry_id])
     return InvitationPreview(
         club=as_club_ref(club),
         role=invitation.role,
         requires_approval=invitation_service.requires_approval(invitation),
         expires_at=invitation.expires_at,
+        ministry=refs.get(invitation.ministry_id),
+        post=invitation.post,
     )
 
 

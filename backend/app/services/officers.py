@@ -22,8 +22,8 @@ from app.services.audit import record_audit
 OFFICER = "CLUB_OFFICER"
 # The order a club reads its officers in (the public page and the roster pills).
 TITLE_ORDER = (
-    "DIRECTOR", "SUBDIRECTOR", "SECRETARIO", "TESORERO", "CAPELLAN", "CONSEJERO", "INSTRUCTOR",
-    OTHER_TITLE,
+    "DIRECTOR", "DIRECTOR_JA", "SUBDIRECTOR", "SECRETARIO", "TESORERO", "CAPELLAN", "CONSEJERO",
+    "INSTRUCTOR", OTHER_TITLE,
 )
 
 NOT_FOUND = "Cargo no encontrado en este club"
@@ -192,6 +192,34 @@ async def create(
     )
     await db.flush()
     return officer, member
+
+
+async def ensure_open(
+    db: AsyncSession,
+    *,
+    club: Organization,
+    membership: ClubMembership,
+    title: str,
+    actor: User,
+    request: Request | None = None,
+) -> ClubOfficer:
+    """The open cargo with that title, created only when there is none. Not for OTRO."""
+    stmt = select(ClubOfficer).where(
+        ClubOfficer.membership_id == membership.id, ClubOfficer.title == title, active_condition()
+    )
+    officer = (await db.execute(stmt.limit(1))).scalar_one_or_none()
+    if officer is None:
+        officer, _ = await create(
+            db,
+            club=club,
+            membership=membership,
+            actor=actor,
+            title=title,
+            custom_title=None,
+            since=None,
+            request=request,
+        )
+    return officer
 
 
 async def update(
