@@ -467,7 +467,8 @@ ministerio de la persona; la dirección lo ve y lo corrige.
 - C5. La cola de solicitudes del club enseña el ministerio y en qué quiere servir cada persona.
 - C6. Al aprobar se puede corregir el ministerio (`ministry`).
 - C7. El padrón y `GET /memberships/me` traen el ministerio; dirección, secretaría y la administración con alcance lo
-  cambian con `PATCH /clubs/{id}/members/{membership_id}/ministry` (auditoría `MEMBERSHIP_MINISTRY`).
+  cambian con `PATCH /clubs/{id}/members/{membership_id}/ministry` (auditoría `MEMBERSHIP_MINISTRY`). Quién cambia el
+  de quién lo decide ahora «Dirección por ministerio».
 - C8. El ministerio activo de una persona toma por defecto el de su membresía.
 - C9. Sin sesión, `GET /org-nodes`, `/type/{t}`, `/{id}` y `/{id}/children` contestan `metadata` como `{}` y, en los
   clubes, sin dirección, coordenadas, `place_id` ni `maps_url` (las claves siguen, en nulo). Una cuenta
@@ -641,6 +642,141 @@ como un dominio más del club. Para evitarlo, borrarlas.
       director y los instructores; la secretaría y los consejeros no, aunque el diseño los cuenta como personal del
       espacio `admin`.
 - [ ] El API no tiene un cierre de sesión que revoque el refresh token; la app web sólo puede borrar sus cookies.
+
+## Dirección por ministerio — backend implementado y probado en local, sin desplegar
+
+Spec: `docs/superpowers/specs/2026-12-29-direccion-por-ministerio-design.md` (D7 y D12 son el acuerdo con la app web).
+Plan: `docs/superpowers/plans/2026-12-29-direccion-por-ministerio-backend.md`. Rama `feat/ministerios-direccion`: **ni la
+040 ni la 041 se han aplicado en producción y nada se ha desplegado**.
+
+Un club con varios ministerios puede tener una dirección por ministerio, que ve y toca solo lo suyo, además de la
+dirección del club y de la dirección JA, que lo ven todo. Un club cuyo personal no tiene ministerio funciona como antes,
+salvo lo que se dice abajo de los enlaces de personal.
+
+**Hasta dónde llega cada quien** (`app/reach.py`)
+
+- Todo el club: la administración con el club en su ámbito, y quien tiene membresía activa sin ministerio.
+- Todo el club también, tenga ministerio o no, si el club trabaja con menos de dos.
+- En otro caso, solo el ministerio de su membresía. Vale para dirección, secretaría, instructores y consejeros.
+- El alcance solo recorta: los permisos de cada rol (`rbac.py`) no cambian, y el consejero sigue limitado a sus unidades.
+
+Fuera de alcance, una lista no enseña la fila, un total no la cuenta y pedirla por su id contesta lo mismo que una de
+otro club. Lo que no tiene ministerio es del club entero. Lo que es del club entero (perfil, logo, marca, dominios,
+ubicación, ajustes de la hoja, abrir o cerrar solicitudes y el ministerio de una persona) contesta 403 `club_wide_only` a
+quien llega a un solo ministerio.
+
+**Las tres direcciones** (las tres son el rol `CLUB_DIRECTOR`)
+
+| Dirección | Qué es | Quién la nombra |
+|---|---|---|
+| Del club | Sin ministerio | La administración, como antes; queda siempre sin ministerio |
+| JA | Sin ministerio, con el cargo `DIRECTOR_JA` abierto. Los mismos permisos que la del club | Un director sin ministerio o la administración, solo por invitación |
+| De ministerio | Con ministerio, en un club de dos o más | Un director sin ministerio o la administración, por invitación o cambiando el rol en la nómina |
+
+- La secretaría y una dirección con ministerio no nombran ni tocan direcciones. Desde el club, una dirección sin
+  ministerio no se cambia ni se quita; la de un ministerio, sí, y al dejar de serlo su aprobación queda vacía para que
+  pueda volver a entrar a un club (auditoría `CLUB_DIRECTOR_RELEASE`).
+- Nadie cambia su propio ministerio; el del personal, solo un director sin ministerio o la administración; el de una
+  dirección, solo la administración.
+- La administración vacía el ministerio de alguien solo cuando en esa petición de verdad lo nombra director: un
+  formulario que reenvía el rol que ya tenía no lo toca.
+- El último director sin ministerio de un club no puede salir ni recibir un ministerio. Si el club está activo y tiene
+  dos o más ministerios, tampoco se va por un traslado, por una solicitud que apruebe otro club ni pidiendo un club
+  nuevo. El traslado que hace la propia administración sigue funcionando.
+- **Sin gracia.** Una dirección que nombra el **club** (desde la nómina o con una invitación del club; de ministerio o JA)
+  queda aprobada, pero sin los 60 días de gracia para tratar con menores sin carta de la iglesia: esos días solo los da
+  un nombramiento de la administración. Lo guarda `users.club_approval_via` y solo se nota cuando
+  `LEADER_VERIFICATION_ENFORCED_FROM` tenga fecha. Quitarle el ministerio después no se la da: hace falta que la
+  administración le baje el rol y le vuelva a nombrar.
+
+**Qué más cambia**
+
+- `GET /memberships/me` (y toda respuesta con esa forma) añade `scope` (`club` o `ministry`; `club` mientras la membresía
+  no esté activa) y `titles` (los cargos abiertos, los mismos textos que `officer_titles` en la nómina). Unidades,
+  reuniones e invitaciones devuelven `ministry` (`{id, slug, name}` o `null`).
+- Invitaciones: aceptan `ministry` y `post` (`DIRECTOR_JA`). El tope de 20 vigentes es por ministerio, y las que no tienen
+  cuentan como uno más. Quien ya es miembro cambia de rol y de ministerio en el sitio solo si quien invitó podría hacer ese
+  cambio a mano.
+- **Un enlace de dirección o de personal vale mientras quien lo hizo pueda seguir haciéndolo.** Si le relevan, le bajan
+  el rol, le dan de baja, le suspenden o recibe un ministerio que no es el del enlace, el enlace contesta como uno
+  vencido. En la lista del club sigue saliendo `ACTIVE` y cuenta para el tope hasta que venza o se revoque. Vale para
+  todos los clubes; los enlaces de miembro (`STUDENT`) no cambian.
+- Unidades: pueden ser de un ministerio, y entonces solo admiten a su gente. El ministerio se lo pone o cambia solo
+  una dirección o una secretaría que vea el club entero. **Una unidad sin ministerio tiene que recibir el suyo antes de
+  darle un consejero con ministerio**: si no, ese consejero pasa lista a los suyos, pero no puede planificar para ella.
+- Reuniones: cada ministerio tiene las suyas, y dos pueden reunirse el mismo día. La lista de una reunión de un ministerio
+  son sus miembros; la de una del club entero, todos. Un consejero ve las de los ministerios de sus unidades y las del
+  club entero. Su ministerio no se cambia si ya tiene asistencia, ni mientras un
+  plan suyo no encaje en el nuevo (409 `unit_ministry_mismatch` o `program_not_in_club_ministry`): antes se quita el plan.
+- `PUT …/meetings/{id}/attendance` contesta 404 si la lista nombra a quien no está en la de esa reunión o queda fuera de
+  alcance, aunque ya hubiera una fila guardada de esa persona. La web guarda por `…/sheet`, que rechaza solo esa fila.
+- Avisos: el de solicitud pendiente llega a las direcciones que ven esa solicitud, y el de requisitos por revisar a los
+  revisores que ven a esa persona, cada uno con su propia cuenta. El correo de requisitos sale como mucho una vez cada 12
+  horas **por alcance**: una por el club entero y otra por cada ministerio.
+- El director que se enseña al tutor, y el que va por defecto en un certificado, es el del ministerio de la persona; si no
+  hay, el más antiguo sin ministerio. Nunca una cuenta suspendida o sin aprobar.
+
+**Códigos nuevos** (en `detail`)
+
+| Código | Cuándo |
+|---|---|
+| 403 `club_wide_only` | Algo del club entero, o nombrar otro ministerio, con alcance de uno solo |
+| 403 `own_ministry` | Cambiar el ministerio propio |
+| 403 `staff_ministry_forbidden` | Cambiar el del personal sin ser director sin ministerio ni administración |
+| 403 `direction_ministry_forbidden` | Cambiar desde el club el de una dirección |
+| 403 `direction_title_fixed` | Un director del club edita o cierra el cargo `DIRECTOR_JA`: solo la administración puede |
+| 409 `last_club_direction` | Aprobar la solicitud de quien es la última dirección sin ministerio de otro club |
+| 409 `unit_ministry_mismatch` | Persona, consejero, invitación o plan de otro ministerio que la unidad |
+| 409 `meeting_has_attendance` | Cambiar el ministerio de una reunión que ya tiene filas de asistencia |
+| 422 `director_kind_required` | Nombrar una dirección sin ministerio ni `DIRECTOR_JA`, o invitar con los dos |
+| 422 `ministry_direction_needs_ministries` | Dirección de ministerio en un club con menos de dos |
+| 422 `post_only_for_director` | `post` con un rol que no es `CLUB_DIRECTOR` |
+| 422 `ministry_required` | Quien lleva unidades de varios ministerios crea una reunión sin decir de cuál |
+
+`ministry_not_in_club` (422) ya existía y vale también aquí. «Aprobar todas» deja esperando a quien daría
+`last_club_direction` y sigue con los demás.
+
+**Orden de publicación (obligatorio, `main` se despliega solo)**
+
+1. Aplicar a mano, después de la 039, **las dos migraciones y en este orden**, cada una en una sola transacción con
+   `SET LOCAL lock_timeout = '5s'` y **antes** de fusionar: `backend/migrations/040_ministry_reach.sql` (ministerio de unidades, reuniones e invitaciones; `post`; cargo
+   `DIRECTOR_JA`) y `backend/migrations/041_club_approval_via.sql` (columna `users.club_approval_via`). Son aditivas e
+   idempotentes, no rellenan nada, y la API anterior ignora las columnas.
+2. Lo mismo **en todo sitio donde corra esta API, cada nodo de evento incluido**, antes de su código nuevo: sin la 041
+   falla toda lectura de `users`, y la sincronización manual del nodo compara su esquema con el de producción y se detiene.
+3. Fusionar y desplegar la API. La web anterior no manda `ministry` ni `post`: con personal sin ministerio, lo que cree
+   nace sin él, como hasta ahora.
+4. Desplegar la app web.
+
+**Vuelta atrás** (deducida del código y de las cabeceras; no se ha ensayado). En este orden:
+
+1. **Antes de publicar la API anterior**, con la nueva todavía en marcha, dar otro rol o de baja a cada dirección de
+   ministerio y a cada dirección JA invitada (a estas, solo la administración): para la API anterior, todas dirigen el
+   club entero.
+2. Que la administración cierre también los cargos `DIRECTOR_JA` que queden abiertos: la API anterior no conoce ese cargo
+   y la página del club fallaría.
+3. Publicar la web y la API anteriores. Las filas con ministerio vuelven a verlas todo el personal del club.
+4. Solo si hace falta, quitar las columnas con las sentencias de las cabeceras: primero la 041 y después la 040. Con la
+   API anterior no hay marca «sin gracia»: quien nombró el club tendría los 60 días.
+
+**Avisos y límites conocidos**
+
+- Si la administración añade un segundo ministerio a un club, su personal con ministerio pasa **en ese momento** a ver solo
+  el suyo. Si le quita uno y le quedan dos o más, el personal del que quitó no ve a nadie hasta que alguien le cambie el
+  ministerio. Y si lo deja con uno solo, todo su personal ve el club entero.
+- En un club de un solo ministerio, un director con ministerio ve el club entero y sus ajustes, pero no nombra ni toca
+  direcciones.
+- Los flujos de eventos que no se tocaron (el director que enlaza el evento, las solicitudes de director y los pases)
+  siguen eligiendo «el director» de un club sin mirar ministerios. Solo la entrada de una dirección a las inscripciones
+  de su club mira el ministerio del evento.
+- Aceptar un enlace pide que el correo de la cuenta sea el invitado, pero no que esté verificado.
+- Un director suspendido sigue recibiendo el aviso de solicitudes pendientes.
+- Quien ve el club entero puede cambiar el ministerio de una unidad aunque una reunión de otro ministerio tenga un
+  plan para ella: ese plan se queda donde estaba.
+
+**Pruebas.** `tests/test_ministry_sweep.py` recorre, con la dirección de un ministerio, todas las rutas del club contra
+filas de otro. Una ruta nueva bajo un club la hace fallar hasta que alguien la ponga en su tabla o, con su razón, en la
+lista de las que no tienen nada que proteger.
 
 ## Pendiente — backend
 

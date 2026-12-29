@@ -59,6 +59,10 @@ class MembershipOut(BaseModel):
     counselor: PersonRef | None = None
     # The person's own ministry in this club (`club.ministry` is the club's principal one).
     ministry: MinistryRef | None = None
+    # How far they reach in the club (`app.reach`); "club" while the membership is not ACTIVE.
+    scope: Literal["club", "ministry"]
+    # Their open cargos, as `officer_titles` of the roster.
+    titles: list[str]
 
 
 class MyMembership(BaseModel):
@@ -450,6 +454,8 @@ def as_membership_out(
     counselor=None,
     ministries: list[MinistryRef] | None = None,
     ministry: MinistryRef | None = None,
+    scope: Literal["club", "ministry"],
+    titles: list[str],
 ) -> MembershipOut:
     """`ministries`: the club's, principal first (`services.ministries.list_of`); the async
     `services.memberships.membership_out` fills them."""
@@ -468,6 +474,8 @@ def as_membership_out(
             PersonRef(id=str(counselor.id), name=counselor.name) if counselor is not None else None
         ),
         ministry=ministry,
+        scope=scope,
+        titles=titles,
     )
 
 

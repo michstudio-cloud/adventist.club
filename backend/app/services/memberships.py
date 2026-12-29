@@ -53,7 +53,7 @@ from app.security import (
     utcnow,
 )
 from app.schemas.ministry import MinistryRef
-from app.services import join_rules, units
+from app.services import join_rules, officers, units
 from app.services import ministries as ministry_service
 from app.services.audit import record_audit
 
@@ -1566,11 +1566,17 @@ async def apply_admin_change(
 async def membership_out(db: AsyncSession, membership, club, *, unit=None, counselor=None):
     """`MembershipOut` with the club's ministries (019/022), principal first: what the
     selector of the desk shell and every «my club» screen show instead of assuming one.
-    `ministry` is the membership's own."""
+    `ministry` is the membership's own; `scope`, how far its holder reaches in the club, and
+    `titles`, their open cargos."""
     from app.schemas.membership import as_membership_out
 
     ministries = await ministry_service.list_of(db, club) if club is not None else []
     own = await ministry_service.refs_by_id(db, [membership.ministry_id])
+    scope = "club"
+    if membership.status == ACTIVE and club is not None:
+        holder = await db.get(User, membership.user_id)
+        scope = (await reach_of(db, holder, club)).scope
+    titles = await officers.titles_by_membership(db, [membership.id])
     return as_membership_out(
         membership,
         club,
@@ -1578,4 +1584,6 @@ async def membership_out(db: AsyncSession, membership, club, *, unit=None, couns
         counselor=counselor,
         ministries=ministries,
         ministry=own.get(membership.ministry_id),
+        scope=scope,
+        titles=titles.get(membership.id, []),
     )
