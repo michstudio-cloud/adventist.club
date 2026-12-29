@@ -591,6 +591,35 @@ async def test_an_admin_club_is_renamed_and_placed_later(client, factory, world)
     assert club_id not in [item["id"] for item in unplaced.json()]
 
 
+async def _listed_director(client, world, club_id: str, **params) -> str | None:
+    """The id of whoever the list names as the director of that club."""
+    response = await client.get(
+        ADMIN_CLUBS,
+        params={"association_id": world["association"]["id"], "limit": 200, **params},
+        headers=world["assoc_admin"]["headers"],
+    )
+    assert response.status_code == 200, response.text
+    [row] = [row for row in response.json() if row["id"] == club_id]
+    return row["director"]["id"] if row["director"] else None
+
+
+async def _made_older(person: dict) -> None:
+    await execute(
+        "UPDATE users SET created_at = now() - interval '1 year' WHERE id = :id",
+        id=uuid.UUID(person["id"]),
+    )
+    await execute(
+        "UPDATE club_memberships SET started_at = now() - interval '1 year' WHERE id = :id",
+        id=uuid.UUID(person["membership_id"]),
+    )
+
+
+async def _suspended(person: dict) -> None:
+    await execute(
+        "UPDATE users SET status = 'SUSPENDED' WHERE id = :id", id=uuid.UUID(person["id"])
+    )
+
+
 async def test_the_list_names_the_direction_of_the_club(client, factory, world):
     """The older direction of one ministry is not «the director» of a club of two; in a club of
     one ministry every direction is of the whole club."""
@@ -599,35 +628,84 @@ async def test_the_list_names_the_direction_of_the_club(client, factory, world):
         club = clubs[label] = await club_with(
             factory, f"direccion-{label}", slugs, world["association"]
         )
-        older = await staff(
+        club["older"] = await staff(
             factory, f"direccion-{label}-ministerio", club, "CLUB_DIRECTOR", "pathfinders"
         )
-        await execute(
-            "UPDATE users SET created_at = now() - interval '1 year' WHERE id = :id",
-            id=uuid.UUID(older["id"]),
-        )
-        await execute(
-            "UPDATE club_memberships SET started_at = now() - interval '1 year' WHERE id = :id",
-            id=uuid.UUID(older["membership_id"]),
-        )
-        club["older"] = older
+        await _made_older(club["older"])
+    dos, uno = clubs["dos"], clubs["uno"]
+    assert await _listed_director(client, world, dos["id"]) == dos["director"]["id"]
+    assert await _listed_director(client, world, uno["id"]) == uno["older"]["id"]
 
-    async def listed(label: str) -> str | None:
-        response = await client.get(
-            ADMIN_CLUBS,
-            params={"q": factory.name(f"direccion-{label}")},
-            headers=world["assoc_admin"]["headers"],
-        )
-        assert response.status_code == 200, response.text
-        [row] = [row for row in response.json() if row["id"] == clubs[label]["id"]]
-        return row["director"]["id"] if row["director"] else None
-
-    assert await listed("dos") == clubs["dos"]["director"]["id"]
-    assert await listed("uno") == clubs["uno"]["older"]["id"]
-
-    # Never a suspended account: here there is no other of the whole club.
+    # Nor is an older JA direction that the club invited, not even with the other suspended.
+    ja = await staff(factory, "direccion-dos-ja", dos, "CLUB_DIRECTOR")
+    await _made_older(ja)
     await execute(
-        "UPDATE users SET status = 'SUSPENDED' WHERE id = :id",
-        id=uuid.UUID(clubs["dos"]["director"]["id"]),
+        "UPDATE users SET club_approval = 'APPROVED', club_approval_via = 'club' WHERE id = :id",
+        id=uuid.UUID(ja["id"]),
     )
-    assert await listed("dos") is None
+    assert await _listed_director(client, world, dos["id"]) == dos["director"]["id"]
+    await _suspended(dos["director"])
+    assert await _listed_director(client, world, dos["id"]) == dos["director"]["id"]
+
+    # Between two that the administration named, the one who can sign in.
+    second = await staff(factory, "direccion-dos-segunda", dos, "CLUB_DIRECTOR")
+    assert await _listed_director(client, world, dos["id"]) == second["id"]
+
+
+async def test_a_pending_and_a_rejected_club_list_their_founder(client, factory, world):
+    for label, decided, status in (
+        ("fundado-pendiente", False, "pending"), ("fundado-rechazado", True, "rejected")
+    ):
+        founder = await factory.user(f"{label}-persona", "CLUB_DIRECTOR")
+        opened = await client.post(
+            f"{ORG}/clubs",
+            json={
+                "name": factory.name(label),
+                "association_id": world["association"]["id"],
+                "ministries": TWO,
+                "church_name": factory.name(f"{label}-iglesia"),
+            },
+            headers=founder["headers"],
+        )
+        assert opened.status_code == 201, opened.text
+        club_id = opened.json()["id"]
+        if decided:
+            refused = await client.post(
+                f"{ORG}/{club_id}/reject",
+                json={"reason": "Faltan datos de la iglesia"},
+                headers=world["assoc_admin"]["headers"],
+            )
+            assert refused.status_code == 200, refused.text
+        assert await _listed_director(client, world, club_id, status=status) == founder["id"]
+
+
+async def test_the_list_never_loses_the_only_director(client, factory, world):
+    # The only one carries the only ministry of the club, and is suspended.
+    single = await factory.org("solo-uno", "club", world["association"])
+    ministry = await fetch_one("SELECT id FROM ministries WHERE slug = 'pathfinders'")
+    await execute(
+        "UPDATE organizations SET ministry_id = :m WHERE id = :c",
+        m=ministry["id"], c=uuid.UUID(single["id"]),
+    )
+    only = await staff(factory, "solo-uno-dir", single, "CLUB_DIRECTOR", "pathfinders")
+    assert await _listed_director(client, world, single["id"]) == only["id"]
+    await _suspended(only)
+    assert await _listed_director(client, world, single["id"]) == only["id"]
+
+    # An account attached to the club without a membership, as before the memberships.
+    legacy = await factory.org("solo-cuenta", "club", world["association"])
+    account = await factory.user("solo-cuenta-dir", "CLUB_DIRECTOR", legacy["id"])
+    assert await _listed_director(client, world, legacy["id"]) == account["id"]
+
+    # A club of two ministries left with the direction of one: the answer it always gave.
+    split = await club_with(factory, "solo-dos", TWO, world["association"])
+    of_one = await staff(factory, "solo-dos-dir", split, "CLUB_DIRECTOR", "adventurers")
+    await execute(
+        "UPDATE club_memberships SET status = 'ENDED', ended_at = now() WHERE user_id = :u",
+        u=uuid.UUID(split["director"]["id"]),
+    )
+    await execute(
+        "UPDATE users SET organization_id = NULL WHERE id = :u",
+        u=uuid.UUID(split["director"]["id"]),
+    )
+    assert await _listed_director(client, world, split["id"]) == of_one["id"]

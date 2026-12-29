@@ -714,8 +714,10 @@ quien llega a un solo ministerio.
   nueva: nombra la dirección del ministerio de esa persona.
 - El nombre del director que ve el tutor y el que va en un certificado nunca sale de una cuenta suspendida o sin aprobar.
   Si no hay otra, no sale ninguno.
-- La lista de clubes de la administración (`GET /org-nodes/clubs/admin`) nombra a la dirección del club con esa misma
-  regla: la más antigua sin ministerio, activa y aprobada. Un club pendiente o rechazado sale por eso con `director: null`.
+- La lista de clubes de la administración (`GET /org-nodes/clubs/admin`) nombra a la dirección del club, no a la
+  de un ministerio (con menos de dos ministerios, vale cualquiera): primero la que nombró la administración, después la
+  cuenta activa, después la más antigua. No mira la aprobación: un club pendiente o rechazado sigue enseñando a su fundador.
+  Si no hay ninguna, sale la cuenta de director más antigua del club, como antes.
 - Un correo de requisitos por revisar por alcance cada 12 horas.
 - «Aprobar todas» puede dejar una solicitud esperando (`last_club_direction`).
 - El texto libre de un cargo `OTRO` no puede ser el código de otro cargo (422), sin distinguir mayúsculas.

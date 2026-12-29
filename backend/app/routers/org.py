@@ -462,7 +462,7 @@ async def _admin_rows(db: AsyncSession, clubs: list[Organization]) -> list[Admin
     refs = await placement.refs_for(db, clubs)
     lists = await ministry_service.lists_for(db, clubs)
 
-    directors = await membership_service.directors_for(
+    directors = await membership_service.listed_directors(
         db, {club.id: lists.get(club.id, []) for club in clubs}
     )
 

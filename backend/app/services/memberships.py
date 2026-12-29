@@ -21,7 +21,7 @@ import uuid
 from datetime import timedelta
 
 from fastapi import HTTPException, Request, status
-from sqlalchemy import or_, select
+from sqlalchemy import and_, or_, select, union_all
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import (
@@ -1447,14 +1447,6 @@ async def pending_requests(
     return list((await db.execute(stmt)).scalars().all())
 
 
-# Who may be named as «the director»: never a suspended account nor one whose club is not approved.
-_MAY_BE_NAMED = (
-    User.status == "ACTIVE",
-    or_(User.club_approval.is_(None), User.club_approval == CLUB_APPROVED),
-)
-_OLDEST_FIRST = (ClubMembership.started_at, ClubMembership.id)
-
-
 def _directors_of(club_id: uuid.UUID):
     return (
         select(User)
@@ -1484,37 +1476,65 @@ async def director_for(
     direction of the whole club; the oldest of them. In a club with fewer than two ministries
     every direction is of the whole club (D1), whatever its membership says. Never a suspended
     account nor one whose club is not approved."""
-    stmt = _directors_of(club_id).where(*_MAY_BE_NAMED)
+    stmt = _directors_of(club_id).where(
+        User.status == "ACTIVE",
+        or_(User.club_approval.is_(None), User.club_approval == CLUB_APPROVED),
+    )
+    oldest = (ClubMembership.started_at, ClubMembership.id)
     club = await db.get(Organization, club_id)
     if club is not None and len(await ministry_service.list_of(db, club)) >= 2:
         stmt = stmt.where(
             or_(ClubMembership.ministry_id.is_(None), ClubMembership.ministry_id == ministry_id)
-        ).order_by(ClubMembership.ministry_id.is_(None), *_OLDEST_FIRST)
+        ).order_by(ClubMembership.ministry_id.is_(None), *oldest)
     else:
-        stmt = stmt.order_by(*_OLDEST_FIRST)
+        stmt = stmt.order_by(*oldest)
     return (await db.execute(stmt.limit(1))).scalars().first()
 
 
-async def directors_for(
+async def listed_directors(
     db: AsyncSession, ministries: dict[uuid.UUID, list[MinistryRef]]
 ) -> dict[uuid.UUID, User]:
-    """`director_for(club, None)` of a whole page of clubs, in one query. `ministries`: those of
-    each club."""
+    """Who the administration's list names as the director of each club of a page, in one query.
+    `ministries`: those of each club.
+
+    Not `director_for`: here a pending or rejected club still shows its founder, and a suspended
+    director is better than none. Of the directions of the whole club, one the administration
+    named goes before one the club invited; then an ACTIVE account; then the oldest. A club
+    without any lists the oldest director's account attached to it."""
+    directs = (ClubMembership.status == ACTIVE, ClubMembership.role == CLUB_DIRECTOR)
+    people = union_all(
+        select(ClubMembership.user_id).where(ClubMembership.club_id.in_(ministries), *directs),
+        select(User.id).where(User.organization_id.in_(ministries), User.role == CLUB_DIRECTOR),
+    )
     stmt = (
-        select(ClubMembership.club_id, ClubMembership.ministry_id, User)
-        .join(User, User.id == ClubMembership.user_id)
-        .where(
-            ClubMembership.club_id.in_(ministries),
-            ClubMembership.status == ACTIVE,
-            ClubMembership.role == CLUB_DIRECTOR,
-            *_MAY_BE_NAMED,
+        select(User, ClubMembership)
+        .outerjoin(ClubMembership, and_(ClubMembership.user_id == User.id, *directs))
+        .where(User.id.in_(people))
+        .order_by(User.created_at, User.id)
+    )
+    rows = (await db.execute(stmt)).all()
+
+    directions = [
+        (person, row)
+        for person, row in rows
+        if row is not None
+        and row.club_id in ministries
+        and (row.ministry_id is None or len(ministries[row.club_id]) < 2)
+    ]
+    directions.sort(
+        key=lambda pair: (
+            pair[0].club_approval_via is not None,
+            pair[0].status != "ACTIVE",
+            pair[1].started_at or pair[1].created_at,
+            pair[1].id,
         )
-        .order_by(*_OLDEST_FIRST)
     )
     found: dict[uuid.UUID, User] = {}
-    for club_id, ministry_id, person in (await db.execute(stmt)).all():
-        if ministry_id is None or len(ministries[club_id]) < 2:
-            found.setdefault(club_id, person)
+    for person, row in directions:
+        found.setdefault(row.club_id, person)
+    for person, _ in rows:
+        if person.role == CLUB_DIRECTOR and person.organization_id in ministries:
+            found.setdefault(person.organization_id, person)
     return found
 
 
