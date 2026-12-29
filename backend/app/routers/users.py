@@ -524,6 +524,27 @@ async def _get_portfolio_user_or_404(db: AsyncSession, actor: User, user_id: uui
     return target
 
 
+async def _may_read_club_attendance(
+    db: AsyncSession, actor: User, person: User, club_id: uuid.UUID
+) -> bool:
+    """May `actor`, already past the portfolio gate for `person`, read their attendance in THIS
+    club? The person, MASTER_GC and the approved guardian of a minor: any club. Otherwise the
+    administration: the clubs in its scope; and club staff or a reviewer: their own club only."""
+    if actor.id == person.id or is_master(actor):
+        return True
+    if profile_is_minor(person, has_guardian=True):
+        guardianship = select(Guardianship.id).where(
+            Guardianship.guardian_id == actor.id,
+            Guardianship.child_id == person.id,
+            Guardianship.consent_status == CONSENT_GRANTED,
+        )
+        if (await db.execute(guardianship.limit(1))).scalar_one_or_none() is not None:
+            return True
+    if is_admin_role(actor):
+        return await org_in_user_scope(db, actor, club_id)
+    return club_id == actor.organization_id
+
+
 @router.get("/{user_id}/attendance", response_model=PersonAttendance)
 async def get_user_attendance(
     user_id: uuid.UUID,
@@ -533,6 +554,8 @@ async def get_user_attendance(
     db: AsyncSession = Depends(get_db),
 ):
     target = await _get_portfolio_user_or_404(db, current_user, user_id)
+    if not await _may_read_club_attendance(db, current_user, target, club_id):
+        raise HTTPException(status.HTTP_404_NOT_FOUND, USER_NOT_FOUND)
     return await attendance_service.person_history(db, target.id, club_id, days)
 
 

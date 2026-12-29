@@ -101,6 +101,17 @@ async def _row(club: dict, membership_id: str, held_on: date) -> str:
     return str(meeting_id)
 
 
+async def _moved(factory, label: str, former: dict, current: dict) -> dict:
+    """A minor now in `current` who was in `former`, with one attendance row in each."""
+    person = await _child(factory, label, current)
+    ended = await _membership(person, former, status="ENDED")
+    person["former_meeting"] = await _row(former, ended, TODAY - timedelta(days=40))
+    person["current_meeting"] = await _row(
+        current, person["membership_id"], TODAY - timedelta(days=3)
+    )
+    return person
+
+
 async def _attendance(client, person_id: str, reader: dict, club: dict, **params):
     return await client.get(
         f"{USERS}/{person_id}/attendance",
@@ -130,7 +141,13 @@ async def world(client, factory):
             {"meeting_id": meeting_id, "held_on": held_on.isoformat(), "title": title,
              "status": status}
         )
-    return {"club": club, "other_club": other_club, "child": child, "history": history}
+    return {
+        "association": association,
+        "club": club,
+        "other_club": other_club,
+        "child": child,
+        "history": history,
+    }
 
 
 def _expected(world) -> dict:
@@ -238,3 +255,72 @@ async def test_a_guardian_reads_the_points(client, world):
     response = await _xp(client, child["id"], child["guardian"])
     assert response.status_code == 200, response.text
     assert response.json() == {key: mine[key] for key in ("xp", "by_source", "conduct")}
+
+
+def _meeting_ids(response) -> list[str]:
+    assert response.status_code == 200, response.text
+    return [row["meeting_id"] for row in response.json()["meetings"]]
+
+
+async def test_a_director_reads_only_their_own_club(client, factory, world):
+    former, current = world["club"], world["other_club"]
+    member = await _moved(factory, "moved", former, current)
+    stranger = await factory.user("moved-stranger")
+
+    own = await _attendance(client, member["id"], current["director"], current)
+    assert _meeting_ids(own) == [member["current_meeting"]]
+
+    refused = await _attendance(client, member["id"], current["director"], former)
+    assert refused.status_code == 404, refused.text
+    assert refused.json() == {"detail": "user_not_found"}
+    unknown = await _attendance(client, member["id"], stranger, former)
+    assert refused.content == unknown.content
+
+
+async def test_the_person_and_the_guardian_read_any_club(client, factory, world):
+    former, current = world["club"], world["other_club"]
+    member = await _moved(factory, "any-club", former, current)
+    # Being staff too takes nothing away from a guardian: the widest path they hold applies.
+    director_guardian = current["director"]
+    await execute(
+        "INSERT INTO guardianships (id, guardian_id, child_id, relationship, consent_status)"
+        " VALUES (gen_random_uuid(), :g, :c, 'PARENT', 'APPROVED')",
+        g=uuid.UUID(director_guardian["id"]),
+        c=uuid.UUID(member["id"]),
+    )
+
+    for reader in (member, member["guardian"], director_guardian):
+        for club, meeting in (
+            (former, member["former_meeting"]), (current, member["current_meeting"]),
+        ):
+            response = await _attendance(client, member["id"], reader, club)
+            assert _meeting_ids(response) == [meeting]
+
+
+async def test_the_hierarchy_reads_inside_its_scope(client, factory, world):
+    current = world["other_club"]
+    member = await _moved(factory, "scoped", world["club"], current)
+    administrator = await factory.user(
+        "association-admin", "ADMIN_ASSOCIATION", world["association"]["id"]
+    )
+    far_association = await factory.org("far-assoc", "association")
+    far_club = await club_with(factory, "far-club", [], far_association)
+
+    inside = await _attendance(client, member["id"], administrator, current)
+    assert _meeting_ids(inside) == [member["current_meeting"]]
+
+    outside = await _attendance(client, member["id"], administrator, far_club)
+    assert outside.status_code == 404, outside.text
+    assert outside.json() == {"detail": "user_not_found"}
+
+
+async def test_master_reads_any_club(client, factory, world):
+    former, current = world["club"], world["other_club"]
+    member = await _moved(factory, "mastered", former, current)
+    master = await factory.user("master", "MASTER_GC")
+
+    for club, meeting in (
+        (former, member["former_meeting"]), (current, member["current_meeting"]),
+    ):
+        response = await _attendance(client, member["id"], master, club)
+        assert _meeting_ids(response) == [meeting]
