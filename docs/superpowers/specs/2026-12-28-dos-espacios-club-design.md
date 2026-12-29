@@ -190,7 +190,8 @@ Los códigos de error son la cadena tal cual: `{"detail": "<código>"}`. Las rut
     `ministry {id, slug, name} | null`.
 - **C6. `GET /users/{user_id}/attendance?club_id=&days=`** (por omisión 90, máximo 365). Entra quien
   pasa `can_view_portfolio`, tal como está hoy (entre otros, la propia persona y su tutor aprobado);
-  no se le añade a nadie. Solo reuniones ya pasadas de ese club en las que la persona estaba en la
+  no se le añade a nadie. El personal de un club solo lee la asistencia de su propio club, y quien
+  administra la jerarquía, solo la de un club de su ámbito; fuera de eso, el mismo 404. Solo reuniones ya pasadas de ese club en las que la persona estaba en la
   lista. Devuelve `{"meetings": [{"meeting_id", "held_on", "title", "status"}], "totals":
   {"present", "late", "absent", "justified"}, "pct"}`; `status` es el valor guardado en la hoja:
   `PRESENT`, `LATE`, `ABSENT` o `JUSTIFIED`. Un club en el que la persona nunca estuvo en una lista

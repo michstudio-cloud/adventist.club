@@ -602,6 +602,9 @@ el suyo antes de los espacios.
   ámbito la alcanza; el director y los instructores en regla de su club (no la secretaría ni los consejeros), que además
   son quienes revisan sus especialidades de modalidad club; y su tutor **aprobado** mientras cuente como menor. A
   cualquier otro, 404 `user_not_found`, igual que si la cuenta no existiera.
+- La asistencia se autoriza además por club: la propia persona, `MASTER_GC` y su tutor aprobado (mientras cuente como
+  menor) piden cualquier club; el personal del club, sólo el suyo; la administración de la jerarquía, sólo uno de su
+  ámbito. Fuera de eso, el mismo 404.
 - `GET /users/guardianships/my-children`: un vínculo sin aprobar, o sobre quien ya no es menor, trae sólo el vínculo
   (`child_name` y los demás datos del menor en `null`, salvo `guardian_allows_avatar`, que va en `false`, y
   `pending_consents`, en `[]`). En los aprobados, el club y el estado salen
@@ -634,8 +637,6 @@ como un dominio más del club. Para evitarlo, borrarlas.
       sigue viendo (en `my-children`, en las dos lecturas nuevas y en el portafolio).
 - [ ] `GET /api/v1/users/{user_id}` contesta 403 para una persona que quien pregunta no puede ver y 404 para una que no
       existe, así que sigue revelando que la cuenta existe. Las dos lecturas nuevas no.
-- [ ] La asistencia se lee por persona, no por club: quien puede ver a la persona lee su historia en cualquier club en
-      cuya lista haya estado.
 - [ ] De entre el personal del club, en las dos lecturas nuevas la asistencia y los puntos de un miembro sólo los leen el
       director y los instructores; la secretaría y los consejeros no, aunque el diseño los cuenta como personal del
       espacio `admin`.
