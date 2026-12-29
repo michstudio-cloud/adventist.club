@@ -789,6 +789,13 @@ class ClubInvitation(Base):
     role: Mapped[str] = mapped_column(String(40))
     # FK to club_units arrives with 008d (E5).
     unit_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
+    # 040_ministry_reach.sql: the ministry the person joins (NULL: none).
+    ministry_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("ministries.id")
+    )
+    # 040: the cargo the person takes on accepting ('DIRECTOR_JA'), only for a CLUB_DIRECTOR
+    # without a ministry.
+    post: Mapped[str | None] = mapped_column(String(12))
     # Set on a nominal invitation: only that account may accept it.
     email: Mapped[str | None] = mapped_column(CITEXT)
     # SHA-256 of the token shown once to whoever created the invitation.
@@ -971,6 +978,10 @@ class ClubUnit(Base):
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
     club_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("organizations.id"))
     name: Mapped[str] = mapped_column(String(80))
+    # 040_ministry_reach.sql: NULL means a unit of the whole club.
+    ministry_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("ministries.id")
+    )
     # A warning, never a refusal: birthdays move people out of their bracket.
     min_age: Mapped[int | None] = mapped_column(SmallInteger)
     max_age: Mapped[int | None] = mapped_column(SmallInteger)
@@ -1213,6 +1224,10 @@ class ClubMeeting(Base):
         UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL")
     )
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    # 040_ministry_reach.sql: NULL means a meeting of the whole club.
+    ministry_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("ministries.id")
+    )
     # 036_meeting_sheet.sql: the frozen copy of the sheet settings (NULL until frozen).
     # none_as_null: None is SQL NULL, not the JSON `null` that `sheet IS NULL` would miss.
     sheet: Mapped[dict | None] = mapped_column(JSONB(none_as_null=True))
