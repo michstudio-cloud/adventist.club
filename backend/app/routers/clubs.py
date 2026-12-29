@@ -855,7 +855,8 @@ async def update_club_profile(
     """Meeting day and time, contact, whether the club takes join requests and (Bloque H)
     the description and logo of its public page (`GET /clubs/{id}/profile`).
     A whitelist inside `metadata_json.profile`: it never touches the name, the
-    location or the place of the club in the tree."""
+    location or the place of the club in the tree. An act of the whole club: 403
+    `club_wide_only` for whoever reaches one ministry."""
     club, _ = await _club_for_manager(db, current_user, club_id)
     changes = payload.model_dump(exclude_unset=True)
     if not changes:
@@ -864,6 +865,8 @@ async def update_club_profile(
         # 022: the logo is a column, and only the director or the association (or above)
         # changes it — the secretary edits the rest of the profile, never the logo.
         await club_logo.require_logo_rights(db, current_user, club)
+    await require_club_wide(db, current_user, club)
+    if "logo_url" in changes:
         club.logo_url = changes["logo_url"]
 
     metadata = dict(club.metadata_json or {})

@@ -866,8 +866,8 @@ async def can_award_xp(
 # ----------------------------------------------------------------------------
 # Bloque H: the club's secretariat — officers, «pasar lista» and the club's score.
 # ----------------------------------------------------------------------------
-# Titles only the direction hands out (spec H §1).
-DIRECTION_TITLES = ("DIRECTOR", "SUBDIRECTOR")
+# Titles the secretary never handles (spec H §1).
+DIRECTION_TITLES = ("DIRECTOR", "DIRECTOR_JA", "SUBDIRECTOR")
 # Who records the attendance of the whole club.
 ATTENDANCE_ROLES = (CLUB_DIRECTOR, CLUB_SECRETARY)
 
@@ -877,7 +877,7 @@ async def can_manage_officers(
 ) -> bool:
     """Name, edit or close a cargo (§1): the direction and the secretary of the club, and
     MASTER/the administration in scope — i.e. `can_manage_members`. The secretary names
-    every cargo except DIRECTOR and SUBDIRECTOR. A cargo is a title, never a permission."""
+    every cargo except those of the direction. A cargo is a title, never a permission."""
     if not await can_manage_members(db, actor, club):
         return False
     return not (actor.role == CLUB_SECRETARY and title in DIRECTION_TITLES)

@@ -30,6 +30,7 @@ from app.db import get_db, violated_constraint
 from app.deps import get_current_user, get_viewer_or_401, require_roles
 from app.models import ClubMembership, Ministry, Organization, User
 from app.rbac import can_decide_club, club_scope_paths, get_org_path, is_master, org_in_subtree
+from app.reach import require_club_wide
 from app.schemas.org import (
     CLUB_LIST_STATUSES,
     ORG_HIERARCHY,
@@ -595,7 +596,8 @@ async def set_club_location(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """The director pins (or corrects) where their own club meets. Admins in scope may too.
+    """The director pins (or corrects) where their own club meets (403 `club_wide_only` for
+    the direction of one ministry). Admins in scope may too.
 
     Since 022 the body may also carry the address Google Places named (`address`,
     `place_id`, `maps_url`) and the city / state / country it filled in; only what the body
@@ -607,6 +609,8 @@ async def set_club_location(
     admin_in_scope = current_user.role in ADMIN_ROLES and await can_decide_club(db, current_user, club)
     if not own and not admin_in_scope:
         raise HTTPException(status.HTTP_403_FORBIDDEN, "You can only set the location of your own club")
+    if own:
+        await require_club_wide(db, current_user, club)
     changes = payload.model_dump(exclude_unset=True)
     for column in ("latitude", "longitude", "address", "place_id", "maps_url", "city", "state", "country"):
         if column in changes:
@@ -676,12 +680,14 @@ async def propose_placement(
     db: AsyncSession = Depends(get_db),
 ):
     """The director declares their CHURCH — never the zone (decision D3). It
-    moves nothing: it writes the declaration the association will resolve."""
+    moves nothing: it writes the declaration the association will resolve. 403
+    `club_wide_only` for the direction of one ministry."""
     club = await _get_club_or_404(db, club_id)
     if not (current_user.organization_id == club.id and current_user.role == CLUB_DIRECTOR):
         raise HTTPException(
             status.HTTP_403_FORBIDDEN, "Sólo la dirección de ese club declara su iglesia"
         )
+    await require_club_wide(db, current_user, club)
     association = await placement.require_association(db, club)
     church = None
     if payload.church_id is not None:

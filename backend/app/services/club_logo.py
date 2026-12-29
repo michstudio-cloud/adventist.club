@@ -2,7 +2,8 @@
 
 Who changes it (owner, 2026-09-24): the club's DIRECTOR and the administration of its
 association or above (association, union, division, MASTER_GC) within their scope. Nobody
-else — not the secretary, not a zone coordinator, not a member.
+else — not the secretary, not a zone coordinator, not a member. The logo is the whole club's:
+a director who reaches one ministry does not change it (`app.reach`).
 
 What is stored: the square the browser already cropped (`lib/profile-image.ts`, kind
 `logo`): WebP — or PNG/JPEG when the browser cannot write WebP — at most 512×512 px and
@@ -19,6 +20,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import settings
 from app.models import Organization, User
 from app.rbac import is_master, org_in_user_scope
+from app.reach import require_club_wide
 from app.security import CLUB_DIRECTOR
 from app.services import placement, storage
 
@@ -57,6 +59,7 @@ async def can_change_logo(db: AsyncSession, actor: User, club: Organization) -> 
 async def require_logo_rights(db: AsyncSession, actor: User, club: Organization) -> None:
     if not await can_change_logo(db, actor, club):
         raise HTTPException(status.HTTP_403_FORBIDDEN, LOGO_FORBIDDEN)
+    await require_club_wide(db, actor, club)
     if club.status not in LIVE_STATUSES:
         raise HTTPException(status.HTTP_409_CONFLICT, CLUB_NOT_LIVE)
 

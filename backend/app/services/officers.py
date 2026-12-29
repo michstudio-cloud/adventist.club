@@ -15,6 +15,7 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import ClubMembership, ClubOfficer, Organization, User
+from app.reach import Reach
 from app.schemas.secretaria import OTHER_TITLE, OfficerOut
 from app.security import utcnow
 from app.services.audit import record_audit
@@ -75,8 +76,13 @@ def _rank(title: str) -> int:
 # Reads
 # ----------------------------------------------------------------------------
 async def list_officers(
-    db: AsyncSession, club_id: uuid.UUID, *, include_closed: bool = False
+    db: AsyncSession,
+    club_id: uuid.UUID,
+    *,
+    include_closed: bool = False,
+    reach: Reach | None = None,
 ) -> list[tuple[ClubOfficer, User]]:
+    """A cargo has the ministry of its holder's membership: only those within `reach`."""
     stmt = (
         select(ClubOfficer, User)
         .join(ClubMembership, ClubMembership.id == ClubOfficer.membership_id)
@@ -85,6 +91,8 @@ async def list_officers(
     )
     if not include_closed:
         stmt = stmt.where(active_condition(), ClubMembership.status == "ACTIVE")
+    if reach is not None:
+        stmt = stmt.where(reach.where(ClubMembership.ministry_id))
     rows = (await db.execute(stmt)).all()
     return sorted(
         rows,
@@ -110,8 +118,16 @@ async def titles_by_membership(
     return out
 
 
-async def get_officer(db: AsyncSession, club: Organization, officer_id: uuid.UUID) -> ClubOfficer:
+async def get_officer(
+    db: AsyncSession, club: Organization, officer_id: uuid.UUID, reach: Reach | None = None
+) -> ClubOfficer:
+    """404 for a cargo of another club, and for one whose holder is out of the caller's
+    `reach`."""
     stmt = select(ClubOfficer).where(ClubOfficer.id == officer_id, ClubOfficer.club_id == club.id)
+    if reach is not None:
+        stmt = stmt.join(ClubMembership, ClubMembership.id == ClubOfficer.membership_id).where(
+            reach.where(ClubMembership.ministry_id)
+        )
     officer = (await db.execute(stmt)).scalar_one_or_none()
     if officer is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, NOT_FOUND)

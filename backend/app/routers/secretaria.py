@@ -23,7 +23,7 @@ from app.rbac import (
     can_view_roster,
     profile_is_minor,
 )
-from app.reach import reach_of
+from app.reach import reach_of, require_club_wide
 from app.schemas.secretaria import (
     AttendanceSummary,
     AttendanceUpdate,
@@ -45,7 +45,7 @@ from app.schemas.secretaria import (
     UnitPlanIn,
     UnitPlanOut,
 )
-from app.security import STUDENT, utcnow
+from app.security import CLUB_SECRETARY, STUDENT, utcnow
 from app.services import attendance as attendance_service
 from app.services import club_score
 from app.services import meeting_plans
@@ -55,12 +55,15 @@ from app.services import ministries as ministry_service
 from app.services import officers as officer_service
 from app.services import placement
 from app.services import service_hours
+from app.services.invitations import DIRECTOR_JA
 
 router = APIRouter(prefix="/api/v1/clubs", tags=["secretaria"])
 
 NOT_ROSTER_DETAIL = "No tienes permiso para ver la nómina de este club"
 OFFICERS_FORBIDDEN = "No tienes permiso para gestionar los cargos de este club"
 DIRECTION_ONLY = "La secretaría no nombra los cargos de dirección ni subdirección"
+# A code the web app reads: the JA cargo is the administration's to change.
+DIRECTION_TITLE_FIXED = "direction_title_fixed"
 SCORE_FORBIDDEN = "No tienes permiso para ver la puntuación de este club"
 CLUB_NOT_FOUND = "Club no encontrado"
 
@@ -100,9 +103,13 @@ async def list_officers(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """The cargos in force (of active members); `include_closed=true` adds the history."""
+    """The cargos in force (of active members); `include_closed=true` adds the history. Those
+    within the caller's reach."""
     club = await _club_for_reader(db, current_user, club_id)
-    rows = await officer_service.list_officers(db, club.id, include_closed=include_closed)
+    reach = await reach_of(db, current_user, club)
+    rows = await officer_service.list_officers(
+        db, club.id, include_closed=include_closed, reach=reach
+    )
     return [officer_service.as_out(officer, member) for officer, member in rows]
 
 
@@ -133,15 +140,33 @@ async def create_officer(
     return officer_service.as_out(officer, member)
 
 
-async def _officer_and_member(
-    db: AsyncSession, club: Organization, officer_id: uuid.UUID
-) -> tuple[ClubOfficer, User]:
+async def _officer_to_change(
+    db: AsyncSession, actor: User, club_id: uuid.UUID, officer_id: uuid.UUID
+) -> ClubOfficer:
+    """A cargo `actor` may edit or close: one within their reach (404 otherwise) and of a title
+    they handle. The JA cargo is refused to every director of the club, whatever their reach."""
+    club = await membership_service.get_club(db, club_id)
+    if not await can_manage_members(db, actor, club):
+        raise HTTPException(status.HTTP_403_FORBIDDEN, OFFICERS_FORBIDDEN)
+    reach = await reach_of(db, actor, club)
     officer = await officer_service.get_officer(db, club, officer_id)
+    if (
+        officer.title == DIRECTOR_JA
+        and not reach.administration
+        and actor.role != CLUB_SECRETARY  # answered by the gate below, like every direction title
+    ):
+        raise HTTPException(status.HTTP_403_FORBIDDEN, DIRECTION_TITLE_FIXED)
+    officer = await officer_service.get_officer(db, club, officer_id, reach)
+    await _officer_gate(db, actor, club, officer.title)
+    return officer
+
+
+async def _holder(db: AsyncSession, officer: ClubOfficer) -> User:
     membership = await db.get(ClubMembership, officer.membership_id)
     member = await db.get(User, membership.user_id) if membership else None
     if member is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, officer_service.NOT_FOUND)
-    return officer, member
+    return member
 
 
 @router.patch("/{club_id}/officers/{officer_id}", response_model=OfficerOut)
@@ -154,11 +179,8 @@ async def update_officer(
     db: AsyncSession = Depends(get_db),
 ):
     """`until` and `custom_title` (only for OTRO). A different cargo is a new one."""
-    club = await membership_service.get_club(db, club_id)
-    if not await can_manage_members(db, current_user, club):
-        raise HTTPException(status.HTTP_403_FORBIDDEN, OFFICERS_FORBIDDEN)
-    officer, member = await _officer_and_member(db, club, officer_id)
-    await _officer_gate(db, current_user, club, officer.title)
+    officer = await _officer_to_change(db, current_user, club_id, officer_id)
+    member = await _holder(db, officer)
     changes = payload.model_dump(exclude_unset=True)
     if not changes:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "No hay nada que actualizar")
@@ -176,11 +198,7 @@ async def close_officer(
     db: AsyncSession = Depends(get_db),
 ):
     """Closes the cargo with `until = today`. Never a delete; idempotent."""
-    club = await membership_service.get_club(db, club_id)
-    if not await can_manage_members(db, current_user, club):
-        raise HTTPException(status.HTTP_403_FORBIDDEN, OFFICERS_FORBIDDEN)
-    officer = await officer_service.get_officer(db, club, officer_id)
-    await _officer_gate(db, current_user, club, officer.title)
+    officer = await _officer_to_change(db, current_user, club_id, officer_id)
     await officer_service.close(db, officer, actor=current_user, request=request)
     await db.commit()
 
@@ -413,10 +431,12 @@ async def update_sheet_settings(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """For whoever records the whole club (director and secretary), not a counselor."""
+    """For whoever records the whole club (director and secretary), not a counselor; 403
+    `club_wide_only` for a director or a secretary who reaches one ministry."""
     club = await membership_service.get_club(db, club_id)
     if (await attendance_service.recording_scope(db, current_user, club)).units is not None:
         raise HTTPException(status.HTTP_403_FORBIDDEN, attendance_service.FORBIDDEN)
+    await require_club_wide(db, current_user, club)
     saved = await meeting_sheet.update_settings(
         db, club=club, actor=current_user, payload=payload, request=request
     )
