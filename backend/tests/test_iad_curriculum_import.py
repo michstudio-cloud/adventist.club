@@ -6,6 +6,7 @@ The source is the invented one of tests/data/iad_curriculum. Each test loads it 
 """
 
 import contextlib
+import functools
 import hashlib
 import uuid
 from dataclasses import replace
@@ -712,6 +713,9 @@ _TEXT = "UPDATE program_requirement_texts SET {} WHERE requirement_id = " + _ROW
 _EXTRA = ("INSERT INTO program_requirements (program_id, section_id, position, label)"
           " SELECT program_id, section_id, 99, '{}' FROM program_requirements WHERE id = " + _ROW)
 _SECTION = "(SELECT id FROM program_sections WHERE program_id = " + _OF + " AND position = 1)"
+_PROGRAM = "UPDATE programs SET {} WHERE slug = %(prefix)s || '-amigo'"
+_TRANSLATION = "UPDATE program_translations SET {} WHERE program_id = " + _OF.format("amigo")
+_REQUIREMENT = "UPDATE program_requirements SET {} WHERE id = " + _ROW
 
 # one statement after a load -> what the only line says
 CHANGES = {
@@ -749,6 +753,44 @@ CHANGES = {
                               "amigo, sección {section}: hay un texto en «en»"),
     "inglés en el programa": ("INSERT INTO program_translations (program_id, locale, name) SELECT id, 'en', 'Other'"
                               " FROM programs WHERE slug = %(prefix)s || '-amigo'", "amigo: hay un texto en «en»"),
+    "tipo del programa": (_PROGRAM.format("kind = 'CURRICULUM'"), "amigo: el tipo no es CLASS"),
+    "quién inviste": (_PROGRAM.format("issuer_level = 'ASSOCIATION'"), "amigo: el nivel que inviste no es CLUB"),
+    "orden": (_PROGRAM.format("sort_order = 99"), "amigo: el orden no es 1"),
+    "fuente del programa": (_PROGRAM.format("source = NULL"), "amigo: la fuente no es mundoja.org"),
+    "enlace del programa": (_PROGRAM.format("source_url = 'https://example.org/'"),
+                            "amigo: el enlace de la fuente no es"),
+    "licencia del programa": (_PROGRAM.format("license = 'Otra'"), "amigo: la licencia no es"),
+    "nombre": (_PROGRAM.format("name = 'Otro'"), "amigo: el nombre no coincide"),
+    "nombre sin su prefijo": (_PROGRAM.format("name = 'Amigo'"), "amigo: el nombre no coincide"),
+    "traducción del nombre": (_TRANSLATION.format("name = 'Otro'"), "amigo: el nombre en es"),
+    "fuente de la traducción": (_TRANSLATION.format("source = 'otra'"), "amigo: la fuente en es"),
+    "enlace de la traducción": (_TRANSLATION.format("source_url = NULL"), "amigo: el enlace de la fuente en es"),
+    "licencia de la traducción": (_TRANSLATION.format("license = NULL"), "amigo: la licencia en es"),
+    # its description is None in the source too: the missing row is what differs
+    "sin traducción": ("DELETE FROM program_translations WHERE program_id = " + _OF.format("amigo"),
+                       "amigo: falta la traducción en es"),
+    "fuente de un requisito": (_TEXT.format("source = 'adventist.club'", "amigo", "I.1"),
+                               "amigo I.1: la fuente del texto no es mundoja.org"),
+    "enlace de un requisito": (_TEXT.format("source_url = NULL", "amigo", "I.1"),
+                               "amigo I.1: el enlace de la fuente del texto no es"),
+    "licencia de un requisito": (_TEXT.format("license = NULL", "amigo", "I.1"),
+                                 "amigo I.1: la licencia del texto no es"),
+    "evidencia de más": (_REQUIREMENT.format("evidence_required = true", "amigo", "I.1"),
+                         "amigo I.1: pide evidencia, y un requisito FREE no la pide"),
+    "horas": (_REQUIREMENT.format("kind = 'HOURS', target_quantity = 1, activity_category = 'SERVICE'",
+                                  "amigo", "III.1"),
+              "amigo III.1: es de tipo HOURS"),
+    "otro programa de destino": (
+        _REQUIREMENT.format("target_program_id = " + _OF.format("guia-mayor-instructor"), "guia-mayor-avanzado", "1.2"),
+        "guia-mayor-avanzado 1.2: no pide el programa guia-mayor"),
+    "sin programa de destino": (
+        _REQUIREMENT.format("kind = 'FREE', evidence_required = false, target_program_id = NULL",
+                            "guia-mayor-avanzado", "1.2"),
+        "guia-mayor-avanzado 1.2: no pide el programa guia-mayor"),
+    "un programa que la fuente no pide": (
+        _REQUIREMENT.format("kind = 'PROGRAM', evidence_required = true, target_program_id = "
+                            + _OF.format("companero"), "amigo", "I.1"),
+        "amigo I.1: pide un programa, y en la fuente no"),
 }
 
 
@@ -786,7 +828,13 @@ _BASE_CHANGES = {
     "tipo": ("UPDATE program_requirements SET kind = 'FREE', target_program_id = NULL WHERE id = " + _BASE,
              "amigo-de-la-naturaleza Base: no pide la clase básica"),
     "fuente": (_TEXT.format("source = 'mundoja.org'", "amigo-de-la-naturaleza", "Base"),
-               "amigo-de-la-naturaleza Base: la fuente del texto"),
+               "amigo-de-la-naturaleza Base: la fuente del texto no es adventist.club"),
+    "enlace": (_TEXT.format("source_url = 'https://example.org/'", "amigo-de-la-naturaleza", "Base"),
+               "amigo-de-la-naturaleza Base: el enlace de la fuente del texto debía quedar sin valor"),
+    "licencia": (_TEXT.format("license = 'Otra'", "amigo-de-la-naturaleza", "Base"),
+                 "amigo-de-la-naturaleza Base: la licencia del texto debía quedar sin valor"),
+    "evidencia": ("UPDATE program_requirements SET evidence_required = false WHERE id = " + _BASE,
+                  "amigo-de-la-naturaleza Base: no pide evidencia, y un requisito PROGRAM la pide"),
     "posición": ("UPDATE program_requirements SET position = 99 WHERE id = " + _BASE,
                  "amigo-de-la-naturaleza Base: está en la posición 99"),
     "borrada": ("DELETE FROM program_requirements WHERE id = " + _BASE, "amigo-de-la-naturaleza Base: falta"),
@@ -822,6 +870,37 @@ async def test_check_looks_at_the_highest_version_and_a_base_may_point_at_an_ear
     assert differences and all(line.startswith(f"{prefix}-amigo-v2") for line in differences)
 
 
+def _add_version(prefix: str, slug: str) -> None:
+    """An empty DRAFT above the only version of a program."""
+    _execute("INSERT INTO programs (ministry_id, kind, slug, name, version, previous_version_id)"
+             " SELECT ministry_id, kind, slug || '-v2', name, 2, id FROM programs WHERE slug = %s", f"{prefix}-{slug}")
+
+
+@requires_db
+async def test_check_passes_with_a_loaded_second_version(factory):
+    prefix, _ = load_drafts(factory, "segunda", publish=True)
+    for slug in ("amigo", "guia-mayor"):  # what asks for them is published and keeps pointing at the first version
+        _add_version(prefix, slug)
+    _, report = load_drafts(factory, "segunda")
+    assert (report["updated"], len(report["skipped_not_draft"])) == (2, 14)
+    assert _check(prefix) == []
+
+
+@requires_db
+async def test_check_compares_the_evidence_of_a_specialty_but_not_the_link(factory):
+    seed_honors(f"{factory.prefix}-enlace")
+    prefix, _ = load_drafts(factory, "enlace")
+    change = _REQUIREMENT.format("evidence_required = false", "amigo", "II.1")
+    with connect() as conn:
+        assert conn.execute(change, {"prefix": prefix}).rowcount == 1
+    [line] = _check(prefix)
+    assert line == f"{prefix}-amigo II.1: no pide evidencia, y un requisito HONOR la pide"
+    # which specialty, or none, depends on the honor catalogue: not compared
+    with connect() as conn:
+        conn.execute(_REQUIREMENT.format("kind = 'FREE', target_honor_id = NULL", "amigo", "II.1"), {"prefix": prefix})
+    assert _check(prefix) == []
+
+
 @requires_db
 async def test_check_reports_a_catalogue_that_was_never_loaded(factory):
     prefix = f"{factory.prefix}-nada"
@@ -848,8 +927,25 @@ def test_the_check_command_says_what_it_compared(monkeypatch, capsys):
     monkeypatch.setenv("DATABASE_URL", "postgresql://nowhere/none")
     monkeypatch.setattr(importer, "connect", lambda url: contextlib.nullcontext(Connection()))
     monkeypatch.setattr(importer, "check", lambda conn, programs: [])
+    monkeypatch.setattr(importer, "compared", lambda conn, programs: [(p.spec.slug, 1, "DRAFT", 1) for p in programs])
     importer.main(["--data-dir", str(FIXTURES), "--check"])
-    assert capsys.readouterr().out == "Sin diferencias: 16 programas, 32 requisitos de la fuente y 6 «Base».\n"
+    assert capsys.readouterr().out == (
+        "Sin diferencias: 16 programas (16 DRAFT), 32 requisitos de la fuente y 6 «Base».\n")
+
+
+@requires_db
+async def test_the_check_command_says_which_version_and_status_it_compared(factory, monkeypatch, capsys):
+    prefix, _ = load_drafts(factory, "estados", publish=True)
+    _add_version(prefix, "amigo")
+    load_drafts(factory, "estados")
+    _execute("UPDATE programs SET status = 'ARCHIVED' WHERE slug = %s", f"{prefix}-lider-juvenil")
+    monkeypatch.setenv("DATABASE_URL", TEST_DATABASE_URL)
+    for name in ("check", "compared"):
+        monkeypatch.setattr(importer, name, functools.partial(getattr(importer, name), prefix=prefix))
+    importer.main(["--data-dir", str(FIXTURES), "--check"])
+    assert capsys.readouterr().out.splitlines() == [
+        "Sin diferencias: 16 programas (1 DRAFT, 14 PUBLISHED, 1 ARCHIVED), 32 requisitos de la fuente y 6 «Base».",
+        f"{prefix}-amigo-v2: hay 2 versiones de este programa; se comparó la 2, que está en DRAFT."]
 
 
 def test_check_is_a_mode_of_its_own_and_needs_a_database(monkeypatch, capsys, tmp_path):

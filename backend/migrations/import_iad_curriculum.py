@@ -21,7 +21,7 @@ Rules:
     «a. …» for the first level, 4 spaces for the second and 6 for the third, without letters. No word of
     the source is changed;
   * label: the numeral of the section and the number of the requirement in it («II.3»); without a numeral,
-    the position of the section in the source («3.2»); in the seminars, always «S» and that position («S2.1»);
+    the position of the section in the source («3.2»); in the seminars, always «S» and that position («S1.1»);
   * a section without requirements is not written; the labels of the others do not move;
   * an advanced class begins with a requirement of our own, «Base», that asks for its basic class;
   * a PROGRAM requirement of the source points at a program only when PROGRAM_LINKS says so;
@@ -41,6 +41,8 @@ Rules:
     cada sentencia por separado anula el BEGIN y la guarda.
   * --check only reads: it compares what the database holds with what the source says, whatever the status
     of the programs, and lists what differs by slug, label and hash, never by text. Exit code 1 if anything does.
+    Not compared: whether a requirement is linked to an honor and to which one (it depends on the honor
+    catalogue), nor the code and the image of a program. See check().
 """
 # No `from __future__ import annotations` here: with it, @dataclass needs the module in sys.modules, and
 # the tests load this script by path.
@@ -808,16 +810,23 @@ class _StoredRequirement(NamedTuple):
     label: str
     section: str  # slug
     kind: str
+    evidence_required: bool
     target_program_id: uuid.UUID | None
-    text: str | None  # in `es`, as the next two
-    source: str | None
+    text: str | None  # in `es`, as the rest; None only when that row is missing
     instructions: str | None
+    source: str | None
+    source_url: str | None
+    license: str | None
 
 
 def check(conn, programs: list[Program], *, prefix: str = "") -> list[str]:
     """How the database differs from these programs, one line per difference; empty when it does not.
-    Of each program, the highest version, whatever its status. Kinds and targets are not compared, because
-    they depend on the honor catalogue; those of «Base» are. No line carries a text."""
+    Of each program, the highest version, whatever its status: see compared(). No line carries a text.
+    Compared: the fixed fields of the program and of its `es` translation, names and descriptions; the
+    sections; and of each requirement its place, its `es` text with source, link and license, the evidence
+    its stored kind asks for, the program it asks for (any version of it), and that its kind is one of KINDS.
+    Not compared, because they depend on the honor catalogue: whether a requirement is HONOR or FREE, and
+    its target honor. Nor are the code and the image, which a program that already existed keeps."""
     differences = []
     with conn.cursor() as cur:
         ministries = _ministries(cur, {p.spec.ministry for p in programs})
@@ -827,18 +836,30 @@ def check(conn, programs: list[Program], *, prefix: str = "") -> list[str]:
             if program_id is None:
                 differences.append(f"{slug}: no está en la base")
                 continue
-            base_ids = set()  # any version: a published advanced class keeps pointing at the one it was loaded with
-            if program.spec.base:
-                base = _tag(prefix, program.spec.base)
-                cur.execute("SELECT id FROM programs WHERE ministry_id = %s AND (slug = %s OR slug ~ %s)",
-                            (ministry_id, base, _versions(base)))
-                base_ids = {row[0] for row in cur.fetchall()}
+            # by slug of the table; any version: a published program keeps pointing at the one it was loaded with
+            targets = {target: {row[0] for row in _family(cur, ministry_id, _tag(prefix, target))}
+                       for target in {r.program_slug for r in program.requirements if r.program_slug}}
             cur.execute("SELECT slug FROM programs WHERE id = %s", (program_id,))
             slug = cur.fetchone()[0]  # the one of the version that is looked at
-            differences += _program_differences(cur, program, program_id, slug)
+            differences += _program_differences(cur, program, program_id, slug, _tag(prefix, program.spec.name, " "))
             differences += _section_differences(cur, program, program_id, slug)
-            differences += _requirement_differences(cur, program, program_id, slug, base_ids)
+            differences += _requirement_differences(cur, program, program_id, slug, targets)
     return differences
+
+
+def compared(conn, programs: list[Program], *, prefix: str = "") -> list[tuple[str, int, str, int]]:
+    """What check() looks at of each program that is stored: (slug, version, status, how many versions it has)."""
+    with conn.cursor() as cur:
+        ministries = _ministries(cur, {p.spec.ministry for p in programs})
+        families = [_family(cur, ministries[p.spec.ministry], _tag(prefix, p.spec.slug)) for p in programs]
+    return [(*family[0][1:], len(family)) for family in families if family]
+
+
+def _family(cur, ministry_id, slug: str) -> list[tuple]:
+    """(id, slug, version, status) of every version of a program, the highest first."""
+    cur.execute("SELECT id, slug, version, status FROM programs WHERE ministry_id = %s AND (slug = %s OR slug ~ %s)"
+                " ORDER BY version DESC", (ministry_id, slug, _versions(slug)))
+    return cur.fetchall()
 
 
 def _digest(text: str | None) -> str:
@@ -851,13 +872,38 @@ def _compare(what: str, stored: str | None, expected: str | None) -> list[str]:
     return [f"{what} no coincide (guardado {_digest(stored)}, fuente {_digest(expected)})"]
 
 
-def _program_differences(cur, program: Program, program_id, slug: str) -> list[str]:
-    cur.execute("SELECT p.authority, p.description, t.description FROM programs p LEFT JOIN program_translations t"
-                " ON t.program_id = p.id AND t.locale = %s WHERE p.id = %s", (LOCALE, program_id))
-    authority, description, translated = cur.fetchone()
-    differences = [] if authority == AUTHORITY else [f"{slug}: la autoridad no es {AUTHORITY}"]
+def _fixed(what: str, stored, expected) -> list[str]:
+    """For what is not a text: it says what it should be, and never what is stored."""
+    if stored == expected:
+        return []
+    return [f"{what} debía quedar sin valor" if expected is None else f"{what} no es {expected}"]
+
+
+def _program_differences(cur, program: Program, program_id, slug: str, name: str) -> list[str]:
+    spec = program.spec
+    cur.execute("SELECT kind, issuer_level, sort_order, authority, source, source_url, license, name, description"
+                " FROM programs WHERE id = %s", (program_id,))
+    *fixed, stored_name, description = cur.fetchone()
+    differences = []
+    for what, stored, expected in zip(
+            ("el tipo", "el nivel que inviste", "el orden", "la autoridad", "la fuente", "el enlace de la fuente",
+             "la licencia"),
+            fixed,
+            (spec.kind, spec.issuer_level, spec.sort_order, AUTHORITY, SOURCE, program.source_url, LICENSE)):
+        differences += _fixed(f"{slug}: {what}", stored, expected)
+    differences += _compare(f"{slug}: el nombre", stored_name, name)
     differences += _compare(f"{slug}: la descripción", description, program.description)
-    differences += _compare(f"{slug}: la descripción en {LOCALE}", translated, program.description)
+    cur.execute("SELECT name, description, source, source_url, license FROM program_translations"
+                " WHERE program_id = %s AND locale = %s", (program_id, LOCALE))
+    if translation := cur.fetchone():
+        translated_name, translated, source, source_url, license_ = translation
+        differences += _compare(f"{slug}: el nombre en {LOCALE}", translated_name, name)
+        differences += _compare(f"{slug}: la descripción en {LOCALE}", translated, program.description)
+        differences += _fixed(f"{slug}: la fuente en {LOCALE}", source, SOURCE)
+        differences += _fixed(f"{slug}: el enlace de la fuente en {LOCALE}", source_url, program.source_url)
+        differences += _fixed(f"{slug}: la licencia en {LOCALE}", license_, LICENSE)
+    else:
+        differences.append(f"{slug}: falta la traducción en {LOCALE}")
     cur.execute("SELECT locale FROM program_translations WHERE program_id = %s AND locale <> %s ORDER BY locale",
                 (program_id, LOCALE))
     return differences + [f"{slug}: hay un texto en «{locale}»" for locale, in cur.fetchall()]
@@ -887,9 +933,11 @@ def _section_differences(cur, program: Program, program_id, slug: str) -> list[s
                           for section, locale in cur.fetchall()]
 
 
-def _requirement_differences(cur, program: Program, program_id, slug: str, base_ids: set) -> list[str]:
-    cur.execute("SELECT r.position, r.label, s.slug, r.kind, r.target_program_id, t.description, t.source,"
-                " t.instructions FROM program_requirements r JOIN program_sections s ON s.id = r.section_id"
+def _requirement_differences(cur, program: Program, program_id, slug: str,
+                             targets: dict[str, set]) -> list[str]:
+    cur.execute("SELECT r.position, r.label, s.slug, r.kind, r.evidence_required, r.target_program_id, t.description,"
+                " t.instructions, t.source, t.source_url, t.license"
+                " FROM program_requirements r JOIN program_sections s ON s.id = r.section_id"
                 " LEFT JOIN program_requirement_texts t ON t.requirement_id = r.id AND t.locale = %s"
                 " WHERE r.program_id = %s ORDER BY r.position", (LOCALE, program_id))
     pending = [_StoredRequirement(*row) for row in cur.fetchall()]
@@ -908,12 +956,22 @@ def _requirement_differences(cur, program: Program, program_id, slug: str, base_
                 found.append(f"está en la posición {row.position} y en la fuente en la {requirement.position}")
             if row.section != section.slug:
                 found.append("está en otra sección")
-            if requirement.source == BASE_SOURCE:  # ours: it is only itself if it asks for the basic class
-                if row.kind != "PROGRAM" or row.target_program_id not in base_ids:
-                    found.append("no pide la clase básica")
-                if row.source != BASE_SOURCE:
-                    found.append(f"la fuente del texto no es {BASE_SOURCE}")
+            if row.kind not in KINDS:
+                found.append(f"es de tipo {row.kind}, que este importador no escribe")
+            if target := requirement.program_slug:
+                if row.kind != "PROGRAM" or row.target_program_id not in targets[target]:
+                    found.append("no pide la clase básica" if requirement.source == BASE_SOURCE
+                                 else f"no pide el programa {target}")
+            elif row.kind == "PROGRAM":
+                found.append("pide un programa, y en la fuente no")
+            if row.kind in KINDS and row.evidence_required != (row.kind != "FREE"):
+                found.append(f"pide evidencia, y un requisito {row.kind} no la pide" if row.evidence_required
+                             else f"no pide evidencia, y un requisito {row.kind} la pide")
             found += _compare("el texto", row.text, requirement.text)
+            if row.text is not None:
+                found += _fixed("la fuente del texto", row.source, requirement.source)
+                found += _fixed("el enlace de la fuente del texto", row.source_url, requirement.source_url)
+                found += _fixed("la licencia del texto", row.license, requirement.license)
             if row.instructions is not None:
                 found.append("tiene instrucciones, y la fuente no trae")
             if found:
@@ -1011,10 +1069,14 @@ def _main_sql_out(url: str, programs: list[Program], args: argparse.Namespace) -
 
 
 def _main_check(url: str, programs: list[Program]) -> None:
+    import psycopg
+
     try:
         with connect(url) as conn:
             conn.read_only = True
+            conn.isolation_level = psycopg.IsolationLevel.REPEATABLE_READ  # all the queries see the same moment
             differences = check(conn, programs)
+            looked_at = compared(conn, programs)
             conn.rollback()
     except ImportError_ as exc:
         sys.exit(f"ERROR: {exc}")
@@ -1023,8 +1085,13 @@ def _main_check(url: str, programs: list[Program]) -> None:
         sys.exit(1)
     requirements = [r for p in programs for r in p.requirements]
     base = sum(r.source == BASE_SOURCE for r in requirements)
-    print(f"Sin diferencias: {len(programs)} programas, {len(requirements) - base} requisitos de la fuente y"
-          f" {base} «{BASE_LABEL}».")
+    statuses = [status for _, _, status, _ in looked_at]
+    counts = ", ".join(f"{statuses.count(s)} {s}" for s in ("DRAFT", "PUBLISHED", "ARCHIVED") if s in statuses)
+    print(f"Sin diferencias: {len(programs)} programas ({counts}), {len(requirements) - base} requisitos de la fuente"
+          f" y {base} «{BASE_LABEL}».")
+    for slug, version, status, versions in looked_at:
+        if versions > 1:
+            print(f"{slug}: hay {versions} versiones de este programa; se comparó la {version}, que está en {status}.")
 
 
 def _print_report(report: dict) -> None:
