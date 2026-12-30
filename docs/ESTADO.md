@@ -834,6 +834,87 @@ quien llega a un solo ministerio.
 filas de otro. Una ruta nueva bajo un club la hace fallar hasta que alguien la ponga en su tabla o, con su razón, en la
 lista de las que no tienen nada que proteger.
 
+## Clases cargadas (importador) — listo, sin cargar en producción
+
+Spec: `docs/superpowers/specs/2026-12-29-clases-cargadas-design.md` (D1–D8 son de este repositorio; D9, de la app web).
+Plan: `docs/superpowers/plans/2026-12-29-clases-cargadas-backend.md`. Código: `backend/migrations/import_iad_curriculum.py`.
+**En producción no se ha cargado ni publicado nada.** No hay migración ni cambia el contrato del API.
+
+El importador compone como programas del catálogo, en español, las clases de la División Interamericana:
+
+| Ministerio | Programas |
+|---|---|
+| `pathfinders` | Las 6 clases básicas, de Amigo a Guía, y sus 6 avanzadas |
+| `master-guides` | Guía Mayor, Guía Mayor Avanzado y Guía Mayor Instructor |
+| `youth` | Líder Juvenil, con sus seminarios |
+
+- **Entran como borrador, y solo se reescriben borradores.** Por ministerio y `slug`, la última versión se reescribe en
+  su sitio (mismo id, código e imagen) si está en `DRAFT` y algo cambió; si no existe, se crea. Al reescribirla se van
+  sus textos en otros idiomas: queda solo `es`, y quien pida otro idioma recibe el español.
+- **Nunca toca** un programa `PUBLISHED` o `ARCHIVED`, las clases de Aventureros, las certificaciones `emc-*` ni los
+  borradores `ejemplo-*`. Por lo mismo, no sirve para corregir una clase que ya se publicó.
+- **Los textos no están aquí**, porque este repositorio es público: los archivos de la fuente viven en el de la app web,
+  que es privado, y la carpeta se pasa siempre a mano. Si falta un archivo, sobra uno o aparece un nivel que la tabla no
+  conoce, se detiene. Sus errores nombran archivo y posición, nunca el texto.
+
+**Cómo se corre** (desde `backend/`)
+
+```bash
+python migrations/import_iad_curriculum.py --data-dir CARPETA                    # sin DATABASE_URL: solo valida
+DATABASE_URL=... python migrations/import_iad_curriculum.py --data-dir CARPETA   # simulacro: ROLLBACK
+#   --commit                        escribe los borradores
+#   --commit --publish              y publica todos los borradores de la tabla
+#   --sql-out ARCHIVO [--publish]   no escribe en la base: deja el mismo cambio en un archivo SQL
+#   --check                         solo lee: compara lo guardado con la fuente
+psql -v ON_ERROR_STOP=1 -f ARCHIVO                                               # aplicar el archivo
+```
+
+- `--publish` hace las comprobaciones de `POST /programs/{id}/publish`; si una falla, no se escribe nada.
+- `--sql-out` se calcula sobre una copia de producción: así quien prepara la carga no necesita la credencial. **El archivo
+  se aplica en una sola ejecución y en una sola sesión**: una consola que confirma cada sentencia por separado anula el
+  `BEGIN` y la guarda. La guarda lo detiene sin escribir nada si los programas, los que piden o sus especialidades ya no
+  están como al calcularlo: entonces se vuelve a generar. Lleva los textos del currículo: no se guarda en ningún
+  repositorio público (dentro de una copia de este, el importador se niega a escribirlo).
+- `--check` sale con 1 si algo difiere, y lo nombra por `slug`, rótulo y huella. **Mira la versión más alta de cada
+  programa, sea cual sea su estado**: con un borrador nuevo por encima de una versión publicada, compara el borrador, no
+  lo que ven los clubes. No compara el tipo ni el destino de los requisitos (dependen del catálogo de especialidades),
+  salvo en «Base», ni el nombre del programa.
+
+**Cómo se guarda un requisito**
+
+- Uno de la fuente es una fila. Rótulo: el numeral de la sección y su número («II.3»); sin numeral, el orden de la sección
+  («3.2»); en los seminarios, con «S» delante.
+- Sus incisos van debajo de su texto, uno por renglón: «a. …» los de primer nivel y con sangría los de dentro. No se
+  cambia ninguna palabra de la fuente. «Elige dos» se queda en el texto: el API no lo comprueba.
+- **«Base»** es el único requisito nuestro (fuente `adventist.club`): el primero de cada avanzada, que pide su clase
+  básica, porque la fuente no la pide. Guía Mayor Avanzado pide Guía Mayor con un requisito que sí es de la fuente.
+- **Una especialidad se enlaza solo** si la fuente la pide como tal, nombra una sola, pide una sola y hay exactamente una
+  publicada en `pathfinders` con ese nombre. El informe lista las que nombra y no enlaza, con su motivo. Las que se piden
+  sin nombrar ninguna (por ejemplo, una a elegir) no salen en esa lista. Todas quedan `FREE`: las firma una persona.
+- **Las horas también son `FREE`.** Un requisito `HOURS` no lo puede firmar nadie: solo se cumple con horas registradas y
+  aprobadas, y dos en la misma clase contarían las mismas. Un club que empieza no podría terminar la clase.
+
+**El freno del otro importador.** `import_ay_classes.py` (las clases de la otra división, con los mismos `slug`) ya no
+reescribe un programa con `authority` `IAD`: avisa y sigue. **Un `import.sql` suyo generado antes de este cambio no lleva
+el freno y desharía la carga: se vuelve a generar, nunca se aplica.**
+
+**Sin verificar**
+
+- El ensayo completo (archivo SQL, `--check`, segunda corrida sin cambios, freno y publicación) se hizo con la fuente real
+  sobre una base local montada con los importadores de este repositorio, **no sobre una copia de producción**. Hay que
+  repetirlo en una copia antes de cargar.
+- `--check` en verde no dice nada de los tipos ni de los enlaces: esos se leen en el informe del simulacro.
+
+**Para cargarlas en producción:** simulacro y `--sql-out` sobre una copia reciente, ensayar ahí el archivo y `--check`,
+aplicarlo en producción sin `--publish`, y verlas en administración antes de publicar.
+
+**Pendiente del propietario**
+
+- [ ] El permiso de la División para estos textos. Se guardan marcados «permiso pendiente», como los de Aventureros.
+- [ ] Publicar las clases en producción: lo decide él después de verlas. Una vez publicadas, este importador ya no las
+      cambia.
+- [ ] Si las horas de servicio deben contarse solas (`HOURS`) cuando los clubes usen el registro de horas.
+
 ## Pendiente — backend
 
 - [ ] Firmas criptográficas reales con `issuer_keys` / `certificate_signatures` (hoy solo hash SHA-256; una imagen de firma **no** es una firma).
