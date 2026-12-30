@@ -92,6 +92,35 @@ def test_several_honors_without_or_are_all_required(honors, categories):
     assert found.choose == "all"
 
 
+def test_an_or_that_does_not_join_two_honors_leaves_them_all_required(honors, categories):
+    # The « o » sits inside another item of the list, between two names it does not join.
+    found = _mentions(
+        "Obtenga las siguientes especialidades:\na. Nudos\nb. Vida familiar\n"
+        "c. Primeros pasos (Cruz Azul o su equivalente)\nd. Orientación", honors, categories)
+    assert found.honors == ["Nudos", "Vida familiar", "Orientación"]
+    assert found.choose == "all"
+    # Nor does one far away, in another sentence between the two names.
+    found = _mentions(
+        "Obtén la especialidad de Nudos. Después lee un libro o mira un video sobre el tema y"
+        " completa la especialidad de Orientación.", honors, categories)
+    assert found.honors == ["Nudos", "Orientación"]
+    assert found.choose == "all"
+
+
+def test_an_or_with_a_short_joining_phrase_is_still_one_to_choose(honors, categories):
+    for text_ in ("Completar la especialidad de Nudos o la especialidad de Orientación.",
+                  "Completar la especialidad de Nudos, o bien la de Orientación.",
+                  "Completar la especialidad de Nudos u Orientación."):
+        found = _mentions(text_, honors, categories)
+        assert found.honors == ["Nudos", "Orientación"], text_
+        assert found.choose == "one", text_
+    # In «A, B o C» the last « o » makes the three alternatives.
+    found = _mentions("Completar la especialidad de Nudos, Orientación o Excursionismo.",
+                      honors, categories)
+    assert found.honors == ["Nudos", "Orientación", "Excursionismo"]
+    assert found.choose == "one"
+
+
 def test_one_of_the_following_is_one_to_choose(honors, categories):
     found = _mentions(
         "Completar una de las siguientes especialidades no obtenida previamente:\n"

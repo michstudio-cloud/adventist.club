@@ -62,6 +62,9 @@ QUALIFIERS = frozenset({"avanzado", "avanzada", "advanced", "avancado", "avance"
 LEVEL_WORDS = frozenset({"nivel", "level", "niveau"})
 DISJUNCTIONS = frozenset({"o", "or", "ou", "u"})
 JOINERS = DISJUNCTIONS | frozenset({"y", "e", "and", "et"})
+# «X o bien la de Y»: what may stand beside the « o » that offers two honors as alternatives.
+JOINING_WORDS = frozenset({"bien", "sea", "ya", "either", "else", "soit"})
+MAX_JOINING_WORDS = 6
 # A name that opens with one of these («La iglesia») is only read when written as a name.
 FUNCTION_WORDS = frozenset({
     "la", "el", "los", "las", "lo", "un", "una", "de", "del", "en", "y", "o", "a", "al",
@@ -275,6 +278,25 @@ def talks_about_honors(text: str | None) -> bool:
     return any(word in normalized for word in HONOR_WORDS)
 
 
+def _joined_by_or(gap: list[Token]) -> bool:
+    """Do the words between two honor names offer them as alternatives, and nothing else?
+
+    «X o Y», «X, o bien la de Y», «X o la especialidad de Y» do. An « o » that merely sits
+    somewhere between the two names — inside another item of the list, in a parenthesis, in
+    another sentence — does not: «c. Primeros auxilios (Cruz Roja o su equivalente)» between
+    «b. Mayordomía» and «d. Evangelismo personal» leaves both required."""
+    if not gap or len(gap) > MAX_JOINING_WORDS:
+        return False
+    return any(t.norm in DISJUNCTIONS for t in gap) and all(
+        t.norm in DISJUNCTIONS
+        or t.norm in FUNCTION_WORDS
+        or t.norm in JOINING_WORDS
+        or t.norm.startswith(HONOR_WORDS)
+        or len(t.norm) == 1 or t.norm.isdigit()  # the marker of the next item: «b.», «2.»
+        for t in gap
+    )
+
+
 def find_mentions(text: str | None, honors: NameIndex | None,
                   categories: NameIndex | None) -> Mentions:
     """The honors and categories `text` names, and whether they are alternatives."""
@@ -286,8 +308,7 @@ def find_mentions(text: str | None, honors: NameIndex | None,
     category_matches = _matches(tokens, categories) if ASKS_FOR_ONE_HONOR.search(normalized) else []
 
     alternatives = bool(ONE_OF.search(normalized)) or any(
-        any(t.norm in DISJUNCTIONS for t in tokens[a.end:b.start])
-        for a, b in zip(honor_matches, honor_matches[1:])
+        _joined_by_or(tokens[a.end:b.start]) for a, b in zip(honor_matches, honor_matches[1:])
     )
     return Mentions(
         honors=_unique(m.value for m in honor_matches),
