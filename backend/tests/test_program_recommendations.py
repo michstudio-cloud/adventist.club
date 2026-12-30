@@ -182,6 +182,14 @@ def test_no_false_positives_inside_other_proper_names_or_prose():
     # A list of one-word names, one per line, is still a list of names.
     assert find_mentions("Completar las siguientes especialidades:\nNudos\nFísica",
                          index, None).honors == ["nudos", "fisica"]
+    # A lone word inside a longer title joined by articles is part of that title, not an honor.
+    assert find_mentions("a. Obtén la especialidad de Nudos\nb. Leer un libro:\n      El Manual de"
+                         " la Física de la Iglesia, de la editorial.", index, None).honors == ["nudos"]
+    # ...but «Especialidad de Nudos», also with its capital, still names the honor.
+    assert find_mentions("Completar:\na. Especialidad de Nudos\nb. La Especialidad de Física",
+                         index, None).honors == ["nudos", "fisica"]
+    assert find_mentions("Completar las especialidades de Nudos y de Física.",
+                         index, None).honors == ["nudos", "fisica"]
 
 
 def test_two_categories_or_three_are_found(honors, categories):

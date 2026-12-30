@@ -70,6 +70,10 @@ FUNCTION_WORDS = frozenset({
     "la", "el", "los", "las", "lo", "un", "una", "de", "del", "en", "y", "o", "a", "al",
     "the", "of", "and", "an", "le", "les", "des", "du", "et", "os", "as", "da", "do",
 })
+# «Manual de la Herencia»: the words that tie a lone word to the capitalised one before it.
+TITLE_PARTICLES = frozenset({"de", "del", "la", "el", "los", "las", "of", "the", "da", "do",
+                             "du", "des", "le", "les"})
+MAX_TITLE_PARTICLES = 3
 # The text has to talk about honors at all before any name in it is read as one.
 HONOR_WORDS = ("especialidad", "honor", "honour", "specialite")
 ONE_OF = re.compile(
@@ -158,7 +162,24 @@ def _glued(tokens: list[Token], i: int) -> bool:
     return bool(
         (before is not None and before.capitalized and not before.opens_sentence)
         or (after is not None and after.capitalized)
+        or _in_a_title(tokens, i)
     )
+
+
+def _in_a_title(tokens: list[Token], i: int) -> bool:
+    """Is the lone word at `i` the tail of a title joined by articles: «Manual de la Herencia»?
+
+    Walks back over the articles and prepositions right before it; a capitalised word there
+    makes it a title — unless that word is «Especialidad» itself («Especialidad de Nudos»)."""
+    j = i
+    while j > 0 and tokens[j].follows_space and i - j < MAX_TITLE_PARTICLES:
+        previous = tokens[j - 1]
+        if previous.norm in TITLE_PARTICLES and not previous.capitalized:
+            j -= 1
+            continue
+        return (j < i and previous.capitalized and not previous.opens_sentence
+                and not previous.norm.startswith(HONOR_WORDS))
+    return False
 
 
 def name_key(name: str) -> tuple[str, ...]:
