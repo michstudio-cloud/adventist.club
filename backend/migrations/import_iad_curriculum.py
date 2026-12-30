@@ -1,11 +1,13 @@
 """Compose the classes of the Inter-American Division (Amigo … Guía with their advanced classes, Guía
 Mayor, its two follow-ups and Líder Juvenil) as programs of the catalogue (012_programs.sql), in Spanish.
 
-    python import_iad_curriculum.py --data-dir CARPETA      # valida y dice qué escribiría
+    pip install "psycopg[binary]"
+    python import_iad_curriculum.py --data-dir CARPETA                             # sin base: solo valida
+    DATABASE_URL=... python import_iad_curriculum.py --data-dir CARPETA            # simulacro: ROLLBACK
+    DATABASE_URL=... python import_iad_curriculum.py --data-dir CARPETA --commit   # escribe (BORRADOR)
 
 The texts are NOT in this repository, which is public: the folder with the JSON files is always given
-by hand and has no default. Nothing is downloaded here. For now this script only validates the source
-and prints what it would write: it does not open a database.
+by hand and has no default. Nothing is downloaded here.
 
 Rules:
   * the folder must be exactly the one the table PROGRAMS was written for: a missing file, a new one or
@@ -19,18 +21,27 @@ Rules:
   * a section without requirements is not written; the labels of the others do not move;
   * an advanced class begins with a requirement of our own, «Base», that asks for its basic class;
   * a PROGRAM requirement of the source points at a program only when PROGRAM_LINKS says so;
-  * an honor may be linked only when the source asks for it as an honor, names a single one and wants one.
+  * an honor may be linked only when the source asks for it as an honor, names a single one and wants one;
+    it is linked when exactly one PUBLISHED honor of `pathfinders` has that name (without case or accents),
+    whatever ministry the program is of. The report lists the ones that were not linked, and why;
+  * everything else is FREE, hours included: nobody can sign an HOURS requirement;
+  * by (ministry, slug): the latest version is rewritten in place while it is a DRAFT, keeping its id, code
+    and image, and only when what would be written changed or another importer wrote it since (content
+    hash in audit_log, action PROGRAM_IMPORT). A PUBLISHED or ARCHIVED program is never touched.
 """
 # No `from __future__ import annotations` here: with it, @dataclass needs the module in sys.modules, and
 # the tests load this script by path.
 import argparse
+import hashlib
 import json
 import os
 import pathlib
 import re
 import sys
 import unicodedata
+import uuid
 from dataclasses import dataclass
+from typing import NamedTuple
 
 IMPORTER = "import_iad_curriculum"
 AUDIT_ACTION = "PROGRAM_IMPORT"
@@ -390,26 +401,304 @@ def honor_candidate(requirement: Requirement) -> tuple[str | None, str | None]:
 
 
 # ----------------------------------------------------------------------------
+# Database: plan() reads and decides, run() writes
+# ----------------------------------------------------------------------------
+KINDS = ("FREE", "HONOR", "PROGRAM")
+
+
+class Statement(NamedTuple):
+    """Always executed with its params: `%%` is a literal %."""
+    sql: str
+    params: tuple
+
+
+@dataclass
+class Plan:
+    statements: list[Statement]
+    report: dict
+    # One per program, in order: ministry_id, ministry, slug, id, status and updated_at (as the database had
+    # them, None if it did not exist), action and targets {"honors": ids, "programs": ids}.
+    found: list[dict]
+
+
+def connect(url: str):
+    import psycopg
+
+    return psycopg.connect(url.replace("postgresql+asyncpg://", "postgresql://"))
+
+
+def normalise(name: str) -> str:
+    """To compare names of honors: no case, no accents, single spaces."""
+    plain = "".join(c for c in unicodedata.normalize("NFKD", name) if not unicodedata.combining(c))
+    return " ".join(plain.casefold().split())
+
+
+def _md5_id(text: str) -> uuid.UUID:
+    return uuid.UUID(hashlib.md5(text.encode()).hexdigest())
+
+
+def section_id(program_id, slug) -> uuid.UUID:
+    return _md5_id(f"{program_id}:section:{slug}")
+
+
+def requirement_id(program_id, position) -> uuid.UUID:
+    return _md5_id(f"{program_id}:requirement:{position}")
+
+
+def _tag(prefix: str, value: str, sep: str = "-") -> str:
+    return f"{prefix}{sep}{value}" if prefix else value
+
+
+def plan(conn, programs: list[Program], *, operator: str | None = None, prefix: str = "") -> Plan:
+    """What has to be written for the database to have these programs. It only reads.
+    `prefix` exists for the tests: it tags the slugs, codes and names of the programs and the names of the
+    honors that are looked up, so the test cleanup removes what they create."""
+    operator = operator or IMPORTER
+    result = Plan([], {"created": 0, "updated": 0, "unchanged": 0, "skipped_not_draft": [], "programs": []}, [])
+    program_ids = {}  # by slug of the table: a basic class goes before the programs that ask for it
+    with conn.cursor() as cur:
+        ministries = _ministries(cur, {p.spec.ministry for p in programs} | {HONOR_MINISTRY})
+        honors = _honors(cur, ministries[HONOR_MINISTRY])
+        for program in programs:
+            spec, slug = program.spec, _tag(prefix, program.spec.slug)
+            ministry_id = ministries[spec.ministry]
+            content, not_linked = _content(program, slug, honors, program_ids, prefix)
+            digest = hashlib.sha256(
+                json.dumps(content, sort_keys=True, ensure_ascii=False, default=str).encode()).hexdigest()
+            stored_id, status, updated_at = _stored(cur, ministry_id, slug)
+            program_id = program_ids[spec.slug] = stored_id or uuid.uuid4()
+            if stored_id is None:
+                action = "created"
+            elif status != "DRAFT":
+                action = "skipped"
+            else:
+                action = "unchanged" if _last_import(cur, stored_id) == (IMPORTER, digest) else "updated"
+
+            if action == "created":
+                result.statements.append(_insert_program(program_id, ministry_id, _tag(prefix, spec.code), content))
+            elif action == "updated":
+                result.statements.extend(_rewrite_program(program_id, content))
+            if action in ("created", "updated"):
+                result.statements.extend(_insert_content(program_id, content))
+                result.statements.append(_audit(program_id, action, operator, spec.ministry, slug, digest,
+                                                len(program.requirements)))
+            if action == "skipped":
+                result.report["skipped_not_draft"].append(f"{slug} ({status})")
+            else:
+                result.report[action] += 1
+
+            rows = [row for section in content["sections"] for row in section["requirements"]]
+            result.report["programs"].append({
+                "ministry": spec.ministry, "slug": slug, "action": action, "sections": len(program.sections),
+                "requirements": len(rows), "kinds": {kind: sum(r["kind"] == kind for r in rows) for kind in KINDS},
+                "honors_not_linked": not_linked})
+            result.found.append({
+                "ministry_id": ministry_id, "ministry": spec.ministry, "slug": slug, "id": stored_id,
+                "status": status, "updated_at": updated_at, "action": action,
+                "targets": {"honors": {r["target_honor_id"] for r in rows if r["target_honor_id"]},
+                            "programs": {r["target_program_id"] for r in rows if r["target_program_id"]}}})
+    return result
+
+
+def run(conn, programs: list[Program], *, operator: str | None = None, prefix: str = "") -> dict:
+    """Write the plan inside the caller's transaction (the caller commits or rolls back)."""
+    planned = plan(conn, programs, operator=operator, prefix=prefix)
+    with conn.cursor() as cur:
+        for statement in planned.statements:
+            cur.execute(statement.sql, statement.params)
+    return planned.report
+
+
+def _ministries(cur, slugs: set[str]) -> dict[str, uuid.UUID]:
+    cur.execute("SELECT slug, id FROM ministries WHERE slug = ANY(%s)", (sorted(slugs),))
+    ids = dict(cur.fetchall())
+    if missing := sorted(slugs - set(ids)):
+        raise ImportError_("no existen los ministerios: " + ", ".join(missing))
+    return ids
+
+
+def _honors(cur, ministry_id) -> dict[str, list[tuple[uuid.UUID, str]]]:
+    """(id, status) of every honor of the ministry, by normalised name."""
+    honors: dict[str, list[tuple[uuid.UUID, str]]] = {}
+    cur.execute("SELECT name, id, status FROM honors WHERE ministry_id = %s", (ministry_id,))
+    for name, honor_id, status in cur.fetchall():
+        honors.setdefault(normalise(name), []).append((honor_id, status))
+    return honors
+
+
+def _stored(cur, ministry_id, slug: str) -> tuple:
+    """(id, status, updated_at) of the latest version of the program: `slug` or `slug-vN`."""
+    cur.execute("SELECT id, status, updated_at FROM programs WHERE ministry_id = %s AND (slug = %s OR slug ~ %s)"
+                " ORDER BY version DESC LIMIT 1", (ministry_id, slug, "^" + re.escape(slug) + "-v[0-9]+$"))
+    return cur.fetchone() or (None, None, None)
+
+
+def _last_import(cur, program_id) -> tuple | None:
+    """(importer, content hash) of the last import of the program, whoever made it."""
+    cur.execute("SELECT metadata_json->>'importer', metadata_json->>'content_hash' FROM audit_log"
+                " WHERE action = %s AND entity_type = 'PROGRAM' AND entity_id = %s"
+                " ORDER BY created_at DESC LIMIT 1", (AUDIT_ACTION, str(program_id)))
+    return cur.fetchone()
+
+
+def _find_honor(requirement: Requirement, honors: dict, prefix: str) -> tuple[uuid.UUID | None, str | None]:
+    """(id of the honor it is linked to, None) or (None, why it is not; None if it names none)."""
+    name, reason = honor_candidate(requirement)
+    if name is None:
+        return None, reason
+    same_name = honors.get(normalise(_tag(prefix, name, " ")), [])
+    published = [honor_id for honor_id, status in same_name if status == "PUBLISHED"]
+    if len(published) == 1:
+        return published[0], None
+    if published:
+        return None, f"hay {len(published)} publicadas con ese nombre"
+    return None, "no está publicada" if same_name else "no está en el catálogo"
+
+
+def _content(program: Program, slug: str, honors: dict, program_ids: dict, prefix: str) -> tuple[dict, list[dict]]:
+    """(what is written of a program, the honors it names and does not link). The first is what the hash is
+    made of, so it has everything but the code, the image and the ids of the program's own rows."""
+    spec, sections, not_linked = program.spec, [], []
+    for section in program.sections:
+        rows = []
+        for requirement in section.requirements:
+            honor_id, reason = _find_honor(requirement, honors, prefix)
+            if requirement.program_slug:
+                kind, honor_id = "PROGRAM", None
+            else:
+                kind = "HONOR" if honor_id else "FREE"
+            if requirement.honors and kind != "HONOR":
+                not_linked.append({"label": requirement.label, "honors": list(requirement.honors), "reason": reason})
+            rows.append({
+                "position": requirement.position, "label": requirement.label, "kind": kind,
+                "evidence_required": kind != "FREE", "target_honor_id": honor_id,
+                "target_program_id": program_ids[requirement.program_slug] if kind == "PROGRAM" else None,
+                "text": requirement.text, "source": requirement.source, "source_url": requirement.source_url,
+                "license": requirement.license})
+        sections.append({"slug": section.slug, "name": section.name, "requirements": rows})
+    return {
+        "ministry": spec.ministry, "slug": slug, "kind": spec.kind, "name": _tag(prefix, spec.name, " "),
+        "description": program.description, "sort_order": spec.sort_order, "authority": AUTHORITY,
+        "issuer_level": spec.issuer_level, "source": SOURCE, "source_url": program.source_url, "license": LICENSE,
+        "locale": LOCALE, "sections": sections}, not_linked
+
+
+# The columns of `programs` that every write sets.
+_PROGRAM_FIELDS = ("kind", "name", "description", "sort_order", "authority", "issuer_level", "source", "source_url",
+                   "license")
+
+
+def _insert_program(program_id, ministry_id, code: str, content: dict) -> Statement:
+    return Statement(
+        f"INSERT INTO programs (id, ministry_id, slug, code, status, version, {', '.join(_PROGRAM_FIELDS)})"
+        f" VALUES (%s, %s, %s, %s, 'DRAFT', 1, {', '.join(['%s'] * len(_PROGRAM_FIELDS))})",
+        (program_id, ministry_id, content["slug"], code, *(content[field] for field in _PROGRAM_FIELDS)))
+
+
+def _rewrite_program(program_id, content: dict) -> list[Statement]:
+    """A DRAFT was never enrolled in: its content is deleted (requirements and texts cascade from the
+    sections) and written again."""
+    return [
+        Statement("DELETE FROM program_sections WHERE program_id = %s", (program_id,)),
+        Statement("DELETE FROM program_translations WHERE program_id = %s", (program_id,)),
+        Statement(f"UPDATE programs SET {', '.join(f'{field} = %s' for field in _PROGRAM_FIELDS)}, updated_at = now()"
+                  " WHERE id = %s", (*(content[field] for field in _PROGRAM_FIELDS), program_id)),
+    ]
+
+
+def _insert_content(program_id, content: dict) -> list[Statement]:
+    statements = [Statement(
+        "INSERT INTO program_translations (program_id, locale, name, description, source, source_url, license)"
+        " VALUES (%s, %s, %s, %s, %s, %s, %s)",
+        (program_id, content["locale"], content["name"], content["description"], content["source"],
+         content["source_url"], content["license"]))]
+    for position, section in enumerate(content["sections"], start=1):
+        in_section = section_id(program_id, section["slug"])
+        statements.append(Statement(
+            "INSERT INTO program_sections (id, program_id, position, slug, name) VALUES (%s, %s, %s, %s, %s)",
+            (in_section, program_id, position, section["slug"], section["name"])))
+        statements.append(Statement(
+            "INSERT INTO program_section_translations (section_id, locale, name) VALUES (%s, %s, %s)",
+            (in_section, content["locale"], section["name"])))
+        for row in section["requirements"]:
+            row_id = requirement_id(program_id, row["position"])
+            statements.append(Statement(
+                "INSERT INTO program_requirements (id, program_id, section_id, position, label, kind,"
+                " evidence_required, target_honor_id, target_program_id) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)",
+                (row_id, program_id, in_section, row["position"], row["label"], row["kind"],
+                 row["evidence_required"], row["target_honor_id"], row["target_program_id"])))
+            statements.append(Statement(
+                "INSERT INTO program_requirement_texts (requirement_id, locale, description, source, source_url,"
+                " license) VALUES (%s, %s, %s, %s, %s, %s)",
+                (row_id, content["locale"], row["text"], row["source"], row["source_url"], row["license"])))
+    return statements
+
+
+def _audit(program_id, action: str, operator: str, ministry: str, slug: str, digest: str,
+           requirements: int) -> Statement:
+    return Statement(
+        "INSERT INTO audit_log (action, entity_type, entity_id, user_email, details, metadata_json)"
+        " VALUES (%s, 'PROGRAM', %s, %s, %s, %s::jsonb)",
+        (AUDIT_ACTION, str(program_id), operator, f"{action}: {ministry}/{slug} ({IMPORTER})",
+         json.dumps({"importer": IMPORTER, "slug": slug, "content_hash": digest, "requirements": requirements})))
+
+
+# ----------------------------------------------------------------------------
 # Command line
 # ----------------------------------------------------------------------------
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--data-dir", required=True, type=pathlib.Path,
                         help="carpeta con los JSON de la fuente (no están en este repositorio)")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--dry-run", action="store_true", help="por defecto: todo en una transacción y ROLLBACK")
+    mode.add_argument("--commit", action="store_true", help="escribe en DATABASE_URL")
+    parser.add_argument("--operator", default=os.environ.get("USER"), help="quién importa (audit_log)")
     args = parser.parse_args(argv)
+    url = os.environ.get("DATABASE_URL")
+    if args.commit and not url:
+        sys.exit("Set DATABASE_URL")
     try:
         programs = build(load(args.data_dir.expanduser()))
     except ImportError_ as exc:
         sys.exit(f"ERROR: {exc}")
-    for program in programs:
-        print(f"{program.spec.ministry}/{program.spec.slug}: {len(program.sections)} secciones,"
-              f" {len(program.requirements)} requisitos")
+    if url:
+        with connect(url) as conn:
+            try:
+                report = run(conn, programs, operator=args.operator)
+            except ImportError_ as exc:
+                conn.rollback()
+                sys.exit(f"ERROR: {exc}")
+            if args.commit:
+                conn.commit()
+            else:
+                conn.rollback()
+        _print_report(report)
+    else:
+        for program in programs:
+            print(f"{program.spec.ministry}/{program.spec.slug}: {len(program.sections)} secciones,"
+                  f" {len(program.requirements)} requisitos")
     for stem, reason in SKIPPED.items():
         print(f"{stem}: no se carga ({reason})")
     print(f"Total: {len(programs)} programas, {sum(len(p.sections) for p in programs)} secciones,"
           f" {sum(len(p.requirements) for p in programs)} requisitos")
-    if not os.environ.get("DATABASE_URL"):
+    if not url:
         print("Sin DATABASE_URL: solo se validaron los datos.")
+    elif not args.commit:
+        print("SIMULACRO: nada se ha escrito (ROLLBACK). Repite con --commit.")
+
+
+def _print_report(report: dict) -> None:
+    for program in report["programs"]:
+        kinds = ", ".join(f"{kind} {count}" for kind, count in program["kinds"].items())
+        print(f"{program['ministry']}/{program['slug']}: {program['action']}, {program['sections']} secciones,"
+              f" {program['requirements']} requisitos, {kinds}")
+        for item in program["honors_not_linked"]:
+            print(f"    sin enlazar {item['label']}: {', '.join(item['honors'])} ({item['reason']})")
+    print(f"created {report['created']}, updated {report['updated']}, unchanged {report['unchanged']},"
+          f" skipped {len(report['skipped_not_draft'])}")
+    if report["skipped_not_draft"]:
+        print("No se tocan, porque no son borradores: " + ", ".join(report["skipped_not_draft"]))
 
 
 if __name__ == "__main__":
