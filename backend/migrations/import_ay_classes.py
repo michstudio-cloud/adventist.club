@@ -24,6 +24,8 @@ Rules (same as import_programs.py, spec §7 and D2):
     are recreated with ids derived from the program id, so a rerun leaves identical rows);
   * a PUBLISHED or ARCHIVED program is NEVER touched: the SQL skips it with a NOTICE (use
     import_programs.py, which creates the next version as a draft, if the content changed);
+  * a program with authority 'IAD' is NEVER touched either, DRAFT or not: import_iad_curriculum.py
+    loaded it under the same slug, and rewriting it here would undo that load;
   * a language is loaded for a program only when it has a text for EVERY requirement;
   * a target that does not exist in the catalogue makes the whole transaction fail loudly.
 """
@@ -280,17 +282,22 @@ def _program_sql(program: dict, source: str, license_: str, operator: str) -> st
         f" {sum(1 for _ in _requirements(program))} requisitos, idiomas {locales}",
         "DO $$",
         "DECLARE",
-        "  v_ministry uuid; v_honors uuid; v_program uuid; v_status text; v_action text;",
+        "  v_ministry uuid; v_honors uuid; v_program uuid; v_status text; v_authority text; v_action text;",
         "  v_section uuid; v_requirement uuid; v_target uuid;",
         "BEGIN",
         f"  SELECT id INTO v_ministry FROM ministries WHERE slug = {q(program['ministry'])};",
         f"  SELECT id INTO v_honors FROM ministries WHERE slug = {q(HONOR_MINISTRY)};",
-        "  SELECT id, status INTO v_program, v_status FROM programs",
+        "  SELECT id, status, authority INTO v_program, v_status, v_authority FROM programs",
         f"   WHERE ministry_id = v_ministry AND (slug = {q(slug)} OR slug ~ {q(_slug_regex(slug))})",
         "   ORDER BY version DESC LIMIT 1;",
         "  IF v_program IS NOT NULL AND v_status <> 'DRAFT' THEN",
         "    RAISE NOTICE '%: la versión vigente está % y no se toca (import_programs.py crea la siguiente versión)',",
         f"      {q(slug)}, v_status;",
+        "    RETURN;",
+        "  END IF;",
+        "  IF v_program IS NOT NULL AND v_authority = 'IAD' THEN",
+        "    RAISE NOTICE '%: es de la División Interamericana (IAD) y no se toca',",
+        f"      {q(slug)};",
         "    RETURN;",
         "  END IF;",
         "  IF v_program IS NULL THEN",
