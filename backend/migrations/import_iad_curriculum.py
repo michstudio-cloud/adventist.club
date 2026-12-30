@@ -5,6 +5,7 @@ Mayor, its two follow-ups and Líder Juvenil) as programs of the catalogue (012_
     python import_iad_curriculum.py --data-dir CARPETA                             # sin base: solo valida
     DATABASE_URL=... python import_iad_curriculum.py --data-dir CARPETA            # simulacro: ROLLBACK
     DATABASE_URL=... python import_iad_curriculum.py --data-dir CARPETA --commit   # escribe (BORRADOR)
+    ... --commit --publish                                                         # y publica los borradores
 
 The texts are NOT in this repository, which is public: the folder with the JSON files is always given
 by hand and has no default. Nothing is downloaded here.
@@ -27,7 +28,9 @@ Rules:
   * everything else is FREE, hours included: nobody can sign an HOURS requirement;
   * by (ministry, slug): the latest version is rewritten in place while it is a DRAFT, keeping its id, code
     and image, and only when what would be written changed or another importer wrote it since (content
-    hash in audit_log, action PROGRAM_IMPORT). A PUBLISHED or ARCHIVED program is never touched.
+    hash in audit_log, action PROGRAM_IMPORT). A PUBLISHED or ARCHIVED program is never touched;
+  * --publish publishes every program of the table that is a DRAFT after the load, changed or not, with
+    the checks of the publish route. If one of them fails, nothing is written.
 """
 # No `from __future__ import annotations` here: with it, @dataclass needs the module in sys.modules, and
 # the tests load this script by path.
@@ -449,13 +452,16 @@ def _tag(prefix: str, value: str, sep: str = "-") -> str:
     return f"{prefix}{sep}{value}" if prefix else value
 
 
-def plan(conn, programs: list[Program], *, operator: str | None = None, prefix: str = "") -> Plan:
+def plan(conn, programs: list[Program], *, operator: str | None = None, prefix: str = "",
+         publish: bool = False) -> Plan:
     """What has to be written for the database to have these programs. It only reads.
     `prefix` exists for the tests: it tags the slugs, codes and names of the programs and the names of the
     honors that are looked up, so the test cleanup removes what they create."""
     operator = operator or IMPORTER
-    result = Plan([], {"created": 0, "updated": 0, "unchanged": 0, "skipped_not_draft": [], "programs": []}, [])
+    result = Plan([], {"created": 0, "updated": 0, "unchanged": 0, "published": 0, "skipped_not_draft": [],
+                       "programs": []}, [])
     program_ids = {}  # by slug of the table: a basic class goes before the programs that ask for it
+    published = set()  # ids of the programs that are, or will be at this point of the run, PUBLISHED
     with conn.cursor() as cur:
         ministries = _ministries(cur, {p.spec.ministry for p in programs} | {HONOR_MINISTRY})
         honors = _honors(cur, ministries[HONOR_MINISTRY])
@@ -490,6 +496,13 @@ def plan(conn, programs: list[Program], *, operator: str | None = None, prefix: 
                 result.report[action] += 1
 
             rows = [row for section in content["sections"] for row in section["requirements"]]
+            if publish and action != "skipped":  # what is not skipped is a DRAFT after the load
+                _check_publishable(slug, rows, published)
+                result.statements.extend(_publish(program_id, operator, spec.ministry, slug, len(rows)))
+                result.report["published"] += 1
+                published.add(program_id)
+            elif status == "PUBLISHED":
+                published.add(program_id)
             result.report["programs"].append({
                 "ministry": spec.ministry, "slug": slug, "action": action, "sections": len(program.sections),
                 "requirements": len(rows), "kinds": {kind: sum(r["kind"] == kind for r in rows) for kind in KINDS},
@@ -502,9 +515,10 @@ def plan(conn, programs: list[Program], *, operator: str | None = None, prefix: 
     return result
 
 
-def run(conn, programs: list[Program], *, operator: str | None = None, prefix: str = "") -> dict:
+def run(conn, programs: list[Program], *, operator: str | None = None, prefix: str = "",
+        publish: bool = False) -> dict:
     """Write the plan inside the caller's transaction (the caller commits or rolls back)."""
-    planned = plan(conn, programs, operator=operator, prefix=prefix)
+    planned = plan(conn, programs, operator=operator, prefix=prefix, publish=publish)
     with conn.cursor() as cur:
         for statement in planned.statements:
             cur.execute(statement.sql, statement.params)
@@ -592,6 +606,17 @@ def _content(program: Program, slug: str, honors: dict, program_ids: dict, prefi
         "locale": LOCALE, "sections": sections}, not_linked
 
 
+def _check_publishable(slug: str, rows: list[dict], published: set) -> None:
+    """The checks of app/services/programs.py::publish, on what the program will have after the load. Its
+    target honors need none here: _find_honor links only PUBLISHED ones."""
+    if not rows:
+        raise ImportError_(f"{slug}: no se puede publicar: no tiene requisitos")
+    for row in rows:
+        if row["target_program_id"] and row["target_program_id"] not in published:
+            raise ImportError_(f"{slug}: no se puede publicar: {row['label']}:"
+                               " el programa de destino no está publicado")
+
+
 # The columns of `programs` that every write sets.
 _PROGRAM_FIELDS = ("kind", "name", "description", "sort_order", "authority", "issuer_level", "source", "source_url",
                    "license")
@@ -652,6 +677,21 @@ def _audit(program_id, action: str, operator: str, ministry: str, slug: str, dig
          json.dumps({"importer": IMPORTER, "slug": slug, "content_hash": digest, "requirements": requirements})))
 
 
+def _publish(program_id, operator: str, ministry: str, slug: str, requirements: int) -> list[Statement]:
+    """What the publish route writes. Slug, version and authority of the audit row are the stored ones."""
+    return [
+        Statement("UPDATE programs SET status = 'PUBLISHED', published_at = now(), updated_at = now() WHERE id = %s",
+                  (program_id,)),
+        Statement(
+            "INSERT INTO audit_log (action, entity_type, entity_id, user_email, details, metadata_json)"
+            " SELECT 'PROGRAM_PUBLISH', 'PROGRAM', %s, %s, %s, jsonb_build_object('importer', %s::text,"
+            " 'slug', slug, 'version', version, 'authority', authority, 'requirements', %s::int)"
+            " FROM programs WHERE id = %s",
+            (str(program_id), operator, f"published: {ministry}/{slug} ({IMPORTER})", IMPORTER, requirements,
+             program_id)),
+    ]
+
+
 # ----------------------------------------------------------------------------
 # Command line
 # ----------------------------------------------------------------------------
@@ -662,6 +702,8 @@ def main(argv: list[str] | None = None) -> None:
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--dry-run", action="store_true", help="por defecto: todo en una transacción y ROLLBACK")
     mode.add_argument("--commit", action="store_true", help="escribe en DATABASE_URL")
+    parser.add_argument("--publish", action="store_true",
+                        help="publica los borradores de la tabla, con las comprobaciones de la ruta")
     parser.add_argument("--operator", default=os.environ.get("USER"), help="quién importa (audit_log)")
     args = parser.parse_args(argv)
     url = os.environ.get("DATABASE_URL")
@@ -674,7 +716,7 @@ def main(argv: list[str] | None = None) -> None:
     if url:
         with connect(url) as conn:
             try:
-                report = run(conn, programs, operator=args.operator)
+                report = run(conn, programs, operator=args.operator, publish=args.publish)
             except ImportError_ as exc:
                 conn.rollback()
                 sys.exit(f"ERROR: {exc}")
@@ -695,6 +737,8 @@ def main(argv: list[str] | None = None) -> None:
         print("Sin DATABASE_URL: solo se validaron los datos.")
     elif not args.commit:
         print("SIMULACRO: nada se ha escrito (ROLLBACK). Repite con --commit.")
+    elif not args.publish:
+        print("Entran como BORRADOR: publicarlas lo decide el propietario.")
 
 
 def _print_report(report: dict) -> None:
@@ -705,7 +749,7 @@ def _print_report(report: dict) -> None:
         for item in program["honors_not_linked"]:
             print(f"    sin enlazar {item['label']}: {', '.join(item['honors'])} ({item['reason']})")
     print(f"created {report['created']}, updated {report['updated']}, unchanged {report['unchanged']},"
-          f" skipped {len(report['skipped_not_draft'])}")
+          f" skipped {len(report['skipped_not_draft'])}, published {report['published']}")
     if report["skipped_not_draft"]:
         print("No se tocan, porque no son borradores: " + ", ".join(report["skipped_not_draft"]))
 

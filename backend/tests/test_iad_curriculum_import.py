@@ -11,8 +11,10 @@ from dataclasses import replace
 
 import pytest
 
+from app.config import settings
 from tests.conftest import DB_AVAILABLE, TEST_DATABASE_URL, module_factory, requires_db
 from tests.iad_helpers import FIXTURES, add_honor, built, connect, importer, load_drafts, program, seed_honors, snapshot
+from tests.test_activity import ENROLLMENTS, _certified_honor, _detail, _enroll_program
 
 factory = module_factory("iad")
 
@@ -350,6 +352,171 @@ async def test_a_code_held_by_another_program_stops_everything(factory):
 
 
 # ----------------------------------------------------------------------------
+# Publishing
+# ----------------------------------------------------------------------------
+def _statuses(prefix: str) -> dict[str, str]:
+    rows = _query("SELECT slug, status FROM programs WHERE slug LIKE %s", f"{prefix}-%")
+    return {slug.removeprefix(f"{prefix}-"): status for slug, status in rows}
+
+
+@requires_db
+async def test_publish_publishes_basics_and_advanced_together(factory):
+    prefix, report = load_drafts(factory, "lanza", publish=True)
+    assert (report["created"], report["published"]) == (16, 16)
+    assert _query("SELECT count(*) FROM programs WHERE slug LIKE %s AND status = 'PUBLISHED'"
+                  " AND published_at IS NOT NULL AND updated_at = published_at", f"{prefix}-%") == [(16,)]
+    rows = _query("SELECT p.slug, a.user_email, a.metadata_json FROM audit_log a"
+                  " JOIN programs p ON p.id::text = a.entity_id"
+                  " WHERE a.action = 'PROGRAM_PUBLISH' AND p.slug LIKE %s", f"{prefix}-%")
+    assert len(rows) == 16
+    assert {slug: (email, metadata) for slug, email, metadata in rows}[f"{prefix}-amigo"] == (
+        factory.email("importer"), {"importer": "import_iad_curriculum", "slug": f"{prefix}-amigo", "version": 1,
+                                    "authority": "IAD", "requirements": 6})
+    _, report = load_drafts(factory, "lanza", publish=True)
+    assert (report["published"], len(report["skipped_not_draft"])) == (0, 16)
+
+
+@requires_db
+async def test_publish_takes_the_drafts_that_did_not_change(factory):
+    prefix, report = load_drafts(factory, "luego")
+    assert report["published"] == 0 and set(_statuses(prefix).values()) == {"DRAFT"}
+    _, report = load_drafts(factory, "luego", publish=True)
+    assert (report["unchanged"], report["published"]) == (16, 16)
+    assert set(_statuses(prefix).values()) == {"PUBLISHED"}
+
+
+@requires_db
+async def test_a_published_basic_is_skipped_and_its_advanced_still_points_at_it(factory):
+    prefix, _ = load_drafts(factory, "publica-base")
+    _execute("UPDATE programs SET status = 'PUBLISHED', published_at = now() WHERE slug = %s", f"{prefix}-amigo")
+    _, report = load_drafts(factory, "publica-base", publish=True)
+    assert _actions(report)[f"{prefix}-amigo"] == "skipped" and report["published"] == 15
+    assert _statuses(prefix)["amigo-de-la-naturaleza"] == "PUBLISHED"
+    assert _requirement(prefix, "amigo-de-la-naturaleza", "Base")[3] == _program_id(prefix, "amigo")
+
+
+@requires_db
+async def test_publish_stops_when_a_target_cannot_be_published(factory):
+    prefix, _ = load_drafts(factory, "publica-no")
+    _execute("UPDATE programs SET status = 'ARCHIVED' WHERE slug = %s", f"{prefix}-guia-mayor")
+    before = _statuses(prefix)
+    with connect() as conn:
+        with pytest.raises(importer.ImportError_) as error:
+            importer.run(conn, built(), prefix=prefix, operator=factory.email("importer"), publish=True)
+        conn.commit()  # on purpose: nothing had been written
+    assert str(error.value) == (f"{prefix}-guia-mayor-avanzado: no se puede publicar: 1.2:"
+                                " el programa de destino no está publicado")
+    assert _statuses(prefix) == before
+    assert set(before.values()) == {"DRAFT", "ARCHIVED"}
+
+
+@requires_db
+async def test_publish_stops_at_a_program_without_requirements(factory):
+    prefix = f"{factory.prefix}-vacio"
+    programs = built()
+    programs[0] = replace(programs[0], sections=())
+    with connect() as conn:
+        with pytest.raises(importer.ImportError_, match=f"{prefix}-amigo: no se puede publicar: no tiene requisitos"):
+            importer.run(conn, programs, prefix=prefix, publish=True)
+        conn.commit()
+    assert snapshot(prefix) == []
+
+
+# ----------------------------------------------------------------------------
+# What the API does with these programs
+# ----------------------------------------------------------------------------
+@requires_db
+async def test_the_route_applies_the_same_checks(client, factory):
+    seed_honors(f"{factory.prefix}-ruta")
+    prefix, _ = load_drafts(factory, "ruta")
+    master = await factory.user("ruta-master", "MASTER_GC")
+
+    async def publish(slug: str):
+        return await client.post(f"/api/v1/programs/{_program_id(prefix, slug)}/publish", headers=master["headers"])
+
+    refused = await publish("amigo-de-la-naturaleza")
+    assert refused.status_code == 409 and "Base" in refused.json()["detail"]
+    for slug in ("amigo", "amigo-de-la-naturaleza", "guia-mayor"):  # guia-mayor: its honor is of pathfinders
+        response = await publish(slug)
+        assert response.status_code == 200, response.text
+        assert response.json()["status"] == "PUBLISHED"
+
+
+@requires_db
+async def test_another_language_gets_the_spanish_text(client, factory):
+    prefix, _ = load_drafts(factory, "idioma", publish=True)
+    amigo = program(built(), "amigo")
+    for locale in ("en", "pt-BR"):
+        listed = await client.get("/api/v1/programs", params={"ministry": "pathfinders", "locale": locale})
+        assert listed.status_code == 200, listed.text
+        [item] = [p for p in listed.json() if p["slug"] == f"{prefix}-amigo"]
+        assert (item["name"], item["requirement_count"]) == (f"{prefix} Amigo", 6)
+        detail = (await client.get(f"/api/v1/programs/{item['id']}", params={"locale": locale})).json()
+        assert detail["locale"] == "es"
+        assert [s["name"] for s in detail["sections"]] == [s.name for s in amigo.sections]
+        assert [r["description"] for s in detail["sections"] for r in s["requirements"]] == [
+            r.text for r in amigo.requirements]
+
+
+async def _club_of(factory, label: str, monkeypatch) -> tuple[dict, dict]:
+    """(a member, the director of their club), with an issuer to certify honors."""
+    association = await factory.org(f"{label}-assoc", "association")
+    club = await factory.org(f"{label}-club", "club", association)
+    issuer = await factory.org(f"{label}-issuer", "association")
+    code = f"{factory.prefix}-{label}"
+    _execute("UPDATE organizations SET code = %s WHERE id = %s", code, issuer["id"])
+    monkeypatch.setattr(settings, "ISSUER_ORGANIZATION_CODE", code)
+    return (await factory.user(f"{label}-member", "STUDENT", club["id"]),
+            await factory.user(f"{label}-director", "CLUB_DIRECTOR", club["id"]))
+
+
+def _earnable(prefix: str) -> dict:
+    """The honors of the source; the linked one with a requirement, so that it can be earned."""
+    honor = seed_honors(prefix)
+    _execute("INSERT INTO honor_requirements (honor_id, position, description, is_theoretical, locale)"
+             " VALUES (%s, 1, 'Requisito único', true, 'es')", honor)
+    return {"id": str(honor)}
+
+
+def _position(slug: str, label: str) -> int:
+    return next(r.position for r in program(built(), slug).requirements if r.label == label)
+
+
+@requires_db
+async def test_a_master_guide_requirement_is_completed_by_a_pathfinder_honor(client, factory, monkeypatch):
+    member, director = await _club_of(factory, "gm", monkeypatch)
+    honor = _earnable(f"{factory.prefix}-gm")
+    prefix, _ = load_drafts(factory, "gm", publish=True)
+    await _certified_honor(client, member, honor, director)
+
+    enrollment = await _enroll_program(client, member, {"id": str(_program_id(prefix, "guia-mayor"))})
+    [done] = [r for r in enrollment["requirements"] if r["position"] == _position("guia-mayor", "I.3")]
+    assert (done["status"], done["completed_via"]) == ("COMPLETE", "HONOR")
+
+
+@requires_db
+async def test_a_class_can_be_finished_by_signing(client, factory, monkeypatch):
+    member, director = await _club_of(factory, "firma", monkeypatch)
+    honor = _earnable(f"{factory.prefix}-firma")
+    prefix, _ = load_drafts(factory, "firma", publish=True)
+    await _certified_honor(client, member, honor, director)
+    enrollment = await _enroll_program(client, member, {"id": str(_program_id(prefix, "amigo"))})
+    url = f"{ENROLLMENTS}/{enrollment['id']}/requirements"
+
+    hours = _position("amigo", "III.1")
+    signed = [r["position"] for r in enrollment["requirements"] if r["status"] != "COMPLETE"]
+    assert len(signed) == 5 and hours in signed
+    for position in signed:
+        sent = await client.put(f"{url}/{position}", json={"status": "SUBMITTED", "member_note": "Hecho"},
+                                headers=member["headers"])
+        assert sent.status_code == 200, sent.text
+        reviewed = await client.post(f"{url}/{position}/review", json={"verdict": "COMPLETE"},
+                                     headers=director["headers"])
+        assert reviewed.status_code == 200, reviewed.text
+    assert (await _detail(client, member, enrollment["id"]))["status"] == "READY"
+
+
+# ----------------------------------------------------------------------------
 # The command line
 # ----------------------------------------------------------------------------
 @requires_db
@@ -366,6 +533,9 @@ def test_the_command_line_is_a_rehearsal_by_default(monkeypatch, capsys):
     assert not any(line in out for p in built() for r in p.requirements for line in r.text.split("\n"))
 
 
+_EMPTY_REPORT = {"created": 0, "updated": 0, "unchanged": 0, "published": 0, "skipped_not_draft": [], "programs": []}
+
+
 @pytest.mark.parametrize("flags, ending", [([], "rollback"), (["--dry-run"], "rollback"), (["--commit"], "commit")])
 def test_only_commit_commits(monkeypatch, flags, ending):
     calls = []
@@ -377,15 +547,37 @@ def test_only_commit_commits(monkeypatch, flags, ending):
         def rollback(self):
             calls.append("rollback")
 
-    def run(conn, programs, *, operator):
+    def run(conn, programs, *, operator, publish):
         calls.append(operator)
-        return {"created": 0, "updated": 0, "unchanged": 0, "skipped_not_draft": [], "programs": []}
+        assert publish is False
+        return _EMPTY_REPORT
 
     monkeypatch.setenv("DATABASE_URL", "postgresql://nowhere/none")
     monkeypatch.setattr(importer, "connect", lambda url: contextlib.nullcontext(Connection()))
     monkeypatch.setattr(importer, "run", run)
     importer.main(["--data-dir", str(FIXTURES), "--operator", "quien", *flags])
     assert calls == ["quien", ending]
+
+
+@pytest.mark.parametrize("flags", [["--commit"], ["--commit", "--publish"]])
+def test_publish_is_asked_for_and_without_it_the_command_says_so(monkeypatch, capsys, flags):
+    asked = []
+
+    class Connection:
+        def commit(self):
+            pass
+
+    def run(conn, programs, *, operator, publish):
+        asked.append(publish)
+        return _EMPTY_REPORT
+
+    monkeypatch.setenv("DATABASE_URL", "postgresql://nowhere/none")
+    monkeypatch.setattr(importer, "connect", lambda url: contextlib.nullcontext(Connection()))
+    monkeypatch.setattr(importer, "run", run)
+    importer.main(["--data-dir", str(FIXTURES), *flags])
+    out = capsys.readouterr().out
+    assert asked == ["--publish" in flags]
+    assert ("Entran como BORRADOR: publicarlas lo decide el propietario." in out) == ("--publish" not in flags)
 
 
 def test_commit_needs_a_database_and_excludes_the_rehearsal(monkeypatch):
