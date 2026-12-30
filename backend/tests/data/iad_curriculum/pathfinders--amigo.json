@@ -1,0 +1,186 @@
+{
+  "source_url": "https://example.org/clases/amigo",
+  "fetched_on": "2026-01-01",
+  "ministry": "pathfinders",
+  "slug": "amigo",
+  "name": "Amigo",
+  "page_title": "Amigo (página inventada)",
+  "authority": "División inventada",
+  "prerequisites": {
+    "min_age": null,
+    "grade": null,
+    "text": null
+  },
+  "resources": [],
+  "site_notice": null,
+  "flags": [
+    "Datos de prueba: textos inventados"
+  ],
+  "levels": [
+    {
+      "level": "BASIC",
+      "title": "Nivel básico inventado",
+      "intro": null,
+      "sections": [
+        {
+          "position": 1,
+          "numeral": "I",
+          "name": "Asuntos del farol",
+          "requirements": [
+            {
+              "position": 1,
+              "text": "Ordenar los faroles de colores del desván.",
+              "nature": "OTHER",
+              "app_kind": "FREE",
+              "choose": null,
+              "honors": [],
+              "quantity": null,
+              "options": [
+                {
+                  "position": 1,
+                  "text": "El farol verde."
+                },
+                {
+                  "position": 2,
+                  "text": "El farol morado."
+                },
+                {
+                  "position": 3,
+                  "text": "El farol sin vidrio."
+                }
+              ],
+              "notes": null
+            },
+            {
+              "position": 2,
+              "text": "Decir 'buenas noches' al 100% de los búhos, con la clave \\ñu\\ y una piña.",
+              "nature": "OTHER",
+              "app_kind": "FREE",
+              "choose": null,
+              "honors": [],
+              "quantity": null,
+              "options": [],
+              "notes": null
+            }
+          ]
+        },
+        {
+          "position": 2,
+          "numeral": "II",
+          "name": "Artes del viento",
+          "requirements": [
+            {
+              "position": 1,
+              "text": "Atar tres nudos que no existen.",
+              "nature": "HONOR",
+              "app_kind": "HONOR",
+              "choose": null,
+              "honors": [
+                "Nudos de fantasía"
+              ],
+              "quantity": null,
+              "options": [],
+              "notes": null
+            },
+            {
+              "position": 2,
+              "text": "Volar una cometa de cartulina azul.",
+              "nature": "HONOR",
+              "app_kind": "HONOR",
+              "choose": null,
+              "honors": [
+                "Cometas de papel"
+              ],
+              "quantity": null,
+              "options": [],
+              "notes": null
+            },
+            {
+              "position": 3,
+              "text": "Dibujar un faro visto desde una nube.",
+              "nature": "HONOR",
+              "app_kind": "HONOR",
+              "choose": null,
+              "honors": [
+                "Faros antiguos"
+              ],
+              "quantity": null,
+              "options": [],
+              "notes": null
+            }
+          ]
+        },
+        {
+          "position": 3,
+          "numeral": "III",
+          "name": "Horas de la tortuga",
+          "requirements": [
+            {
+              "position": 1,
+              "text": "Pasear a la tortuga de madera durante cinco horas.",
+              "nature": "SERVICE",
+              "app_kind": "HOURS",
+              "choose": null,
+              "honors": [],
+              "quantity": {
+                "amount": 5,
+                "unit": "horas"
+              },
+              "options": [],
+              "notes": null
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "level": "ADVANCED",
+      "title": "Nivel avanzado inventado",
+      "intro": null,
+      "sections": [
+        {
+          "position": 1,
+          "numeral": "I",
+          "name": "Más asuntos del farol",
+          "requirements": [
+            {
+              "position": 1,
+              "text": "Inventar un farol que alumbre hacia dentro.",
+              "nature": "OTHER",
+              "app_kind": "FREE",
+              "choose": null,
+              "honors": [],
+              "quantity": null,
+              "options": [],
+              "notes": null
+            }
+          ]
+        },
+        {
+          "position": 2,
+          "numeral": "II",
+          "name": "Cajón vacío",
+          "requirements": []
+        },
+        {
+          "position": 3,
+          "numeral": "III",
+          "name": "Regreso de la tortuga",
+          "requirements": [
+            {
+              "position": 1,
+              "text": "Pintar el caparazón de la tortuga de madera.",
+              "nature": "OTHER",
+              "app_kind": "FREE",
+              "choose": null,
+              "honors": [],
+              "quantity": null,
+              "options": [],
+              "notes": null
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,135 @@
+{
+  "source_url": "https://example.org/clases/lider-juvenil",
+  "fetched_on": "2026-01-01",
+  "ministry": "youth-leader",
+  "slug": "lider-juvenil",
+  "name": "Líder Juvenil",
+  "page_title": "Líder Juvenil (página inventada)",
+  "authority": "División inventada",
+  "prerequisites": {
+    "min_age": null,
+    "grade": null,
+    "text": null
+  },
+  "resources": [],
+  "site_notice": null,
+  "flags": [
+    "Datos de prueba: textos inventados"
+  ],
+  "levels": [
+    {
+      "level": "BASIC",
+      "title": "Nivel básico inventado",
+      "intro": null,
+      "sections": [
+        {
+          "position": 1,
+          "numeral": null,
+          "name": "La orquesta de cucharas",
+          "requirements": [
+            {
+              "position": 1,
+              "text": "Afinar una cuchara de madera.",
+              "nature": "OTHER",
+              "app_kind": "FREE",
+              "choose": null,
+              "honors": [],
+              "quantity": null,
+              "options": [],
+              "notes": null
+            }
+          ]
+        },
+        {
+          "position": 2,
+          "numeral": null,
+          "name": "El coro de botones",
+          "requirements": [
+            {
+              "position": 1,
+              "text": "Contar los botones que desafinan.",
+              "nature": "OTHER",
+              "app_kind": "FREE",
+              "choose": null,
+              "honors": [],
+              "quantity": null,
+              "options": [],
+              "notes": null
+            },
+            {
+              "position": 2,
+              "text": "Coser un botón en silencio.",
+              "nature": "OTHER",
+              "app_kind": "FREE",
+              "choose": null,
+              "honors": [],
+              "quantity": null,
+              "options": [],
+              "notes": null
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "level": "SEMINARS",
+      "title": "Seminarios inventados",
+      "intro": null,
+      "sections": [
+        {
+          "position": 1,
+          "numeral": "1",
+          "name": "Seminario de almohadas",
+          "requirements": [
+            {
+              "position": 1,
+              "text": "Clasificar almohadas por su opinión.",
+              "nature": "OTHER",
+              "app_kind": "FREE",
+              "choose": null,
+              "honors": [],
+              "quantity": null,
+              "options": [],
+              "notes": null
+            },
+            {
+              "position": 2,
+              "text": "Resumir el sueño de una almohada.",
+              "nature": "OTHER",
+              "app_kind": "FREE",
+              "choose": null,
+              "honors": [],
+              "quantity": null,
+              "options": [],
+              "notes": null
+            }
+          ]
+        },
+        {
+          "position": 2,
+          "numeral": "2",
+          "name": "Seminario sin contenido",
+          "requirements": []
+        },
+        {
+          "position": 3,
+          "numeral": "3",
+          "name": "Seminario de paraguas",
+          "requirements": [
+            {
+              "position": 1,
+              "text": "Abrir un paraguas dentro de un cuento.",
+              "nature": "OTHER",
+              "app_kind": "FREE",
+              "choose": null,
+              "honors": [],
+              "quantity": null,
+              "options": [],
+              "notes": null
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

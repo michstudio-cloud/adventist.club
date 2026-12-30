@@ -1,0 +1,71 @@
+{
+  "source_url": "https://example.org/clases/orientador",
+  "fetched_on": "2026-01-01",
+  "ministry": "pathfinders",
+  "slug": "orientador",
+  "name": "Orientador",
+  "page_title": "Orientador (página inventada)",
+  "authority": "División inventada",
+  "prerequisites": {
+    "min_age": null,
+    "grade": null,
+    "text": null
+  },
+  "resources": [],
+  "site_notice": null,
+  "flags": [
+    "Datos de prueba: textos inventados"
+  ],
+  "levels": [
+    {
+      "level": "BASIC",
+      "title": "Nivel básico inventado",
+      "intro": null,
+      "sections": [
+        {
+          "position": 1,
+          "numeral": "I",
+          "name": "La veleta parlante",
+          "requirements": [
+            {
+              "position": 1,
+              "text": "Preguntar su nombre a la veleta parlante.",
+              "nature": "OTHER",
+              "app_kind": "FREE",
+              "choose": null,
+              "honors": [],
+              "quantity": null,
+              "options": [],
+              "notes": null
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "level": "ADVANCED",
+      "title": "Nivel avanzado inventado",
+      "intro": null,
+      "sections": [
+        {
+          "position": 1,
+          "numeral": "I",
+          "name": "La veleta dormida",
+          "requirements": [
+            {
+              "position": 1,
+              "text": "Cantar en voz baja junto a la veleta dormida.",
+              "nature": "OTHER",
+              "app_kind": "FREE",
+              "choose": null,
+              "honors": [],
+              "quantity": null,
+              "options": [],
+              "notes": null
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,75 @@
+{
+  "source_url": "https://example.org/clases/guia-mayor-avanzado",
+  "fetched_on": "2026-01-01",
+  "ministry": "master-guides",
+  "slug": "guia-mayor-avanzado",
+  "name": "Guía Mayor Avanzado",
+  "page_title": "Guía Mayor Avanzado (página inventada)",
+  "authority": "División inventada",
+  "prerequisites": {
+    "min_age": null,
+    "grade": null,
+    "text": null
+  },
+  "resources": [],
+  "site_notice": null,
+  "flags": [
+    "Datos de prueba: textos inventados"
+  ],
+  "levels": [
+    {
+      "level": "BASIC",
+      "title": "Nivel básico inventado",
+      "intro": null,
+      "sections": [
+        {
+          "position": 1,
+          "numeral": null,
+          "name": "Antes del sombrero",
+          "requirements": [
+            {
+              "position": 1,
+              "text": "Tener a mano una cinta de medir nubes.",
+              "nature": "OTHER",
+              "app_kind": "FREE",
+              "choose": null,
+              "honors": [],
+              "quantity": null,
+              "options": [],
+              "notes": null
+            },
+            {
+              "position": 2,
+              "text": "Haber terminado el taller de sombreros.",
+              "nature": "PROGRAM",
+              "app_kind": "PROGRAM",
+              "choose": null,
+              "honors": [],
+              "quantity": null,
+              "options": [],
+              "notes": null
+            }
+          ]
+        },
+        {
+          "position": 2,
+          "numeral": "I",
+          "name": "Sombreros voladores",
+          "requirements": [
+            {
+              "position": 1,
+              "text": "Lanzar un sombrero y esperar su respuesta.",
+              "nature": "OTHER",
+              "app_kind": "FREE",
+              "choose": null,
+              "honors": [],
+              "quantity": null,
+              "options": [],
+              "notes": null
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

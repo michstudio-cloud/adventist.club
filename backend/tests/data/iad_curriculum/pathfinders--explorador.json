@@ -1,0 +1,71 @@
+{
+  "source_url": "https://example.org/clases/explorador",
+  "fetched_on": "2026-01-01",
+  "ministry": "pathfinders",
+  "slug": "explorador",
+  "name": "Explorador",
+  "page_title": "Explorador (página inventada)",
+  "authority": "División inventada",
+  "prerequisites": {
+    "min_age": null,
+    "grade": null,
+    "text": null
+  },
+  "resources": [],
+  "site_notice": null,
+  "flags": [
+    "Datos de prueba: textos inventados"
+  ],
+  "levels": [
+    {
+      "level": "BASIC",
+      "title": "Nivel básico inventado",
+      "intro": null,
+      "sections": [
+        {
+          "position": 1,
+          "numeral": "I",
+          "name": "La escalera parlante",
+          "requirements": [
+            {
+              "position": 1,
+              "text": "Preguntar su nombre a la escalera parlante.",
+              "nature": "OTHER",
+              "app_kind": "FREE",
+              "choose": null,
+              "honors": [],
+              "quantity": null,
+              "options": [],
+              "notes": null
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "level": "ADVANCED",
+      "title": "Nivel avanzado inventado",
+      "intro": null,
+      "sections": [
+        {
+          "position": 1,
+          "numeral": "I",
+          "name": "La escalera dormida",
+          "requirements": [
+            {
+              "position": 1,
+              "text": "Cantar en voz baja junto a la escalera dormida.",
+              "nature": "OTHER",
+              "app_kind": "FREE",
+              "choose": null,
+              "honors": [],
+              "quantity": null,
+              "options": [],
+              "notes": null
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

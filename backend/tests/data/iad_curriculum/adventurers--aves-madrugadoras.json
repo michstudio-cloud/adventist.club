@@ -1,0 +1,27 @@
+{
+  "source_url": "https://example.org/clases/aves-madrugadoras",
+  "fetched_on": "2026-01-01",
+  "ministry": "adventurers",
+  "slug": "aves-madrugadoras",
+  "name": "Aves Madrugadoras",
+  "page_title": "Aves Madrugadoras (página inventada)",
+  "authority": "División inventada",
+  "prerequisites": {
+    "min_age": null,
+    "grade": null,
+    "text": null
+  },
+  "resources": [],
+  "site_notice": null,
+  "flags": [
+    "Datos de prueba: textos inventados"
+  ],
+  "levels": [
+    {
+      "level": "BASIC",
+      "title": "Nivel básico inventado",
+      "intro": null,
+      "sections": []
+    }
+  ]
+}
