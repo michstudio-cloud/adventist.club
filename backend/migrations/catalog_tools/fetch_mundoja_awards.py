@@ -1,5 +1,5 @@
-"""Spanish requirements of the 34 Spiritual Adventurer awards from mundoja.org (DIA volunteers,
-«nuevo currículo»), for import_adventurer_awards.py.
+"""Spanish requirements of the 164 Adventurer awards from mundoja.org (DIA volunteers), for
+import_adventurer_awards.py.
 
     python catalog_tools/fetch_mundoja_awards.py [--cache ~/Documents/DEEL/aventureros/mundoja-fichas]
                                                  [--out data/adventurer_awards_mundoja_es.json] [--offline]
@@ -13,8 +13,16 @@ writes them as an <ol> or as «1.…<br>» paragraphs. The
 «Ayuda» tab (instructor help) is kept per requirement as `instructor_notes_es` when it is a
 numbered list. `--offline` only parses what is already cached.
 
+Four things the pages do that are not requirement text or need care, each handled here and nowhere
+else: the oldest fichas (Lectura I–IV) show the tab plugin's source, «{tab I. Requisitos}» …
+«{/tabs}», instead of rendered tabs; those fichas close the list with a remark about the class
+(«Los requisitos de lectura para …»), which goes to `general_notes_es`; a few requirements end
+with the page's own «Categoría: …» label, which is dropped; and a list of sub-items laid out in
+two columns («a. Narciso      g. Rosa») is read column by column.
+
 Text: mundoja.org volunteers, no explicit licence: rows keep source='mundoja.org', the ficha as
-source_url and license NULL. The texts are copied, never edited here.
+source_url and license NULL. Apart from the above, the texts are copied, never edited here: the
+site's errata stay.
 """
 from __future__ import annotations
 
@@ -136,12 +144,43 @@ def linearize(pane) -> list[str]:
                     continue
                 for br in child.find_all("br"):
                     br.replace_with("\n")
-                lines.extend(clean(part) for part in child.get_text("").split("\n") if clean(part))
+                lines.extend(_columns(child.get_text("").split("\n")))
             else:
                 walk(child)
 
     walk(pane)
     return [line for line in lines if line and line != "\n"]
+
+
+COLUMN_RE = re.compile(r"(?<=\S)[ \u00a0\t]{3,}(?=[a-z][.)][ \u00a0]*\S)")
+LETTERED_RE = re.compile(r"^[ \u00a0\t]*[a-z][.)]")
+
+
+def _columns(parts: list[str]) -> list[str]:
+    """The lines of a paragraph, cleaned. Sub-items laid out in columns with runs of spaces
+    («a. Narciso      g. Rosa» / «b. Margarita   h. Clavel») come out column by column: a, b, …
+    then g, h, … A run of lettered lines is one block of columns; any other line closes it."""
+    out: list[str] = []
+    columns: list[list[str]] = []
+
+    def close() -> None:
+        for column in columns:
+            out.extend(column)
+        columns.clear()
+
+    for part in parts:
+        if not LETTERED_RE.match(part):
+            close()
+            if clean(part):
+                out.append(clean(part))
+            continue
+        for n, cell in enumerate(COLUMN_RE.split(part)):
+            if len(columns) <= n:
+                columns.append([])
+            if clean(cell):
+                columns[n].append(clean(cell))
+    close()
+    return out
 
 
 NUMBER_RE = re.compile(r"^(\d{1,2})(?:\s*[-–]\s*(\d{1,2}))?\s*[.)]\s*(.*)$")
@@ -180,6 +219,54 @@ def numbered_lines(lines: list[str]) -> tuple[list[dict], list[str]]:
     return items, before
 
 
+BRACE_TAB_RE = re.compile(r"^\{\s*tab\b([^}]*)\}$", re.IGNORECASE)
+BRACE_END_RE = re.compile(r"^\{\s*/tabs\s*\}$", re.IGNORECASE)
+TAB_NUMBER_RE = re.compile(r"^[ivx]+\s*[.)]\s*")
+# The page's own label, pasted after the last sentence of a requirement: one of the site's categories.
+CATEGORY_LABEL_RE = re.compile(
+    r"(?<=[.?!)])\s+Categoría\s*:\s*(?:Comunidad|Manualidades|Hogar|Naturaleza|Recreación|Espirituales?)\.?$")
+REMARK_RE = re.compile(r"^Los requisitos de lectura para\b")
+
+
+def _brace_panes(soup) -> dict:
+    """Tabs left as the plugin's source: a «{tab I. Requisitos}» paragraph, the tab's content as
+    its following siblings, the next «{tab …}» or «{/tabs}». label (lower case, without its
+    number) -> a <div> holding that content."""
+    found = []
+    for marker in soup.find_all("p"):
+        match = BRACE_TAB_RE.match(clean(marker.get_text(" ")))
+        if not match:
+            continue
+        nodes = []
+        for sibling in marker.find_next_siblings():
+            text = clean(sibling.get_text(" "))
+            if BRACE_TAB_RE.match(text) or BRACE_END_RE.match(text):
+                break
+            nodes.append(sibling)
+        found.append((TAB_NUMBER_RE.sub("", clean(match.group(1)).lower()), nodes))
+    panes = {}
+    for label, nodes in found:
+        pane = soup.new_tag("div")
+        for node in nodes:
+            pane.append(node.extract())
+        panes[label] = pane
+    return panes
+
+
+def _requirement_lines(pane) -> tuple[list[str], list[str]]:
+    """(lines of the requirements tab, the page's remarks about the list taken out of them)."""
+    lines, remarks = [], []
+    for line in linearize(pane):
+        if REMARK_RE.match(line):
+            remarks.append(line)
+            continue
+        indent = line[: len(line) - len(line.lstrip(" "))]
+        line = indent + CATEGORY_LABEL_RE.sub("", line.strip())
+        if line.strip():
+            lines.append(line)
+    return lines, remarks
+
+
 def parse(html: str) -> tuple[list[dict], dict[int, str], str | None]:
     """(requirements, notes by position, note text outside the numbered help)."""
     from bs4 import BeautifulSoup
@@ -190,11 +277,15 @@ def parse(html: str) -> tuple[list[dict], dict[int, str], str | None]:
     by_label = dict(zip(labels, panes))
     req_pane = by_label.get("requisitos") or (panes[0] if panes else None)
     if req_pane is None:
+        by_label = _brace_panes(soup)
+        req_pane = by_label.get("requisitos")
+    if req_pane is None:
         return [], {}, None
-    items, _ = numbered_lines(linearize(req_pane))
+    lines, remarks = _requirement_lines(req_pane)
+    items, _ = numbered_lines(lines)
     requirements = [{"position": i["position"], "text_es": i["text"], "sub": i["sub"]} for i in items]
     notes: dict[int, str] = {}
-    extra = None
+    rest: list[str] = []
     help_pane = by_label.get("ayuda")
     if help_pane is not None:
         items, rest = numbered_lines(linearize(help_pane))
@@ -202,7 +293,7 @@ def parse(html: str) -> tuple[list[dict], dict[int, str], str | None]:
             for position in range(item["position"], item["last"] + 1):
                 notes[position] = "\n".join([item["text"], *item["sub"]]).strip()
         rest = [r for r in rest if r and "puedes contactarnos" not in r and "correo" not in r.lower()]
-        extra = "\n".join(rest) or None
+    extra = "\n".join([*remarks, *rest]) or None
     return requirements, notes, extra
 
 

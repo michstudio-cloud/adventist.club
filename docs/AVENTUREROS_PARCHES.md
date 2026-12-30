@@ -13,7 +13,7 @@ requisitos») está en [Carga a la base](#carga-a-la-base).
 | `requirements-tools.txt` | `pymupdf`, `pillow`, `defusedxml`, `boto3` (+ `scour` opcional). No se instala en Render. |
 | `backend/data/adventurer_awards_index.csv` | Índice del libro: categoría, título, clase, página. **164 awards** (ver abajo). |
 | `backend/data/adventurer_awards_library.csv` | Manifiesto de la librería (una fila por award). |
-| `backend/data/adventurer_awards_mundoja_map.csv` | Correspondencia manual con los 34 PNG de mundoja.org (Espirituales). |
+| `backend/data/adventurer_awards_mundoja_map.csv` | Correspondencia de las 164 especialidades con su ficha de mundoja.org (nombre y página) y, en las 34 Espirituales, con su PNG. |
 | `backend/data/adventurer_awards/webp/*.webp` | 164 WebP de 512 px (2,8 MB en total). |
 | `backend/data/adventurer_awards/svg/*.svg` | 162 SVG optimizados (2,0 MB en total). |
 | `~/Documents/DEEL/aventureros/libreria/` | Todo: `svg/`, `png/` (1024 px, ~20 MB), `webp/`, `manifest.csv`, `extract.json`, `contact-sheet.png`, `mundoja-compare.png`. **Los PNG y el PDF no van al repo.** |
@@ -69,7 +69,7 @@ notes`
 - Clases (DIA): Little Lamb→Corderitos, Early Bird→**Aves Madrugadoras** (en guiasmayores.com es
   «Castorcitos»; usamos el nombre DIA), Busy Bee→Abejas Industriosas, Sunbeam→Rayos de Sol,
   Builder→Constructor (singular, como en mundoja.org; antes «Constructores»), Helping Hand(s)→Manos Ayudadoras, Multi-level→Multinivel.
-- `mundoja_file`: solo Espirituales, desde `adventurer_awards_mundoja_map.csv`. Los 34 PNG de
+- `mundoja_file`: solo Espirituales (las demás filas del mapa lo llevan vacío), desde `adventurer_awards_mundoja_map.csv`. Los 34 PNG de
   mundoja casan por nombre **y** por imagen (ver `mundoja-compare.png`); los de mundoja solo sirven
   para cotejar nombres en español, no como imagen final (158 px con el nombre impreso).
 - `webp_url`: lo rellena `upload`. Si el WebP cambia (otro `sha256_webp`), `manifest` lo vacía.
@@ -127,9 +127,9 @@ con sus requisitos». Tres pasos; los dos primeros ya están hechos y su resulta
 | Paso | Herramienta | Resultado (en `backend/data/`) |
 |---|---|---|
 | 1. Requisitos en inglés del PDF | `backend/migrations/extract_adventurer_awards.py` (pymupdf) | `adventurer_awards.json`: 164 awards, 989 requisitos, sub-incisos, notas del instructor |
-| 2a. Español de mundoja (Espirituales) | `backend/migrations/catalog_tools/fetch_mundoja_awards.py` | `adventurer_awards_mundoja_es.json`: 34 fichas (nombre, requisitos «tal cual», «Ayuda») |
-| 2b. Español del resto | traducción (ver abajo) | `adventurer_awards_es.json`: nombres y requisitos de 133 awards |
-| 3. Carga | `backend/migrations/import_adventurer_awards.py` | 6 categorías, 164 honors, 1.978 filas de requisitos |
+| 2a. Español de mundoja | `backend/migrations/catalog_tools/fetch_mundoja_awards.py` | `adventurer_awards_mundoja_es.json`: 164 fichas (nombre, requisitos «tal cual», «Ayuda») |
+| 2b. Traducción del libro | traducción (ver abajo) | `adventurer_awards_es.json`: introducciones del libro y requisitos de 133 awards (hoy solo se carga la de `swimmer-iii`) |
+| 3. Carga | `backend/migrations/import_adventurer_awards.py` | 6 categorías, 164 honors, 1.982 filas de requisitos (989 en + 993 es) |
 
 ### Extracción (paso 1)
 Cada award va de su página (manifiesto) a la anterior al award siguiente. El título es el texto
@@ -153,15 +153,36 @@ python backend/migrations/extract_adventurer_awards.py [--pdf "~/Documents/DEEL/
 python backend/migrations/catalog_tools/fetch_mundoja_awards.py [--offline]   # caché en ~/Documents/DEEL/aventureros/mundoja-fichas
 ```
 
-### Español: oficial (mundoja) y **traducción no oficial**
-- **mundoja.org** (voluntarios de Mundo J.A., DIA; sin licencia explícita): nombres de los 34 Espirituales
-  y requisitos de 31 de ellos, copiados tal cual (`source='mundoja.org'`, `source_url` = ficha,
-  `license` NULL). 191 requisitos. Arrastran erratas del sitio («gramo.» por «g.», «29: 44-» cortado).
-- Tres fichas de mundoja traen **otra versión** (más antigua) de la lista, con distinto número de
-  requisitos: *Amigo de Jesús* (9 vs 8), *Temperancia* (8 vs 7), *Mayordomo sabio* (8 vs 6). Por defecto
-  se usa su nombre de mundoja pero la lista **traducida del libro 2020**; `--mundoja-always` carga la de mundoja.
+### Español: mundoja gobierna (desde el 30 de diciembre de 2026); la **traducción no oficial** queda de respaldo
+- **mundoja.org** (voluntarios de Mundo J.A., DIA; sin licencia explícita): nombre y requisitos de
+  las 164, copiados tal cual (`source='mundoja.org'`, `source_url` = ficha, `license` NULL). 984
+  requisitos cargados. Es la misma fuente que las seis clases, que piden las especialidades por
+  estos nombres. Diseño: `docs/superpowers/specs/2026-12-30-especialidades-aventureros-mundoja-design.md`.
+- **No siempre es la lista del libro.** Cotejo del 30 de diciembre de 2026 (columna `nota` del
+  mapa): en 75 de las 130 no espirituales mundoja pide lo mismo que el libro, en 49 casi lo mismo
+  y en 5 trae otra versión (*Flores*, *Amigo de los animales*, *Animales del zoológico*, *Cultura
+  física*, *Gimnasta*); también *Amigo de Jesús*, *Temperancia* y *Mayordomo sabio* (otra versión,
+  más antigua). El español y el inglés de esas fichas no piden exactamente lo mismo.
+- **Ficha retenida** (`MUNDOJA_HELD` en el importador): `swimmer-iii`. La página «Nadador III» de
+  mundoja trae los requisitos de raquetas de nieve; conserva la traducción del libro y el nombre de
+  mundoja. Una prueba compara cada ficha con todas las especialidades para que esto no pase
+  inadvertido en otra.
+- **Emparejamiento**: «Pajaritos» de mundoja es *Birds* (Aves Madrugadoras) y «Aves» es *Feathered
+  Friends* (Rayos de Sol); por nombre se cruzan.
+- **Nombres**: las palabras de mundoja con las mayúsculas de este catálogo. En 8 la página de la
+  clase que la pide la nombra distinto que su ficha, y vale el de la clase (`nota` del mapa):
+  *Escuchando la historia I* y *II*, *Corderito lanudo*, *Ayudante en la comunidad*, *Conoce tu
+  cuerpo*, *Seguridad contra incendios*, *Escuchar*, *Ayudante de la familia*.
+- **Lo que el lector de fichas quita o reordena** (y nada más): las pestañas sin renderizar de
+  *Lectura I–IV*, su frase de cierre sobre la clase, la etiqueta «Categoría: …» pegada a un
+  requisito (3 fichas) y los incisos en dos columnas de *Flores*.
+- **Erratas de mundoja, copiadas tal cual** (para el propietario): *Trovador* 4 dice solo «Canten.»
+  (el libro pide nombrar tres personas musicales de la Biblia); *Higiene* cita Proverbios 25:22
+  donde el libro cita otro versículo; *Pan de vida* 4 acaba con un «5» suelto; «gramo.» por «g.»,
+  «29: 44-» cortado, «signifi cado», «asura», «Carrick». *Cultura física*, *Gimnasta* e *Higiene*
+  piden una prueba «reconocida» y nombran dos programas de Canadá y Estados Unidos.
 - **Traducción no oficial** (`source='traduccion-no-oficial-gc-award-book-2020'`, licencia del libro):
-  los nombres de 130 awards y los requisitos de 133 (798 requisitos) + las introducciones del libro
+  los requisitos de 133 awards (798 requisitos; hoy se cargan los 9 de `swimmer-iii`) + las introducciones del libro
   («Awarded to Adventurers who read…»). La hizo una IA (Claude) a partir del texto extraído, fiel al
   libro (mismos requisitos, mismos incisos, en infinitivo, terminología DIA: Corderitos, Aves
   Madrugadoras, Abejas Industriosas, Rayos de Sol, Constructor, Manos Ayudadoras); se revisó por
@@ -200,7 +221,7 @@ DATABASE_URL="$NEON_URL" python migrations/import_adventurer_awards.py          
 DATABASE_URL="$NEON_URL" python migrations/import_adventurer_awards.py --commit     # carga como BORRADOR
 DATABASE_URL="$NEON_URL" python migrations/import_adventurer_awards.py --commit --publish   # decisión del propietario
 ```
-Opciones: `--mundoja-always`, `--instructor-notes`, `--operator correo@…` (para `audit_log`).
+Opciones: `--instructor-notes`, `--operator correo@…` (para `audit_log`).
 Necesita `pip install "psycopg[binary]"` (como los demás importadores de `migrations/`; no está en `requirements.txt`) y no descarga nada.
 
 ## Licencia

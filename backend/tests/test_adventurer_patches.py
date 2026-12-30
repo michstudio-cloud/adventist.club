@@ -74,15 +74,18 @@ def test_repo_copies_match_the_manifest():
             assert "<image" not in svg and "<svg" in svg
 
 
-def test_mundoja_map_only_points_to_spiritual_awards_of_the_library():
+def test_mundoja_map_covers_the_library_and_its_images_only_the_spiritual_awards():
+    """The map pairs every award with its mundoja ficha (requirements); a mundoja image was
+    compared, and is recorded, only for the Spiritual awards."""
     rows = list(csv.DictReader(open(ap.MUNDOJA_MAP_CSV, newline="", encoding="utf-8")))
     by_slug = {r["slug"]: r for r in LIBRARY}
     mapped = [r for r in rows if r["slug"]]
     assert len({r["slug"] for r in mapped}) == len(mapped)
+    assert {r["slug"] for r in mapped} == set(by_slug)
     for r in mapped:
-        assert by_slug[r["slug"]]["category_en"] == "Spiritual"
+        assert bool(r["mundoja_file"]) == (by_slug[r["slug"]]["category_en"] == "Spiritual")
         assert by_slug[r["slug"]]["mundoja_file"] == r["mundoja_file"]
-    assert sum(bool(r["mundoja_file"]) for r in LIBRARY) == len(mapped)
+    assert sum(bool(r["mundoja_file"]) for r in LIBRARY) == 34
 
 
 def test_svg_optimiser_drops_images_page_clips_and_rounds():

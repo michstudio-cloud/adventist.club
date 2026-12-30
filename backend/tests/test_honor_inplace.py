@@ -336,13 +336,16 @@ async def test_reorder_requirements(client, staff, factory):
     honor = await _create(client, staff, factory, "order", publish=True)
     url = f"{HONORS}/{honor['id']}/requirements/order"
     a, b, c = [r["id"] for r in honor["requirements"]]
-    # The same list in English, imported: it follows the Spanish order.
+    # The same list in English, imported: it follows the Spanish order. A list of another
+    # length (another version of the award, not its translation) keeps its own.
     async with SessionLocal() as db:
-        for position in (1, 2, 3):
-            await db.execute(text(
-                "INSERT INTO honor_requirements (id, honor_id, position, description, locale, source)"
-                " VALUES (:id, :h, :p, :d, 'en', 'pathfinder-wiki')"),
-                {"id": uuid.uuid4(), "h": uuid.UUID(honor["id"]), "p": position, "d": f"EN {position}"})
+        for locale, positions in (("en", (1, 2, 3)), ("pt-BR", (1, 2))):
+            for position in positions:
+                await db.execute(text(
+                    "INSERT INTO honor_requirements (id, honor_id, position, description, locale, source)"
+                    " VALUES (:id, :h, :p, :d, :l, 'pathfinder-wiki')"),
+                    {"id": uuid.uuid4(), "h": uuid.UUID(honor["id"]), "p": position, "l": locale,
+                     "d": f"{locale.upper()[:2]} {position}"})
         await db.commit()
 
     enrollment = await _enroll(client, staff["member2"], honor["id"])
@@ -357,6 +360,10 @@ async def test_reorder_requirements(client, staff, factory):
         "SELECT description FROM honor_requirements WHERE honor_id = :h AND locale = 'en' ORDER BY position",
         h=uuid.UUID(honor["id"]))
     assert [r["description"] for r in english] == ["EN 3", "EN 1", "EN 2"]
+    shorter = await fetch_all(
+        "SELECT position, description FROM honor_requirements WHERE honor_id = :h AND locale = 'pt-BR'"
+        " ORDER BY position", h=uuid.UUID(honor["id"]))
+    assert [(r["position"], r["description"]) for r in shorter] == [(1, "PT 1"), (2, "PT 2")]
     # Progress rows keep their id link (and so their text); nothing else moved.
     assert await _progress(enrollment["id"]) == progress_before
     assert (await _honor_row(honor["id"]))["version"] == before["version"]

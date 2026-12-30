@@ -1500,9 +1500,12 @@ async def reorder_requirements(
     db: AsyncSession = Depends(get_db),
 ):
     """Renumber the edited list 1..n in the order of `ids`, which must be exactly its ids.
-    When that list was numbered 1..n, the lists in other languages follow the same
-    permutation: requirement 3 in `es` and in `en` stays the same requirement. Progress rows
-    are not touched (they reach their text through `requirement_id`)."""
+    When that list was numbered 1..n, a list in another language that is numbered 1..n too
+    follows the same permutation: requirement 3 in `es` and in `en` stays the same
+    requirement. A list of another length is another version of the award (the Adventurer
+    awards: mundoja's Spanish next to the book's English), not a translation position by
+    position: it keeps its own order. Progress rows are not touched (they reach their text
+    through `requirement_id`)."""
     honor = await _honor_for_requirement_edit(db, honor_id, current_user)
     locale = await _editing_locale(db, honor.id)
     rows = await _requirement_rows(db, honor.id, locale)
@@ -1525,10 +1528,15 @@ async def reorder_requirements(
                 )
             )
         ).scalars().all()
+        by_locale: dict[str, list[HonorRequirement]] = {}
         for row in others:
-            if row.position in moved:
+            by_locale.setdefault(row.locale, []).append(row)
+        for translated in by_locale.values():
+            if sorted(row.position for row in translated) != sorted(moved):
+                continue
+            for row in translated:
                 row.position = moved[row.position]
-                others_followed = True
+            others_followed = True
 
     _requirement_audit(
         db, honor, current_user, request, "requirements_reordered", "Reordered honor requirements",
