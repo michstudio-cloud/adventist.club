@@ -221,6 +221,9 @@ def _check_program(spec: Spec, content: dict) -> None:
                 raise ImportError_(f"{in_section}: el nombre pasa de {MAX_SECTION_NAME} caracteres")
             if not _slugify(section["name"]):
                 raise ImportError_(f"{in_section}: del nombre no sale un slug")
+            numeral = section.get("numeral")
+            if numeral is not None and (not isinstance(numeral, str) or not numeral or numeral != numeral.strip()):
+                raise ImportError_(f"{in_section}: 'numeral' debe ser null o un texto sin espacios alrededor")
             for requirement in _numbered(section.get("requirements"), f"{in_section}: los requisitos"):
                 in_requirement = f"{in_section}, requisito {requirement['position']}"
                 _check_requirement(requirement, in_requirement)
@@ -264,15 +267,25 @@ def _check_requirement(requirement: dict, where: str) -> None:
     _check_text(requirement.get("text"), f"{where}: el texto")
     if not requirement.get("app_kind"):
         raise ImportError_(f"{where}: falta 'app_kind'")
-    for name in requirement.get("honors") or []:
+    honors, quantity = requirement.get("honors"), requirement.get("quantity")
+    if honors is not None and not isinstance(honors, list):
+        raise ImportError_(f"{where}: 'honors' debe ser una lista o null")
+    for name in honors or []:
         _check_text(name, f"{where}: el nombre de una especialidad")
+    if quantity is not None and not isinstance(quantity, dict):
+        raise ImportError_(f"{where}: 'quantity' debe ser un objeto o null")
+    _check_options(requirement, where, depth=1)
     if len(requirement.get("options") or []) > MAX_OPTIONS:
         raise ImportError_(f"{where}: más de {MAX_OPTIONS} incisos")
-    _check_options(requirement, where, depth=1)
 
 
 def _check_options(item: dict, where: str, depth: int) -> None:
-    for option in item.get("options") or []:
+    options = item.get("options")
+    if options is None:
+        return
+    if not isinstance(options, list) or not all(isinstance(option, dict) for option in options):
+        raise ImportError_(f"{where}: los incisos deben ser una lista de objetos o null")
+    for option in options:
         if depth > MAX_OPTION_DEPTH:
             raise ImportError_(f"{where}: incisos de más de {MAX_OPTION_DEPTH} niveles")
         _check_text(option.get("text"), f"{where}: el texto de un inciso")

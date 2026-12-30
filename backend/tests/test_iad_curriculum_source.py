@@ -266,38 +266,62 @@ AMIGO, ADVANCED_GM = "pathfinders--amigo", "master-guides--guia-mayor-avanzado"
 IN_I1 = "BASIC, sección 1, requisito 1"
 
 
-@pytest.mark.parametrize("stem, change, where", [
-    pytest.param(AMIGO, _set(_amigo(), text=""), IN_I1, id="empty text"),
-    pytest.param(AMIGO, _option("SECRETO\nroto"), IN_I1, id="line break in an option"),
-    pytest.param(AMIGO, _set(_amigo(), text="SECRETO "), IN_I1, id="trailing space"),
-    pytest.param(AMIGO, _fourth_level, IN_I1, id="fourth level of options"),
+@pytest.mark.parametrize("stem, change, where, reason", [
+    pytest.param(AMIGO, _set(_amigo(), text=""), IN_I1, "el texto está vacío", id="empty text"),
+    pytest.param(AMIGO, _option("SECRETO\nroto"), IN_I1, "un inciso tiene un salto de línea",
+                 id="line break in an option"),
+    pytest.param(AMIGO, _set(_amigo(), text="SECRETO "), IN_I1, "empieza o termina con espacios", id="trailing space"),
+    pytest.param(AMIGO, _fourth_level, IN_I1, "incisos de más de 3 niveles", id="fourth level of options"),
     pytest.param(AMIGO, _set(_amigo(), options=[{"position": i, "text": "SECRETO"} for i in range(1, 28)]), IN_I1,
-                 id="27 options"),
-    pytest.param(AMIGO, _set(_amigo(), app_kind=None), IN_I1, id="no app_kind"),
-    pytest.param(AMIGO, _set(_amigo(0, 1), position=3), "BASIC, sección 1", id="gap in the requirements"),
-    pytest.param(AMIGO, _set(_section(1), position=4), "BASIC", id="gap in the sections"),
-    pytest.param(AMIGO, _set(_section(), name="S" * 181), "BASIC, sección 1", id="long section name"),
-    pytest.param(AMIGO, _set(_section(), name=" SECRETO"), "BASIC, sección 1", id="section name with a space"),
-    pytest.param(AMIGO, _set(_section(), numeral="XXXVIIIXXXV"), IN_I1, id="long label"),
-    pytest.param(AMIGO, _set(_section(1), numeral="I"), "BASIC, sección 2, requisito 1", id="repeated label"),
+                 "más de 26 incisos", id="27 options"),
+    pytest.param(AMIGO, _set(_amigo(), options="SECRETO"), IN_I1, "los incisos deben ser una lista de objetos",
+                 id="options is a string"),
+    pytest.param(AMIGO, _set(_amigo(), options=["SECRETO"]), IN_I1, "los incisos deben ser una lista de objetos",
+                 id="an option is a string"),
+    pytest.param(AMIGO, _set(_amigo(), options=[{"position": 1, "text": "SECRETO", "options": {"text": "SECRETO"}}]),
+                 IN_I1, "los incisos deben ser una lista de objetos", id="nested options are an object"),
+    pytest.param(AMIGO, _set(_amigo(), honors="SECRETO"), IN_I1, "'honors' debe ser una lista", id="honors is a string"),
+    pytest.param(AMIGO, _set(_amigo(), honors=[{"name": "SECRETO"}]), IN_I1, "el nombre de una especialidad",
+                 id="an honor is an object"),
+    pytest.param(AMIGO, _set(_amigo(), quantity="SECRETO"), IN_I1, "'quantity' debe ser un objeto",
+                 id="quantity is a string"),
+    pytest.param(AMIGO, _set(_amigo(), quantity=[2]), IN_I1, "'quantity' debe ser un objeto", id="quantity is a list"),
+    pytest.param(AMIGO, _set(_amigo(), app_kind=None), IN_I1, "falta 'app_kind'", id="no app_kind"),
+    pytest.param(AMIGO, _set(_amigo(0, 1), position=3), "BASIC, sección 1", "los requisitos deben ir de 1 a N",
+                 id="gap in the requirements"),
+    pytest.param(AMIGO, _set(_section(1), position=4), "BASIC", "las secciones deben ir de 1 a N",
+                 id="gap in the sections"),
+    pytest.param(AMIGO, _set(_section(), name="S" * 181), "BASIC, sección 1", "pasa de 180 caracteres",
+                 id="long section name"),
+    pytest.param(AMIGO, _set(_section(), name=" SECRETO"), "BASIC, sección 1",
+                 "el nombre empieza o termina con espacios", id="section name with a space"),
+    pytest.param(AMIGO, _set(_section(), numeral=""), "BASIC, sección 1", "'numeral' debe ser", id="empty numeral"),
+    pytest.param(AMIGO, _set(_section(), numeral="I "), "BASIC, sección 1", "'numeral' debe ser",
+                 id="numeral with a space"),
+    pytest.param(AMIGO, _set(_section(), numeral=1), "BASIC, sección 1", "'numeral' debe ser",
+                 id="numeral is a number"),
+    pytest.param(AMIGO, _set(_section(), numeral="XXXVIIIXXXV"), IN_I1, "pasa de 12 caracteres", id="long label"),
+    pytest.param(AMIGO, _set(_section(1), numeral="I"), "BASIC, sección 2, requisito 1", "se repite en el programa",
+                 id="repeated label"),
     pytest.param(AMIGO, lambda data: data.update(source_url="http://example.org/clases/amigo"), "source_url",
-                 id="not https"),
+                 "debe empezar por https://", id="not https"),
     pytest.param("master-guides--emc", lambda data: data.update(source_url=None), "source_url",
-                 id="a skipped file without source_url"),
-    pytest.param(AMIGO, lambda data: data.update(levels=None), "levels", id="levels is not a list"),
+                 "debe empezar por https://", id="a skipped file without source_url"),
+    pytest.param(AMIGO, lambda data: data.update(levels=None), "levels", "debe ser una lista",
+                 id="levels is not a list"),
     pytest.param(AMIGO, lambda data: _section()(data).pop("requirements"), "BASIC, sección 1",
-                 id="a section without its list"),
+                 "los requisitos deben ser una lista", id="a section without its list"),
     pytest.param(ADVANCED_GM, _set(_amigo(0, 1), app_kind="FREE"), "BASIC, sección 1, requisito 2",
-                 id="the linked 1.2 is not PROGRAM"),
+                 "debía ser PROGRAM", id="the linked 1.2 is not PROGRAM"),
     pytest.param(ADVANCED_GM, lambda data: _section()(data)["requirements"].pop(), "BASIC, sección 1, requisito 2",
-                 id="the linked 1.2 is gone"),
+                 "no existe, y debía apuntar a un programa", id="the linked 1.2 is gone"),
 ])
-def test_validation_stops_on(stem, change, where, tmp_path):
+def test_validation_stops_on(stem, change, where, reason, tmp_path):
     folder = _copy(tmp_path, stem, change)
     with pytest.raises(importer.ImportError_) as error:
         importer.load(folder)
     message = str(error.value)
-    assert stem in message and where in message
+    assert stem in message and where in message and reason in message
     assert "SECRETO" not in message and "farol" not in message and "sombrero" not in message
 
 
