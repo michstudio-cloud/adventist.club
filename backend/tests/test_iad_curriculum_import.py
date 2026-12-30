@@ -171,6 +171,7 @@ async def test_the_plan_says_what_it_found_and_what_each_program_points_at(facto
         found = importer.plan(conn, built(), prefix=prefix).found
     assert [f["slug"] for f in found] == [f"{prefix}-{p.spec.slug}" for p in built()]
     assert {(f["id"], f["status"], f["updated_at"], f["action"]) for f in found} == {(None, None, None, "created")}
+    assert all(f["writes"] for f in found)
     assert snapshot(prefix) == []  # it only reads
     load_drafts(factory, "found")
     with connect() as conn:
@@ -181,6 +182,9 @@ async def test_the_plan_says_what_it_found_and_what_each_program_points_at(facto
     keys = ("ministry_id", "ministry", "id", "status", "updated_at")
     assert [tuple(by_slug["guia-mayor"][key] for key in keys)] == stored
     assert by_slug["guia-mayor"]["action"] == "unchanged"
+    assert not any(f["writes"] for f in found)
+    with connect() as conn:  # publishing an unchanged draft is writing it
+        assert all(f["writes"] for f in importer.plan(conn, built(), prefix=prefix, publish=True).found)
     assert by_slug["guia-mayor"]["targets"] == {"honors": {honor}, "programs": set()}
     assert by_slug["guia-mayor-avanzado"]["targets"] == {"honors": set(), "programs": {by_slug["guia-mayor"]["id"]}}
 
@@ -493,6 +497,7 @@ async def test_the_sql_file_is_one_transaction(factory):
     assert (lines[0], lines[-1]) == ("BEGIN;", "COMMIT;")
     assert (lines.count("BEGIN;"), lines.count("COMMIT;")) == (1, 1)
     assert not any(line.startswith("\\") for line in lines)
+    assert lines[1] == "SET LOCAL client_encoding = 'UTF8';"  # whatever the client that applies it says
 
 
 _ARCHIVE = "UPDATE programs SET status = 'ARCHIVED' WHERE slug = %(prefix)s || '-amigo'"
@@ -753,12 +758,20 @@ def test_sql_out_writes_the_file_and_not_the_database(monkeypatch, capsys, tmp_p
     assert "youth/lider-juvenil: created, 4 secciones, 6 requisitos, FREE 6, HONOR 0, PROGRAM 0" in out
     assert str(path) in out and " sentencias" in out
     assert "Lleva los textos del currículo: no lo guardes en un repositorio público." in out
+    once = ("Aplícalo en UNA sola ejecución y en una sola sesión (por ejemplo, psql -v ON_ERROR_STOP=1 -f): una"
+            " consola que confirma cada sentencia por separado anula el BEGIN y la guarda.")
+    assert once in out.splitlines()
+    assert once in " ".join(importer.__doc__.split())
     assert path.read_text(encoding="utf-8").startswith("BEGIN;\n")
     assert _query(counts) == before
     assert not any(line in out for p in built() for r in p.requirements for line in r.text.split("\n"))
 
 
-def test_sql_out_writes_no_file_when_there_is_nothing_to_change(monkeypatch, capsys, tmp_path):
+@pytest.mark.parametrize("old", [None, "-- de otro día\n"])
+def test_sql_out_writes_no_file_when_there_is_nothing_to_change(monkeypatch, capsys, tmp_path, old):
+    path = tmp_path / "x.sql"
+    if old:
+        path.write_text(old, encoding="utf-8")
     class Connection:
         def rollback(self):
             pass
@@ -766,9 +779,11 @@ def test_sql_out_writes_no_file_when_there_is_nothing_to_change(monkeypatch, cap
     monkeypatch.setenv("DATABASE_URL", "postgresql://nowhere/none")
     monkeypatch.setattr(importer, "connect", lambda url: contextlib.nullcontext(Connection()))
     monkeypatch.setattr(importer, "plan", lambda *args, **kwargs: importer.Plan([], _EMPTY_REPORT, []))
-    importer.main(["--data-dir", str(FIXTURES), "--sql-out", str(tmp_path / "x.sql")])
-    assert "no se ha escrito ningún archivo" in capsys.readouterr().out
-    assert not (tmp_path / "x.sql").exists()
+    importer.main(["--data-dir", str(FIXTURES), "--sql-out", str(path)])
+    out = capsys.readouterr().out
+    assert "no se ha escrito ningún archivo" in out
+    assert (f"El archivo que ya había en {path} se ha dejado como estaba: NO es el plan actual." in out) == bool(old)
+    assert (path.read_text(encoding="utf-8") if old else path.exists()) == (old or False)
 
 
 def test_sql_out_checks_its_arguments_before_connecting(monkeypatch, tmp_path):

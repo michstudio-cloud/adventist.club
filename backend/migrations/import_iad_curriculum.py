@@ -35,7 +35,9 @@ Rules:
     the checks of the publish route. If one of them fails, nothing is written;
   * --sql-out writes the same change as one transaction in a SQL file, and nothing in the database it is
     computed on. The file refuses to run where the programs or their targets are no longer as they were
-    there. It carries the texts, so it cannot be written inside a copy of this repository.
+    there. It carries the texts, so it cannot be written inside a copy of this repository. Aplícalo en UNA
+    sola ejecución y en una sola sesión (por ejemplo, psql -v ON_ERROR_STOP=1 -f): una consola que confirma
+    cada sentencia por separado anula el BEGIN y la guarda.
 """
 # No `from __future__ import annotations` here: with it, @dataclass needs the module in sys.modules, and
 # the tests load this script by path.
@@ -66,6 +68,9 @@ MAX_SECTION_NAME = 180
 MAX_SECTION_SLUG = 80
 MAX_OPTION_DEPTH = 3
 MAX_OPTIONS = 26  # one letter each
+
+APPLY_ONCE = ("Aplícalo en UNA sola ejecución y en una sola sesión (por ejemplo, psql -v ON_ERROR_STOP=1 -f): una"
+              " consola que confirma cada sentencia por separado anula el BEGIN y la guarda.")
 
 
 class ImportError_(Exception):
@@ -472,6 +477,7 @@ def plan(conn, programs: list[Program], *, operator: str | None = None, prefix: 
         ministries = _ministries(cur, {p.spec.ministry for p in programs} | {HONOR_MINISTRY})
         honors = _honors(cur, ministries[HONOR_MINISTRY])
         for program in programs:
+            before = len(result.statements)
             spec, slug = program.spec, _tag(prefix, program.spec.slug)
             ministry_id = ministries[spec.ministry]
             content, not_linked = _content(program, slug, honors, program_ids, prefix)
@@ -516,7 +522,7 @@ def plan(conn, programs: list[Program], *, operator: str | None = None, prefix: 
             result.found.append({
                 "ministry_id": ministry_id, "ministry": spec.ministry, "slug": slug, "id": stored_id,
                 "status": status, "updated_at": updated_at, "action": action,
-                "writes": action in ("created", "updated") or (publish and action != "skipped"),
+                "writes": len(result.statements) > before,
                 "targets": {"honors": {r["target_honor_id"] for r in rows if r["target_honor_id"]},
                             "programs": {r["target_program_id"] for r in rows if r["target_program_id"]}}})
     return result
@@ -710,7 +716,9 @@ def _publish(program_id, operator: str, ministry: str, slug: str, requirements: 
 # ----------------------------------------------------------------------------
 # The same change as a SQL file
 # ----------------------------------------------------------------------------
-# Rendered with the params of _guard(). It locks what it checks, so it is still true when the file ends.
+# Rendered with the params of _guard(). It locks the rows it finds, which stay as they are until the file ends. A row
+# lock does not cover what is not there: a new version, or a program it found missing, can still be inserted before
+# COMMIT. Only one with a slug the file also inserts hits the unique index, which undoes the whole file.
 _GUARD = """DO $guarda$
 DECLARE
   esperado record;
@@ -768,7 +776,8 @@ def render_sql(conn, plan: Plan) -> str:
 
     cursor = psycopg.ClientCursor(conn)
     statements = [cursor.mogrify(sql, params) for sql, params in [_guard(plan.found), *plan.statements]]
-    return "\n".join(f"{statement};" for statement in ["BEGIN", *statements, "COMMIT"]) + "\n"
+    head = ["BEGIN", "SET LOCAL client_encoding = 'UTF8'"]  # the file is UTF-8, whatever psql is set to
+    return "\n".join(f"{statement};" for statement in [*head, *statements, "COMMIT"]) + "\n"
 
 
 def _check_sql_path(path: pathlib.Path) -> None:
@@ -858,8 +867,11 @@ def _main_sql_out(url: str, programs: list[Program], args: argparse.Namespace) -
     _print_report(planned.report)
     if not sql:
         print("No hay nada que cambiar: no se ha escrito ningún archivo.")
+        if args.sql_out.exists():
+            print(f"El archivo que ya había en {args.sql_out} se ha dejado como estaba: NO es el plan actual.")
         return
     print(f"{args.sql_out}: {len(planned.statements)} sentencias. En la base conectada no se ha escrito nada.")
+    print(APPLY_ONCE)
     print("Lleva los textos del currículo: no lo guardes en un repositorio público.")
 
 
