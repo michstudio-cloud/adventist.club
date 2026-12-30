@@ -537,11 +537,11 @@ guarden.
 **Queda fuera de este sprint:** la página pública del club, las invitaciones con ministerio, el alta de un menor por su
 tutor sin correo, las unidades por ministerio y la columna de ministerio en el CSV.
 
-## Dos espacios por club — backend implementado y probado en local, sin desplegar
+## Dos espacios por club — en producción
 
 Spec: `docs/superpowers/specs/2026-12-28-dos-espacios-club-design.md` (los puntos C1–C8 son su «Contrato del API», el
-acuerdo con la app web). Plan: `docs/superpowers/plans/2026-12-28-dos-espacios-backend.md`. Rama `feat/dos-espacios`:
-**la 039 no se ha aplicado en producción y nada se ha desplegado**.
+acuerdo con la app web). Plan: `docs/superpowers/plans/2026-12-28-dos-espacios-backend.md`. **En producción desde el
+29 dic 2026:** la 039 aplicada, y después la API y la app web.
 
 El dominio propio de un club puede repartirse en tres direcciones con una sola sesión: la puerta (`club.example`),
 `admin.club.example` (personal y padres) y `dash.club.example` (miembros). Ojo al leer la app web: la superficie `dash`
@@ -643,19 +643,21 @@ como un dominio más del club. Para evitarlo, borrarlas.
       espacio `admin`.
 - [ ] El API no tiene un cierre de sesión que revoque el refresh token; la app web sólo puede borrar sus cookies.
 
-## Dirección por ministerio — backend implementado y probado en local, sin desplegar
+## Dirección por ministerio — en producción
 
 Spec: `docs/superpowers/specs/2026-12-29-direccion-por-ministerio-design.md` (D7 y D12 son el acuerdo con la app web).
-Plan: `docs/superpowers/plans/2026-12-29-direccion-por-ministerio-backend.md`. Rama `feat/ministerios-direccion`: **ni la
-040 ni la 041 se han aplicado en producción y nada se ha desplegado**.
+Plan: `docs/superpowers/plans/2026-12-29-direccion-por-ministerio-backend.md`. **En producción desde el 29 dic 2026:** la 040 y la
+041 aplicadas (ensayadas antes dos veces sobre una copia de producción), después la API y después la app web. En
+producción solo se comprobó sin sesión: la API responde, el contrato nuevo está servido y una lectura de `users` no
+falla. **En ningún nodo de evento se han aplicado.**
 
 Un club con varios ministerios puede tener una dirección por ministerio, que ve y toca solo lo suyo, además de la
 dirección del club y de la dirección JA, que lo ven todo. Un club cuyo personal no tiene ministerio sigue viendo y
 tocando lo mismo que antes, con los cambios de «Lo que cambia para todo club», más abajo.
 
-> **PUERTA DE LA FUSIÓN.** Este repositorio despliega `main` por sí solo: fusionar **es** publicar. Las migraciones **040
-> y 041 tienen que estar aplicadas en producción ANTES de fusionar el pull request**. Con el código nuevo y sin la 041
-> falla **toda lectura de `users`, para todos los clubes**: nadie entra. El orden completo está en «Orden de publicación».
+> **PUERTA, en todo otro sitio donde corra esta API (cada nodo de evento).** Las migraciones **040 y 041 van ANTES del
+> código nuevo**. Con el código nuevo y sin la 041 falla **toda lectura de `users`**: nadie entra. En producción ya se
+> hizo así; el orden completo está en «Orden de publicación».
 
 **Hasta dónde llega cada quien** (`app/reach.py`)
 
