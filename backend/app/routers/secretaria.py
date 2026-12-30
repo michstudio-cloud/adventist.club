@@ -14,7 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db import get_db
 from app.deps import get_current_user
-from app.models import ClubMembership, ClubOfficer, Guardianship, Organization, User
+from app.models import ClubMeeting, ClubMembership, ClubOfficer, Guardianship, Organization, User
 from app.rate_limit import limiter
 from app.rbac import (
     can_manage_members,
@@ -23,12 +23,12 @@ from app.rbac import (
     can_view_roster,
     profile_is_minor,
 )
+from app.reach import reach_of, require_club_wide
 from app.schemas.secretaria import (
     AttendanceSummary,
     AttendanceUpdate,
     ClubPublicProfile,
     ClubScore,
-    MeetingCounts,
     MeetingCreate,
     MeetingDetail,
     MeetingOut,
@@ -45,7 +45,7 @@ from app.schemas.secretaria import (
     UnitPlanIn,
     UnitPlanOut,
 )
-from app.security import utcnow
+from app.security import CLUB_SECRETARY, STUDENT, utcnow
 from app.services import attendance as attendance_service
 from app.services import club_score
 from app.services import meeting_plans
@@ -55,12 +55,15 @@ from app.services import ministries as ministry_service
 from app.services import officers as officer_service
 from app.services import placement
 from app.services import service_hours
+from app.services.invitations import DIRECTOR_JA
 
 router = APIRouter(prefix="/api/v1/clubs", tags=["secretaria"])
 
 NOT_ROSTER_DETAIL = "No tienes permiso para ver la nómina de este club"
 OFFICERS_FORBIDDEN = "No tienes permiso para gestionar los cargos de este club"
 DIRECTION_ONLY = "La secretaría no nombra los cargos de dirección ni subdirección"
+# A code the web app reads: the JA cargo is the administration's to change.
+DIRECTION_TITLE_FIXED = "direction_title_fixed"
 SCORE_FORBIDDEN = "No tienes permiso para ver la puntuación de este club"
 CLUB_NOT_FOUND = "Club no encontrado"
 
@@ -70,6 +73,17 @@ async def _club_for_reader(db: AsyncSession, actor: User, club_id: uuid.UUID) ->
     if not await can_view_roster(db, actor, club):
         raise HTTPException(status.HTTP_403_FORBIDDEN, NOT_ROSTER_DETAIL)
     return club
+
+
+async def _meeting_to_record(
+    db: AsyncSession, actor: User, club_id: uuid.UUID, meeting_id: uuid.UUID
+) -> tuple[Organization, ClubMeeting, attendance_service.Sight]:
+    """403 for whoever records nothing in the club; 404 for a meeting they do not see. The sight
+    is for whoever locks the meeting, to ask it again (`lock_meeting`)."""
+    club = await membership_service.get_club(db, club_id)
+    await attendance_service.recording_scope(db, actor, club)
+    sight = await attendance_service.meeting_sight(db, actor, club)
+    return club, await attendance_service.get_meeting(db, club, meeting_id, sight=sight), sight
 
 
 async def _officer_gate(db: AsyncSession, actor: User, club: Organization, title: str) -> None:
@@ -89,9 +103,13 @@ async def list_officers(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """The cargos in force (of active members); `include_closed=true` adds the history."""
+    """The cargos in force (of active members); `include_closed=true` adds the history. Those
+    within the caller's reach."""
     club = await _club_for_reader(db, current_user, club_id)
-    rows = await officer_service.list_officers(db, club.id, include_closed=include_closed)
+    reach = await reach_of(db, current_user, club)
+    rows = await officer_service.list_officers(
+        db, club.id, include_closed=include_closed, reach=reach
+    )
     return [officer_service.as_out(officer, member) for officer, member in rows]
 
 
@@ -105,7 +123,9 @@ async def create_officer(
 ):
     club = await membership_service.get_club(db, club_id)
     await _officer_gate(db, current_user, club, payload.title)
-    membership = await membership_service.get_membership_of_club(db, club, payload.membership_id)
+    membership = await membership_service.get_membership_of_club(
+        db, club, payload.membership_id, reach=await reach_of(db, current_user, club)
+    )
     officer, member = await officer_service.create(
         db,
         club=club,
@@ -120,15 +140,32 @@ async def create_officer(
     return officer_service.as_out(officer, member)
 
 
-async def _officer_and_member(
-    db: AsyncSession, club: Organization, officer_id: uuid.UUID
-) -> tuple[ClubOfficer, User]:
-    officer = await officer_service.get_officer(db, club, officer_id)
+async def _officer_to_change(
+    db: AsyncSession, actor: User, club_id: uuid.UUID, officer_id: uuid.UUID
+) -> ClubOfficer:
+    """A cargo `actor` may edit or close: one within their reach (404 otherwise) and of a title
+    they handle. The JA cargo is refused to every director of the club who reaches it."""
+    club = await membership_service.get_club(db, club_id)
+    if not await can_manage_members(db, actor, club):
+        raise HTTPException(status.HTTP_403_FORBIDDEN, OFFICERS_FORBIDDEN)
+    reach = await reach_of(db, actor, club)
+    officer = await officer_service.get_officer(db, club, officer_id, reach=reach)
+    if (
+        officer.title == DIRECTOR_JA
+        and not reach.administration
+        and actor.role != CLUB_SECRETARY  # answered by the gate below, like every direction title
+    ):
+        raise HTTPException(status.HTTP_403_FORBIDDEN, DIRECTION_TITLE_FIXED)
+    await _officer_gate(db, actor, club, officer.title)
+    return officer
+
+
+async def _holder(db: AsyncSession, officer: ClubOfficer) -> User:
     membership = await db.get(ClubMembership, officer.membership_id)
     member = await db.get(User, membership.user_id) if membership else None
     if member is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, officer_service.NOT_FOUND)
-    return officer, member
+    return member
 
 
 @router.patch("/{club_id}/officers/{officer_id}", response_model=OfficerOut)
@@ -141,11 +178,8 @@ async def update_officer(
     db: AsyncSession = Depends(get_db),
 ):
     """`until` and `custom_title` (only for OTRO). A different cargo is a new one."""
-    club = await membership_service.get_club(db, club_id)
-    if not await can_manage_members(db, current_user, club):
-        raise HTTPException(status.HTTP_403_FORBIDDEN, OFFICERS_FORBIDDEN)
-    officer, member = await _officer_and_member(db, club, officer_id)
-    await _officer_gate(db, current_user, club, officer.title)
+    officer = await _officer_to_change(db, current_user, club_id, officer_id)
+    member = await _holder(db, officer)
     changes = payload.model_dump(exclude_unset=True)
     if not changes:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "No hay nada que actualizar")
@@ -163,11 +197,7 @@ async def close_officer(
     db: AsyncSession = Depends(get_db),
 ):
     """Closes the cargo with `until = today`. Never a delete; idempotent."""
-    club = await membership_service.get_club(db, club_id)
-    if not await can_manage_members(db, current_user, club):
-        raise HTTPException(status.HTTP_403_FORBIDDEN, OFFICERS_FORBIDDEN)
-    officer = await officer_service.get_officer(db, club, officer_id)
-    await _officer_gate(db, current_user, club, officer.title)
+    officer = await _officer_to_change(db, current_user, club_id, officer_id)
     await officer_service.close(db, officer, actor=current_user, request=request)
     await db.commit()
 
@@ -193,10 +223,12 @@ async def create_meeting(
         title=payload.title,
         notes=payload.notes,
         programme=[line.model_dump() for line in payload.programme],
+        ministry=payload.ministry,
         request=request,
     )
     await db.commit()
-    return attendance_service.as_out(meeting, MeetingCounts())
+    (card,) = await attendance_service.cards(db, [meeting])
+    return card
 
 
 @router.get("/{club_id}/meetings", response_model=list[MeetingOut])
@@ -207,9 +239,10 @@ async def list_meetings(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """Newest first, with the count of each status on the list."""
+    """Those the caller sees, newest first, with the count of each status on the list."""
     club = await _club_for_reader(db, current_user, club_id)
-    return await attendance_service.list_meetings(db, club, starts_on, ends_on)
+    sight = await attendance_service.meeting_sight(db, current_user, club)
+    return await attendance_service.list_meetings(db, club, starts_on, ends_on, sight)
 
 
 @router.get("/{club_id}/meetings/{meeting_id}", response_model=MeetingDetail)
@@ -219,9 +252,11 @@ async def get_meeting(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """Every active member (as the roster shows them to the caller) and their status."""
+    """Every active member on its list (as the roster shows them to the caller) and their
+    status."""
     club = await _club_for_reader(db, current_user, club_id)
-    meeting = await attendance_service.get_meeting(db, club, meeting_id)
+    sight = await attendance_service.meeting_sight(db, current_user, club)
+    meeting = await attendance_service.get_meeting(db, club, meeting_id, sight=sight)
     return await attendance_service.meeting_detail(db, current_user, club, meeting)
 
 
@@ -234,10 +269,9 @@ async def update_meeting(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """Any of `title`, `notes` and `programme`, for the director and the secretary."""
-    club = await membership_service.get_club(db, club_id)
-    await attendance_service.recording_scope(db, current_user, club)
-    meeting = await attendance_service.get_meeting(db, club, meeting_id)
+    """Any of `title`, `notes` and `programme`, for the director and the secretary; `ministry`,
+    only while its list is empty and for those of them who reach the whole club."""
+    club, meeting, sight = await _meeting_to_record(db, current_user, club_id, meeting_id)
     changes = payload.model_dump(exclude_unset=True)
     if not changes:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "No hay nada que actualizar")
@@ -245,11 +279,12 @@ async def update_meeting(
         # Whole lines: `exclude_unset` would also drop a time that did not come.
         changes["programme"] = [line.model_dump() for line in payload.programme]
     await attendance_service.update_meeting(
-        db, club=club, meeting=meeting, actor=current_user, changes=changes, request=request
+        db, club=club, meeting=meeting, actor=current_user, sight=sight, changes=changes,
+        request=request,
     )
     await db.commit()
-    counts = await attendance_service.counts_by_meeting(db, [meeting.id])
-    return attendance_service.as_out(meeting, counts[meeting.id])
+    (card,) = await attendance_service.cards(db, [meeting])
+    return card
 
 
 @router.put(
@@ -265,12 +300,10 @@ async def set_unit_plan(
     db: AsyncSession = Depends(get_db),
 ):
     """What the unit works on in that meeting: the director, the secretary or its counselor."""
-    club = await membership_service.get_club(db, club_id)
-    await attendance_service.recording_scope(db, current_user, club)
-    meeting = await attendance_service.get_meeting(db, club, meeting_id)
+    club, meeting, sight = await _meeting_to_record(db, current_user, club_id, meeting_id)
     plan = await meeting_plans.set_plan(
-        db, club=club, meeting=meeting, unit_id=unit_id, actor=current_user, payload=payload,
-        request=request,
+        db, club=club, meeting=meeting, unit_id=unit_id, actor=current_user, sight=sight,
+        payload=payload, request=request,
     )
     await db.commit()
     return plan
@@ -289,9 +322,7 @@ async def clear_unit_plan(
     db: AsyncSession = Depends(get_db),
 ):
     """Idempotent: 204 also without a plan."""
-    club = await membership_service.get_club(db, club_id)
-    await attendance_service.recording_scope(db, current_user, club)
-    meeting = await attendance_service.get_meeting(db, club, meeting_id)
+    club, meeting, _ = await _meeting_to_record(db, current_user, club_id, meeting_id)
     await meeting_plans.clear_plan(
         db, club=club, meeting=meeting, unit_id=unit_id, actor=current_user, request=request
     )
@@ -309,14 +340,13 @@ async def record_attendance(
 ):
     """Replaces the list (within the caller's reach) and keeps the attendance logs — and so
     the XP — in step. Sending the same list twice changes nothing."""
-    club = await membership_service.get_club(db, club_id)
-    await attendance_service.recording_scope(db, current_user, club)
-    meeting = await attendance_service.get_meeting(db, club, meeting_id)
+    club, meeting, sight = await _meeting_to_record(db, current_user, club_id, meeting_id)
     await attendance_service.record(
         db,
         club=club,
         meeting=meeting,
         actor=current_user,
+        sight=sight,
         entries={entry.membership_id: entry.status for entry in payload.entries},
         request=request,
     )
@@ -335,14 +365,13 @@ async def save_meeting_sheet(
 ):
     """Writes only the members that come. 200 even when some do not enter: they are listed in
     `conflicts` and `rejected`. Sending the same body twice changes nothing."""
-    club = await membership_service.get_club(db, club_id)
-    await attendance_service.recording_scope(db, current_user, club)
-    meeting = await attendance_service.get_meeting(db, club, meeting_id)
+    club, meeting, sight = await _meeting_to_record(db, current_user, club_id, meeting_id)
     conflicts, rejected = await attendance_service.save_sheet(
         db,
         club=club,
         meeting=meeting,
         actor=current_user,
+        sight=sight,
         entries=payload.entries,
         request=request,
     )
@@ -401,10 +430,12 @@ async def update_sheet_settings(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """For whoever records the whole club (director and secretary), not a counselor."""
+    """For whoever records the whole club (director and secretary), not a counselor; 403
+    `club_wide_only` for a director or a secretary who reaches one ministry."""
     club = await membership_service.get_club(db, club_id)
-    if await attendance_service.recording_scope(db, current_user, club) is not None:
+    if (await attendance_service.recording_scope(db, current_user, club)).units is not None:
         raise HTTPException(status.HTTP_403_FORBIDDEN, attendance_service.FORBIDDEN)
+    await require_club_wide(db, current_user, club)
     saved = await meeting_sheet.update_settings(
         db, club=club, actor=current_user, payload=payload, request=request
     )
@@ -503,8 +534,12 @@ async def get_score(
     db: AsyncSession = Depends(get_db),
 ):
     """The club's points in a season (calendar year; default: this one), by unit and month.
-    For the club — staff and active members — and the hierarchy above it."""
+    For the club — staff and active members — and the hierarchy above it. Staff with a
+    ministry read their ministry's; a member, the whole club's."""
     club = await membership_service.get_club(db, club_id)
     if not await can_view_club_score(db, current_user, club):
         raise HTTPException(status.HTTP_403_FORBIDDEN, SCORE_FORBIDDEN)
-    return await club_score.score(db, club, season or utcnow().date().year)
+    reach = await reach_of(db, current_user, club)
+    if reach.membership is not None and reach.membership.role == STUDENT:
+        reach = None  # the whole club: its score is every member's to read (D10)
+    return await club_score.score(db, club, season or utcnow().date().year, reach=reach)

@@ -27,10 +27,10 @@ from app.rbac import (
     can_view_roster,
     is_admin_role,
     is_master,
-    may_handle_minors,
     profile_is_minor,
     visible_avatar,
 )
+from app.reach import Reach, born_with, reach_of, require_club_wide
 from app.schemas.membership import (
     BulkApproval,
     ClubProfileOut,
@@ -61,11 +61,12 @@ from app.schemas.unit import (
     UnitOut,
     UnitUpdate,
 )
-from app.security import COUNSELOR, STUDENT, utcnow
+from app.security import CLUB_DIRECTOR, STUDENT, utcnow
 from app.services import attendance as attendance_service
 from app.services import club_logo
 from app.services import email as email_service
 from app.services import invitations as invitation_service
+from app.services import join_rules
 from app.services import memberships as membership_service
 from app.services import ministries as ministry_service
 from app.services import notifications
@@ -80,11 +81,15 @@ NOT_MANAGER_DETAIL = "No tienes permiso para gestionar los miembros de este club
 NOT_ROSTER_DETAIL = "No tienes permiso para ver la nómina de este club"
 
 
-async def _club_for_manager(db: AsyncSession, actor: User, club_id: uuid.UUID) -> Organization:
+async def _club_for_manager(
+    db: AsyncSession, actor: User, club_id: uuid.UUID
+) -> tuple[Organization, Reach]:
+    """The club, and how far the caller reaches inside it. Managing it comes first: the reach
+    only narrows."""
     club = await membership_service.get_club(db, club_id)
     if not await can_manage_members(db, actor, club):
         raise HTTPException(status.HTTP_403_FORBIDDEN, NOT_MANAGER_DETAIL)
-    return club
+    return club, await reach_of(db, actor, club)
 
 
 # ----------------------------------------------------------------------------
@@ -113,7 +118,7 @@ async def list_members(
         # yes, and one whose guardian withdrew it leaves the club "at once". The club's own
         # staff list who is in, or asking to be; the history stays with the hierarchy.
         raise HTTPException(status.HTTP_403_FORBIDDEN, NOT_ROSTER_DETAIL)
-    manages = await can_manage_members(db, current_user, club)
+    reading = await attendance_service.reading_scope(db, current_user, club)
     sees_guardians = await can_view_guardian_contact(db, current_user, club)
 
     stmt = (
@@ -127,12 +132,9 @@ async def list_members(
             ClubMembership.status == (status_filter or membership_service.ACTIVE),
         )
     )
-    if not manages and current_user.role == COUNSELOR:
-        # A counselor sees the members of THEIR units and nobody else (D7).
-        mine = await unit_service.counselor_unit_ids(db, club.id, current_user.id)
-        if not mine:
-            return []
-        stmt = stmt.where(ClubMembership.unit_id.in_(mine))
+    # A counselor sees the members of THEIR units and nobody else (D7); staff with a
+    # ministry, those of that ministry.
+    stmt = attendance_service.narrowed(stmt, reading)
     if role:
         stmt = stmt.where(ClubMembership.role == role)
     if unit_id:
@@ -143,8 +145,7 @@ async def list_members(
     # when they may handle minors. Whoever manages the club (director in grace,
     # secretary, administrators) reads the whole roster: that is how a club is
     # run and how an unverified instructor is noticed in the first place.
-    hide_minors = not manages and not may_handle_minors(current_user)
-    rows = [row for row in rows if not (hide_minors and is_minor_user(row[1]))]
+    rows = [row for row in rows if not (reading.hide_minors and is_minor_user(row[1]))]
     # Bloque H: cargos and attendance for the whole page in two queries, never one per row.
     extras = await _roster_extras(db, club.id, [row[0].id for row in rows])
     ministries = await ministry_service.refs_by_id(db, [row[0].ministry_id for row in rows])
@@ -342,22 +343,15 @@ async def export_members(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """The ACTIVE roster as CSV (UTF-8 with BOM, so a spreadsheet opens the accents right).
+    """The ACTIVE roster as CSV (UTF-8 with BOM, so a spreadsheet opens the accents right),
+    within the caller's reach.
     The director and the administrators above also get the adult member's e-mail and the
     name of a minor's guardian; the secretary never does (spec §5.7). Audited."""
-    club = await _club_for_manager(db, current_user, club_id)
+    club, reach = await _club_for_manager(db, current_user, club_id)
     with_contact = await can_view_guardian_contact(db, current_user, club)
-    rows = (
-        await db.execute(
-            select(ClubMembership, User)
-            .join(User, User.id == ClubMembership.user_id)
-            .where(
-                ClubMembership.club_id == club.id,
-                ClubMembership.status == membership_service.ACTIVE,
-            )
-            .order_by(User.name, User.id)
-        )
-    ).all()
+    # Whoever manages the club reads every unit, minors included (`reading_scope`).
+    reading = attendance_service.Reading(units=None, hide_minors=False, reach=reach)
+    rows = await attendance_service.active_members(db, club, reading)
     titles, attendance = await _roster_extras(db, club.id, [row[0].id for row in rows])
     units = await unit_service.units_by_id(db, club.id)
     guardians = await _guardian_names(db, rows) if with_contact else {}
@@ -414,10 +408,12 @@ async def change_member_role(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> MemberRow | ManagedMemberRow:
-    club = await _club_for_manager(db, current_user, club_id)
-    membership = await membership_service.get_membership_of_club(db, club, membership_id)
+    club, reach = await _club_for_manager(db, current_user, club_id)
+    membership = await membership_service.get_membership_of_club(
+        db, club, membership_id, reach=reach
+    )
     await membership_service.change_role(
-        db, membership, new_role=payload.role, actor=current_user, request=request
+        db, membership, new_role=payload.role, actor=current_user, reach=reach, request=request
     )
     await db.commit()
     return await _changed_member_row(db, current_user, club, membership)
@@ -432,12 +428,21 @@ async def change_member_ministry(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> MemberRow | ManagedMemberRow:
-    """Which of the club's ministries a member belongs to. It gives no authority, so whoever
-    manages the club may set it, for anybody."""
-    club = await _club_for_manager(db, current_user, club_id)
-    membership = await membership_service.get_membership_of_club(db, club, membership_id)
+    """Which of the club's ministries a member belongs to: an act of the whole club, refused
+    before the row is looked up. Whose ministry, in `rbac.ministry_change_refusal`."""
+    club, _ = await _club_for_manager(db, current_user, club_id)
+    reach = await require_club_wide(db, current_user, club)
+    membership = await membership_service.get_membership_of_club(
+        db, club, membership_id, reach=reach
+    )
     await membership_service.change_ministry(
-        db, membership, club=club, slug=payload.ministry, actor=current_user, request=request
+        db,
+        membership,
+        club=club,
+        slug=payload.ministry,
+        actor=current_user,
+        reach=reach,
+        request=request,
     )
     await db.commit()
     return await _changed_member_row(db, current_user, club, membership)
@@ -463,10 +468,12 @@ async def remove_member(
     db: AsyncSession = Depends(get_db),
 ):
     """Take somebody off the roster, always with a reason: it reaches them."""
-    club = await _club_for_manager(db, current_user, club_id)
-    membership = await membership_service.get_membership_of_club(db, club, membership_id)
+    club, reach = await _club_for_manager(db, current_user, club_id)
+    membership = await membership_service.get_membership_of_club(
+        db, club, membership_id, reach=reach
+    )
     membership, member = await membership_service.remove_member(
-        db, membership, reason=payload.reason, actor=current_user, request=request
+        db, membership, reason=payload.reason, actor=current_user, reach=reach, request=request
     )
     await notifications.queue_membership_decision(
         db,
@@ -497,8 +504,8 @@ async def list_requests(
 ):
     """What the club has to decide. A minor who asked is NOT here until their
     guardian authorized: the club does not get to know about them first (§7)."""
-    club = await _club_for_manager(db, current_user, club_id)
-    rows = await membership_service.pending_requests(db, club.id)
+    club, reach = await _club_for_manager(db, current_user, club_id)
+    rows = await membership_service.pending_requests(db, club.id, reach=reach)
     # `pending_requests` gives up on stale ones; that write belongs to this read.
     await db.commit()
     ministries = await ministry_service.refs_by_id(db, [row.ministry_id for row in rows])
@@ -541,6 +548,7 @@ async def _decide(
     background: BackgroundTasks,
     *,
     club: Organization,
+    reach: Reach,
     membership_id: uuid.UUID,
     actor: User,
     approve: bool,
@@ -549,11 +557,14 @@ async def _decide(
     request: Request,
     ministry: str | None = None,
 ) -> ClubMembership:
-    membership = await membership_service.get_membership_of_club(db, club, membership_id)
+    membership = await membership_service.get_membership_of_club(
+        db, club, membership_id, reach=reach
+    )
     membership, member = await membership_service.decide_request(
         db,
         membership,
         actor=actor,
+        reach=reach,
         approve=approve,
         role=role,
         reason=reason,
@@ -586,11 +597,12 @@ async def approve_request(
     """Let somebody in, with the role they asked for or another the actor may
     grant, and the requested ministry unless the body corrects it. If they belonged
     to another club, this is the transfer."""
-    club = await _club_for_manager(db, current_user, club_id)
+    club, reach = await _club_for_manager(db, current_user, club_id)
     membership = await _decide(
         db,
         background,
         club=club,
+        reach=reach,
         membership_id=membership_id,
         actor=current_user,
         approve=True,
@@ -612,11 +624,12 @@ async def reject_request(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    club = await _club_for_manager(db, current_user, club_id)
+    club, reach = await _club_for_manager(db, current_user, club_id)
     membership = await _decide(
         db,
         background,
         club=club,
+        reach=reach,
         membership_id=membership_id,
         actor=current_user,
         approve=False,
@@ -638,14 +651,21 @@ async def approve_all_requests(
     """One touch per intake (decision D2). Only STUDENT requests: a role that
     carries authority over minors is always decided one by one, and so is somebody
     who says they come to serve (`requested_post`)."""
-    club = await _club_for_manager(db, current_user, club_id)
+    club, reach = await _club_for_manager(db, current_user, club_id)
     approved = 0
-    for membership in await membership_service.pending_requests(db, club.id):
+    for membership in await membership_service.pending_requests(db, club.id, reach=reach):
         if membership.role != STUDENT or membership.requested_post is not None:
             continue
-        membership, member = await membership_service.decide_request(
-            db, membership, actor=current_user, approve=True, request=request
-        )
+        try:
+            membership, member = await membership_service.decide_request(
+                db, membership, actor=current_user, reach=reach, approve=True, request=request
+            )
+        except HTTPException as refusal:
+            # The last direction of another club cannot come yet: refused before anything is
+            # written, so theirs waits and the rest of the queue does not.
+            if refusal.detail != membership_service.LAST_CLUB_DIRECTION:
+                raise
+            continue
         await notifications.queue_membership_decision(
             db, background, membership=membership, member=member, club=club, approved=True
         )
@@ -657,6 +677,36 @@ async def approve_all_requests(
 # ----------------------------------------------------------------------------
 # Invitations (E3)
 # ----------------------------------------------------------------------------
+async def _invitation_in_reach(
+    db: AsyncSession, club: Organization, reach: Reach, invitation_id: uuid.UUID
+) -> ClubInvitation:
+    """404 for an invitation of another club, and for one out of the caller's reach."""
+    stmt = select(ClubInvitation).where(
+        ClubInvitation.id == invitation_id,
+        ClubInvitation.club_id == club.id,
+        reach.where(ClubInvitation.ministry_id),
+    )
+    invitation = (await db.execute(stmt)).scalar_one_or_none()
+    if invitation is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Invitación no encontrada en este club")
+    return invitation
+
+
+async def _invitations_out(
+    db: AsyncSession, invitations: list[ClubInvitation]
+) -> list[InvitationOut]:
+    refs = await ministry_service.refs_by_id(db, [row.ministry_id for row in invitations])
+    return [
+        as_invitation_out(
+            row,
+            state=invitation_service.state_of(row),
+            requires_approval=invitation_service.requires_approval(row),
+            ministry=refs.get(row.ministry_id),
+        )
+        for row in invitations
+    ]
+
+
 @router.post(
     "/{club_id}/invitations",
     response_model=InvitationCreated,
@@ -672,18 +722,21 @@ async def create_invitation(
 ):
     """The link the club shares. Its token comes back ONCE: it is never stored
     in the clear and no later read can show it again."""
-    club = await _club_for_manager(db, current_user, club_id)
+    club, reach = await _club_for_manager(db, current_user, club_id)
     brand = await site_context.email_brand_for_club(db, club.id)
     origin = brand.origin if brand else None
     invitation, token = await invitation_service.create(
         db,
         club=club,
         actor=current_user,
+        reach=reach,
         role=payload.role,
         max_uses=payload.max_uses,
         expires_in_days=payload.expires_in_days,
         email=payload.email,
         unit_id=payload.unit_id,
+        ministry=payload.ministry,
+        post=payload.post,
         request=request,
     )
     log = None
@@ -696,8 +749,17 @@ async def create_invitation(
             entity_id=invitation.id,
         )
     await db.commit()
+    out = (await _invitations_out(db, [invitation]))[0]
 
     if log is not None:
+        # What a direction directs, so the mail can say it. Other invitations: as always.
+        direction = {}
+        if out.role == CLUB_DIRECTOR:
+            ref = out.ministry
+            direction = {
+                "ministry_name": email_service.ministry_label(ref.slug, ref.name) if ref else None,
+                "post": out.post,
+            }
         # After the commit, and never able to fail the request (pattern of org.py).
         background.add_task(
             notifications.send_and_record,
@@ -709,13 +771,10 @@ async def create_invitation(
             invitation_service.join_url(token, origin),
             current_user.name,
             **site_context.brand_kwargs(brand),
+            **direction,
         )
     return InvitationCreated(
-        invitation=as_invitation_out(
-            invitation,
-            state=invitation_service.state_of(invitation),
-            requires_approval=invitation_service.requires_approval(invitation),
-        ),
+        invitation=out,
         token=token,
         url=invitation_service.join_url(token, origin),
         whatsapp_url=invitation_service.whatsapp_url(club.name, token, origin),
@@ -728,20 +787,13 @@ async def list_invitations(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    club = await _club_for_manager(db, current_user, club_id)
+    club, reach = await _club_for_manager(db, current_user, club_id)
     stmt = (
         select(ClubInvitation)
-        .where(ClubInvitation.club_id == club.id)
+        .where(ClubInvitation.club_id == club.id, reach.where(ClubInvitation.ministry_id))
         .order_by(ClubInvitation.created_at.desc())
     )
-    return [
-        as_invitation_out(
-            row,
-            state=invitation_service.state_of(row),
-            requires_approval=invitation_service.requires_approval(row),
-        )
-        for row in (await db.execute(stmt)).scalars().all()
-    ]
+    return await _invitations_out(db, list((await db.execute(stmt)).scalars().all()))
 
 
 @router.delete("/{club_id}/invitations/{invitation_id}", status_code=status.HTTP_204_NO_CONTENT)
@@ -753,14 +805,9 @@ async def revoke_invitation(
     db: AsyncSession = Depends(get_db),
 ):
     """Kill a link. Idempotent: a link that was already dead answers the same."""
-    club = await _club_for_manager(db, current_user, club_id)
-    stmt = select(ClubInvitation).where(
-        ClubInvitation.id == invitation_id, ClubInvitation.club_id == club.id
-    )
-    invitation = (await db.execute(stmt)).scalar_one_or_none()
-    if invitation is None:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "Invitación no encontrada en este club")
-    if not can_grant_club_role(current_user, invitation.role):
+    club, reach = await _club_for_manager(db, current_user, club_id)
+    invitation = await _invitation_in_reach(db, club, reach, invitation_id)
+    if not can_grant_club_role(current_user, invitation.role, reach):
         raise HTTPException(
             status.HTTP_403_FORBIDDEN, "No puedes revocar invitaciones de ese rol."
         )
@@ -780,31 +827,22 @@ async def renew_invitation(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """Bloque H §4: a new multi-use link with the same rules (role, uses, unit, length,
+    """Bloque H §4: a new multi-use link with the same rules (role, uses, unit, ministry, length,
     within the 90-day maximum); the old one is revoked. Its token comes back ONCE."""
-    club = await _club_for_manager(db, current_user, club_id)
-    stmt = select(ClubInvitation).where(
-        ClubInvitation.id == invitation_id, ClubInvitation.club_id == club.id
-    )
-    invitation = (await db.execute(stmt)).scalar_one_or_none()
-    if invitation is None:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "Invitación no encontrada en este club")
-    if not can_grant_club_role(current_user, invitation.role):
+    club, reach = await _club_for_manager(db, current_user, club_id)
+    invitation = await _invitation_in_reach(db, club, reach, invitation_id)
+    if not can_grant_club_role(current_user, invitation.role, reach):
         raise HTTPException(
             status.HTTP_403_FORBIDDEN, "No puedes renovar invitaciones de ese rol."
         )
     brand = await site_context.email_brand_for_club(db, club.id)
     origin = brand.origin if brand else None
     renewed, token = await invitation_service.renew(
-        db, invitation, club=club, actor=current_user, request=request
+        db, invitation, club=club, actor=current_user, reach=reach, request=request
     )
     await db.commit()
     return InvitationCreated(
-        invitation=as_invitation_out(
-            renewed,
-            state=invitation_service.state_of(renewed),
-            requires_approval=invitation_service.requires_approval(renewed),
-        ),
+        invitation=(await _invitations_out(db, [renewed]))[0],
         token=token,
         url=invitation_service.join_url(token, origin),
         whatsapp_url=invitation_service.whatsapp_url(club.name, token, origin),
@@ -825,8 +863,9 @@ async def update_club_profile(
     """Meeting day and time, contact, whether the club takes join requests and (Bloque H)
     the description and logo of its public page (`GET /clubs/{id}/profile`).
     A whitelist inside `metadata_json.profile`: it never touches the name, the
-    location or the place of the club in the tree."""
-    club = await _club_for_manager(db, current_user, club_id)
+    location or the place of the club in the tree. An act of the whole club: 403
+    `club_wide_only` for whoever reaches one ministry."""
+    club, _ = await _club_for_manager(db, current_user, club_id)
     changes = payload.model_dump(exclude_unset=True)
     if not changes:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "No hay nada que actualizar")
@@ -834,6 +873,8 @@ async def update_club_profile(
         # 022: the logo is a column, and only the director or the association (or above)
         # changes it — the secretary edits the rest of the profile, never the logo.
         await club_logo.require_logo_rights(db, current_user, club)
+    await require_club_wide(db, current_user, club)
+    if "logo_url" in changes:
         club.logo_url = changes["logo_url"]
 
     metadata = dict(club.metadata_json or {})
@@ -874,14 +915,21 @@ async def list_units(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """Active units with their headcount, cap, age bracket and counselor."""
+    """Active units with their headcount, cap, age bracket, counselor and ministry: those
+    within the caller's reach."""
     club = await membership_service.get_club(db, club_id)
     if not await can_view_roster(db, current_user, club):
         raise HTTPException(status.HTTP_403_FORBIDDEN, NOT_ROSTER_DETAIL)
+    units = await unit_service.active_units(
+        db, club.id, reach=await reach_of(db, current_user, club)
+    )
     counts = await unit_service.member_counts(db, club.id)
+    ministries = await ministry_service.refs_by_id(db, [unit.ministry_id for unit in units])
     return [
-        await unit_service.as_out(db, unit, members=counts.get(unit.id, 0))
-        for unit in await unit_service.active_units(db, club.id)
+        await unit_service.as_out(
+            db, unit, members=counts.get(unit.id, 0), ministries=ministries
+        )
+        for unit in units
     ]
 
 
@@ -893,7 +941,7 @@ async def create_unit(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    club = await _club_for_manager(db, current_user, club_id)
+    club, reach = await _club_for_manager(db, current_user, club_id)
     unit = await unit_service.create(
         db,
         club=club,
@@ -902,6 +950,7 @@ async def create_unit(
         min_age=payload.min_age,
         max_age=payload.max_age,
         capacity=payload.capacity,
+        ministry=await born_with(db, reach, club, payload.ministry),
         request=request,
     )
     await db.commit()
@@ -917,13 +966,21 @@ async def update_unit(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """The cap is hard, so it never drops below the people already inside."""
-    club = await _club_for_manager(db, current_user, club_id)
-    unit = await unit_service.get_unit(db, club, unit_id)
+    """The cap is hard, so it never drops below the people already inside. Which ministry a
+    unit belongs to is decided by whoever reaches the whole club."""
+    club, reach = await _club_for_manager(db, current_user, club_id)
     changes = payload.model_dump(exclude_unset=True)
+    if "ministry" in changes:
+        await require_club_wide(db, current_user, club)
+    # Locked, so nobody enters or takes charge of it while its ministry changes.
+    unit = await unit_service.get_unit(db, club, unit_id, lock=True, reach=reach)
     if not changes:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "No hay nada que actualizar")
-    await unit_service.update(db, unit, actor=current_user, changes=changes, request=request)
+    if changes.get("ministry") is not None:
+        changes["ministry"] = await join_rules.club_ministry(db, club, changes["ministry"])
+    await unit_service.update(
+        db, unit, club=club, actor=current_user, changes=changes, request=request
+    )
     await db.commit()
     return await unit_service.as_out(db, unit)
 
@@ -937,8 +994,8 @@ async def archive_unit(
     db: AsyncSession = Depends(get_db),
 ):
     """Archive, never delete: the year's history stays and the name is freed."""
-    club = await _club_for_manager(db, current_user, club_id)
-    unit = await unit_service.get_unit(db, club, unit_id)
+    club, reach = await _club_for_manager(db, current_user, club_id)
+    unit = await unit_service.get_unit(db, club, unit_id, reach=reach)
     await unit_service.archive(db, unit, actor=current_user, request=request)
     await db.commit()
 
@@ -959,9 +1016,12 @@ async def set_unit_counselor(
         raise HTTPException(
             status.HTTP_403_FORBIDDEN, "Sólo la dirección del club nombra consejeros de unidad"
         )
-    unit = await unit_service.get_unit(db, club, unit_id)
+    reach = await reach_of(db, current_user, club)
+    unit = await unit_service.get_unit(db, club, unit_id, lock=True, reach=reach)
     membership = (
-        await membership_service.get_membership_of_club(db, club, payload.membership_id)
+        await membership_service.get_membership_of_club(
+            db, club, payload.membership_id, reach=reach
+        )
         if payload.membership_id is not None
         else None
     )
@@ -983,14 +1043,17 @@ async def set_member_unit(
 ):
     """Put a member in a unit, move them, or take them out (`unit_id: null`).
     The cap is hard; the age bracket only comes back as `age_warning`."""
-    club = await _club_for_manager(db, current_user, club_id)
-    membership = await membership_service.get_membership_of_club(db, club, membership_id)
+    club, reach = await _club_for_manager(db, current_user, club_id)
+    membership = await membership_service.get_membership_of_club(
+        db, club, membership_id, reach=reach
+    )
     result = await unit_service.assign_member(
         db,
         club=club,
         membership=membership,
         unit_id=payload.unit_id,
         actor=current_user,
+        reach=reach,
         request=request,
     )
     await db.commit()

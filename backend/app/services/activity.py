@@ -12,7 +12,7 @@ import uuid
 from datetime import date
 
 from fastapi import HTTPException, Request, status
-from sqlalchemy import func, or_, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import ActivityLog, HonorEnrollment, Organization, User
@@ -23,6 +23,7 @@ from app.rbac import (
     is_master,
     member_club,
 )
+from app.reach import Reach, reach_of, with_people
 from app.schemas.activity import ActivityCreate, ActivityDecision, ActivityListOut, ActivityOut
 from app.schemas.portfolio import PersonRef
 from app.security import utcnow
@@ -58,8 +59,14 @@ async def approved_totals(db: AsyncSession, enrollment: HonorEnrollment) -> dict
 # Serialization
 # ----------------------------------------------------------------------------
 async def _out(
-    db: AsyncSession, logs: list[ActivityLog], actor: User, *, deciders: bool = True
+    db: AsyncSession,
+    logs: list[ActivityLog],
+    actor: User,
+    *,
+    deciders: bool = True,
+    reach: Reach | None = None,
 ) -> list[ActivityOut]:
+    """`reach`: the actor's, when the caller holds it (a queue of many members)."""
     people = {
         user.id: user
         for user in (
@@ -73,7 +80,20 @@ async def _out(
             )
         ).scalars()
     }
+    if reach is not None:
+        reach = await with_people(db, reach, people.values())
     out = []
+    # The answer is the same for every log of a member and category: asked once.
+    may_decide: dict[tuple[uuid.UUID, str], bool] = {}
+
+    async def can_decide(member: User, category: str) -> bool:
+        key = (member.id, category)
+        if key not in may_decide:
+            may_decide[key] = await can_approve_activity(
+                db, actor, member, category, reach=reach
+            )
+        return may_decide[key]
+
     for log in logs:
         member = people.get(log.user_id)
         decider = people.get(log.decided_by_id) if log.decided_by_id else None
@@ -95,7 +115,7 @@ async def _out(
                     deciders
                     and log.status == SUBMITTED
                     and member is not None
-                    and await can_approve_activity(db, actor, member, log.category)
+                    and await can_decide(member, log.category)
                 ),
             )
         )
@@ -222,26 +242,32 @@ async def queue(
     conditions = [ActivityLog.status == SUBMITTED, ActivityLog.user_id != actor.id]
     if club_id is not None:
         conditions.append(ActivityLog.club_id == club_id)
+    reach = None
     if not is_master(actor):
-        reach = []
+        arms = []
         club = await member_club(db, actor)
         if club is not None:
-            reach.append(ActivityLog.club_id == club.id)
+            # Staff with a ministry decide for the people of that ministry. Cut here and not
+            # only row by row, so a page is not emptied by the rows of the others.
+            reach = await reach_of(db, actor, club)
+            arms.append(
+                and_(ActivityLog.club_id == club.id, reach.where_person(ActivityLog.user_id))
+            )
         paths = await club_scope_paths(db, actor)  # [] unless the actor is an administrator
         if paths:
-            reach.append(
+            arms.append(
                 ActivityLog.club_id.in_(
                     select(Organization.id).where(
                         or_(*[Organization.path.op("<@")(path) for path in paths])
                     )
                 )
             )
-        if not reach:
+        if not arms:
             raise HTTPException(
                 status.HTTP_403_FORBIDDEN,
                 "Solo quien aprueba horas de un club tiene cola de actividades",
             )
-        conditions.append(or_(*reach) if len(reach) > 1 else reach[0])
+        conditions.append(or_(*arms) if len(arms) > 1 else arms[0])
     rows = (
         await db.execute(
             select(ActivityLog)
@@ -253,7 +279,7 @@ async def queue(
     ).scalars().all()
     # The serializer asks `can_approve_activity` row by row: the club filter above is only a
     # coarse SQL narrowing, never the last word.
-    out = await _out(db, list(rows), actor)
+    out = await _out(db, list(rows), actor, reach=reach)
     return [row for row in out if row.can_decide]
 
 

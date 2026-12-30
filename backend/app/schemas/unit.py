@@ -12,6 +12,8 @@ import uuid as uuid_module
 
 from pydantic import BaseModel, Field, model_validator
 
+from app.schemas.ministry import MINISTRY_SLUG_PATTERN, MinistryRef
+
 MIN_AGE = 4
 MAX_AGE = 120
 
@@ -44,12 +46,16 @@ class _UnitWritable(BaseModel):
 
 class UnitCreate(_UnitWritable):
     name: str = Field(min_length=2, max_length=80)
+    # A slug; without one, the unit is born in the creator's ministry, if they reach only one.
+    ministry: str | None = Field(default=None, pattern=MINISTRY_SLUG_PATTERN)
 
 
 class UnitUpdate(_UnitWritable):
     """Every field optional; `exclude_unset` tells "leave it" from "clear it"."""
 
     name: str | None = Field(default=None, min_length=2, max_length=80)
+    # A slug; `null` makes it a unit of the whole club.
+    ministry: str | None = Field(default=None, pattern=MINISTRY_SLUG_PATTERN)
 
 
 class UnitOut(BaseModel):
@@ -62,6 +68,8 @@ class UnitOut(BaseModel):
     # How many ACTIVE memberships are in it right now.
     members: int = 0
     counselor: PersonRef | None = None
+    # None = a unit of the whole club.
+    ministry: MinistryRef | None = None
     status: str
 
 

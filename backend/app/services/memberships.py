@@ -21,13 +21,28 @@ import uuid
 from datetime import timedelta
 
 from fastapi import HTTPException, Request, status
-from sqlalchemy import select
+from sqlalchemy import and_, or_, select, union_all
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models import ClubInvitation, ClubMembership, Guardianship, Organization, User
+from app.models import (
+    ClubInvitation,
+    ClubMembership,
+    ClubUnit,
+    Guardianship,
+    Organization,
+    User,
+)
 from app.people import is_minor_user
-from app.rbac import CONSENT_GRANTED, can_grant_club_role
+from app.rbac import (
+    CONSENT_GRANTED,
+    can_act_on_membership,
+    can_grant_club_role,
+    ministry_change_refusal,
+)
+from app.reach import Reach, born_with, reach_of
 from app.security import (
+    CLUB_APPROVED,
+    CLUB_APPROVED_BY_CLUB,
     CLUB_DIRECTOR,
     CLUB_LEVEL_ROLES,
     CLUB_SCOPED_ROLES,
@@ -38,7 +53,7 @@ from app.security import (
     utcnow,
 )
 from app.schemas.ministry import MinistryRef
-from app.services import join_rules, units
+from app.services import join_rules, officers, units
 from app.services import ministries as ministry_service
 from app.services.audit import record_audit
 
@@ -72,6 +87,17 @@ ONLY_DIRECTOR_DETAIL = (
     "Eres el único director del club: el relevo lo hace la asociación antes de que puedas salir."
 )
 MINOR_ROLE_DETAIL = "Un menor de edad sólo puede tener el rol STUDENT."
+MEMBERSHIP_NOT_FOUND = "Membresía no encontrada en este club"
+
+# Naming a direction (D6).
+MINISTRY_DIRECTION_NEEDS_MINISTRIES = "ministry_direction_needs_ministries"
+DIRECTOR_KIND_REQUIRED = "director_kind_required"
+# `via` of the audit row of a direction: named by the administration, or from inside the club.
+VIA_ADMIN = "admin"
+VIA_ROSTER = "club_roster"
+VIA_INVITATION = "club_invitation"
+# Approving a transfer that would leave the person's club without its direction.
+LAST_CLUB_DIRECTION = "last_club_direction"
 
 
 # ----------------------------------------------------------------------------
@@ -101,16 +127,44 @@ async def get_club(db: AsyncSession, club_id: uuid.UUID) -> Organization:
 
 
 async def get_membership_of_club(
-    db: AsyncSession, club: Organization, membership_id: uuid.UUID
+    db: AsyncSession,
+    club: Organization,
+    membership_id: uuid.UUID,
+    *,
+    reach: Reach | None,
 ) -> ClubMembership:
-    """404 for a membership of another club: an outsider learns nothing."""
+    """404 for a membership of another club, and for one out of the caller's `reach` (None: the
+    whole club): an outsider learns nothing."""
     stmt = select(ClubMembership).where(
         ClubMembership.id == membership_id, ClubMembership.club_id == club.id
     )
     membership = (await db.execute(stmt)).scalar_one_or_none()
-    if membership is None:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "Membresía no encontrada en este club")
+    if membership is None or (reach is not None and not reach.covers(membership.ministry_id)):
+        raise HTTPException(status.HTTP_404_NOT_FOUND, MEMBERSHIP_NOT_FOUND)
     return membership
+
+
+async def lock_membership(
+    db: AsyncSession, membership: ClubMembership, *, reach: Reach | None
+) -> None:
+    """Read the row again and hold it until the commit; 404 when it left the caller's `reach`
+    meanwhile (None: whoever calls answers for that). Whether somebody may change it depends
+    on its role and its ministry, so neither may move between the check and the write: a
+    promotion crossing a cleared ministry would make a direction of the whole club."""
+    await db.refresh(membership, with_for_update=True)
+    if reach is not None and not reach.covers(membership.ministry_id):
+        raise HTTPException(status.HTTP_404_NOT_FOUND, MEMBERSHIP_NOT_FOUND)
+
+
+async def lock_active(
+    db: AsyncSession, membership: ClubMembership, member: User
+) -> ClubMembership | None:
+    """`lock_membership`, with the account read again too. None when they left the club while
+    this waited: to the caller, somebody who is not a member any more."""
+    # No reach: it is the person's own acceptance, or an act of the administration.
+    await lock_membership(db, membership, reach=None)
+    await db.refresh(member)
+    return membership if membership.status == ACTIVE else None
 
 
 async def member_known_to_club(db: AsyncSession, membership: ClubMembership) -> User:
@@ -127,17 +181,71 @@ async def member_known_to_club(db: AsyncSession, membership: ClubMembership) -> 
         and is_minor_user(member)
     )
     if member is None or unauthorized_minor:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "Membresía no encontrada en este club")
+        raise HTTPException(status.HTTP_404_NOT_FOUND, MEMBERSHIP_NOT_FOUND)
     return member
 
 
-async def count_active_directors(db: AsyncSession, club_id: uuid.UUID) -> int:
-    stmt = select(ClubMembership.id).where(
+def _active_directors(club_id: uuid.UUID):
+    return select(ClubMembership.id).where(
         ClubMembership.club_id == club_id,
         ClubMembership.status == ACTIVE,
         ClubMembership.role == CLUB_DIRECTOR,
     )
-    return len((await db.execute(stmt)).scalars().all())
+
+
+async def counted_directions(db: AsyncSession, club_id: uuid.UUID) -> set[uuid.UUID]:
+    """The memberships of the directors with the whole club in view that the administration
+    named. The direction of a ministry does not count, nor a JA one the club invited: with
+    those, a director would hand the club over without the association."""
+    stmt = (
+        _active_directors(club_id)
+        .join(User, User.id == ClubMembership.user_id)
+        .where(ClubMembership.ministry_id.is_(None), User.club_approval_via.is_(None))
+    )
+    return set((await db.execute(stmt)).scalars().all())
+
+
+async def _lock_director(db: AsyncSession, membership: ClubMembership) -> None:
+    """`lock_membership` for somebody who may be the last direction: it holds every director of the
+    club, in one order, so two of them cannot go at the same time, each counting on the other."""
+    await db.execute(
+        _active_directors(membership.club_id).order_by(ClubMembership.id).with_for_update()
+    )
+    # No reach: a director who leaves does it themselves, maybe for a club whose direction is the
+    # one deciding, and only somebody who reaches the whole club changes the ministry of one.
+    await lock_membership(db, membership, reach=None)
+
+
+def _is_club_direction(membership: ClubMembership) -> bool:
+    return membership.role == CLUB_DIRECTOR and membership.ministry_id is None
+
+
+async def _require_another_direction(
+    db: AsyncSession, membership: ClubMembership, detail: str = ONLY_DIRECTOR_DETAIL
+) -> None:
+    """409 when `membership` is the last direction of the whole club that the administration
+    named (D6). A club without one has nobody to certify or to decide. Whoever is not one of
+    them goes freely. Lock it first: `_lock_director`."""
+    if _is_club_direction(membership) and await counted_directions(db, membership.club_id) == {
+        membership.id
+    }:
+        raise join_rules.JoinRefused(status.HTTP_409_CONFLICT, detail, join_rules.OTHER)
+
+
+async def require_a_direction_stays(
+    db: AsyncSession, current: ClubMembership, detail: str = ONLY_DIRECTOR_DETAIL
+) -> None:
+    """Asked before somebody's ACTIVE membership closes because they go to another club, or open
+    one: an active club of several ministries is never left to its ministry directions alone.
+    Any other club lets its director go, and so does a transfer the administration makes."""
+    if current.role != CLUB_DIRECTOR:
+        return
+    await _lock_director(db, current)
+    if current.status != ACTIVE or not _is_club_direction(current):
+        return
+    club = await get_club(db, current.club_id)
+    if club.status == "active" and len(await ministry_service.list_of(db, club)) >= 2:
+        await _require_another_direction(db, current, detail)
 
 
 # ----------------------------------------------------------------------------
@@ -203,6 +311,7 @@ async def activate(
         if current.club_id == membership.club_id:
             raise HTTPException(status.HTTP_409_CONFLICT, "Ya eres miembro de este club.")
         _close(current, end_reason=TRANSFERRED, actor=actor, now=now)
+        await _close_ja_cargo(db, current, actor=actor or member, request=request)
         # E7: the letter backs the person before the church of the club they
         # are leaving; the new club validates them again (integrity rule 7).
         member.leader_verified_until = None
@@ -223,13 +332,7 @@ async def activate(
             request=request,
         )
 
-    # Anything else this person had pending dies with the decision.
-    for other in await open_memberships(db, member.id):
-        if other.id != membership.id:
-            other.status = CANCELLED
-            other.end_reason = EXPIRED
-            other.ended_at = now
-            other.updated_at = now
+    await _cancel_other_requests(db, membership)
 
     membership.status = ACTIVE
     membership.started_at = membership.started_at or now
@@ -268,6 +371,17 @@ async def activate(
     return membership
 
 
+async def _cancel_other_requests(db: AsyncSession, membership: ClubMembership) -> None:
+    """Anything else this person had pending dies with the decision."""
+    now = utcnow()
+    for other in await open_memberships(db, membership.user_id):
+        if other.id != membership.id:
+            other.status = CANCELLED
+            other.end_reason = EXPIRED
+            other.ended_at = now
+            other.updated_at = now
+
+
 async def end(
     db: AsyncSession,
     membership: ClubMembership,
@@ -282,10 +396,12 @@ async def end(
     """
     Close an ACTIVE membership and detach the account: no organization, no
     club-only role, and the open portfolio enrollments lose their club (flow 5
-    of block A: nobody can review until there is a club again).
+    of block A: nobody can review until there is a club again). A direction that
+    was the club's to give falls to STUDENT and may join again.
     """
     now = utcnow()
     _close(membership, end_reason=end_reason, actor=actor, now=now, reason=reason)
+    await _close_ja_cargo(db, membership, actor=actor or member, request=request)
 
     # E5: leaving the club leaves its unit, and whoever is gone leads none of
     # the club's units any more.
@@ -305,6 +421,9 @@ async def end(
             # These two only exist inside a club; INSTRUCTOR and STUDENT are the
             # person's own and survive the exit.
             member.role = STUDENT
+        if _is_the_clubs_to_give(member, membership):
+            member.role = STUDENT
+            await release_direction(db, member, membership, actor=actor, request=request)
         await db.flush()
         await _on_club_changed(db, member.id, None)
     await _mirror_roles(db, member.id, membership.club_id, actor)
@@ -339,6 +458,152 @@ def _close(
     membership.updated_at = now
     if reason:
         membership.decision_reason = reason
+
+
+# ----------------------------------------------------------------------------
+# Directions (D6): CLUB_DIRECTOR with a ministry, or without one (the whole club)
+# ----------------------------------------------------------------------------
+def _is_the_clubs_to_give(member: User, membership: ClubMembership) -> bool:
+    """A direction that is released when it ends: that of a ministry, whoever named it, and any
+    the club itself named (the JA one). One the administration named is the administration's."""
+    return membership.role == CLUB_DIRECTOR and (
+        membership.ministry_id is not None or member.club_approval_via == CLUB_APPROVED_BY_CLUB
+    )
+
+
+async def _close_ja_cargo(
+    db: AsyncSession, membership: ClubMembership, *, actor: User, request: Request | None = None
+) -> None:
+    """The JA cargo lasts as long as its direction. Called after every change of the role, the
+    ministry or the state of a membership; it does nothing while it directs the whole club."""
+    if membership.status != ACTIVE or not _is_club_direction(membership):
+        await officers.close_ja(db, membership.id, actor=actor, request=request)
+
+
+async def stage_direction(
+    db: AsyncSession,
+    member: User,
+    membership: ClubMembership,
+    *,
+    actor: User,
+    via: str,
+    request: Request | None = None,
+) -> None:
+    """What naming a direction leaves on the account, whoever names it: `club_approval`
+    APPROVED and its audit row. It starts the grace period of decision D4 only when the
+    administration names: `club_approval_via` says when it was the club."""
+    club = await db.get(Organization, membership.club_id)
+    member.club_approval = CLUB_APPROVED
+    member.club_approval_reason = None
+    member.club_approval_at = utcnow()
+    member.club_approval_via = (
+        CLUB_APPROVED_BY_CLUB if via in (VIA_ROSTER, VIA_INVITATION) else None
+    )
+    record_audit(
+        db,
+        action="CLUB_DIRECTOR_ASSIGN",
+        entity_type="ORGANIZATION",
+        entity_id=club.id,
+        actor=actor,
+        details=f"{member.email} appointed director of CLUB {club.name}",
+        metadata={"via": via, "director_id": str(member.id), "membership_id": str(membership.id)},
+        request=request,
+    )
+
+
+async def release_direction(
+    db: AsyncSession,
+    member: User,
+    membership: ClubMembership,
+    *,
+    actor: User | None,
+    request: Request | None = None,
+) -> None:
+    """Undo `stage_direction`: with `club_approval` left, no club would take them again."""
+    member.club_approval = None
+    member.club_approval_reason = None
+    member.club_approval_at = None
+    member.club_approval_via = None
+    record_audit(
+        db,
+        action="CLUB_DIRECTOR_RELEASE",
+        entity_type="ORGANIZATION",
+        entity_id=membership.club_id,
+        actor=actor or member,
+        details=f"{member.email} no longer directs club {membership.club_id}",
+        metadata={"director_id": str(member.id), "membership_id": str(membership.id)},
+        request=request,
+    )
+
+
+def _write_role(
+    db: AsyncSession,
+    membership: ClubMembership,
+    role: str,
+    *,
+    actor: User,
+    request: Request | None = None,
+    audit_extra: dict | None = None,
+) -> None:
+    """The role of the row, with its audit row. The account's own role is the caller's."""
+    previous = membership.role
+    membership.role = role
+    membership.updated_at = utcnow()
+    record_audit(
+        db,
+        action="MEMBERSHIP_ROLE_CHANGE",
+        entity_type=MEMBERSHIP,
+        entity_id=membership.id,
+        actor=actor,
+        details=f"{previous} -> {role}",
+        metadata={
+            "club_id": str(membership.club_id),
+            "from": previous,
+            "to": role,
+            **(audit_extra or {}),
+        },
+        request=request,
+    )
+
+
+async def change_in_place(
+    db: AsyncSession,
+    membership: ClubMembership,
+    *,
+    member: User,
+    role: str,
+    ministry: MinistryRef | None,
+    actor: User,
+    via: str,
+    request: Request | None = None,
+    audit_extra: dict | None = None,
+) -> ClubMembership:
+    """Role and ministry of an ACTIVE membership, with everything that follows from them. It
+    checks no permission: the caller has, on the row it holds (`lock_membership`).
+
+    `via`: how a direction was named; `audit_extra`: more metadata for both audit rows."""
+    if is_minor_user(member) and role != STUDENT:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, MINOR_ROLE_DETAIL)
+    before = (membership.role, membership.ministry_id)
+    if role != membership.role:
+        _write_role(
+            db, membership, role, actor=actor, request=request, audit_extra=audit_extra
+        )
+        if not _attached_elsewhere(member, membership.club_id):
+            member.role = role
+        await db.flush()
+        await _mirror_roles(db, member.id, membership.club_id, actor)
+    await _set_ministry(
+        db, membership, ministry, actor=actor, request=request, audit_extra=audit_extra
+    )
+    if role == CLUB_DIRECTOR and before != (membership.role, membership.ministry_id):
+        # Nobody directs a club while asking to move to another one.
+        await _cancel_other_requests(db, membership)
+        await stage_direction(db, member, membership, actor=actor, via=via, request=request)
+    elif before[0] == CLUB_DIRECTOR and role != CLUB_DIRECTOR:
+        await release_direction(db, member, membership, actor=actor, request=request)
+        await _close_ja_cargo(db, membership, actor=actor, request=request)
+    return membership
 
 
 # ----------------------------------------------------------------------------
@@ -390,6 +655,7 @@ async def close_active_for_move(
     current = await active_membership(db, member.id)
     if current is not None:
         _close(current, end_reason=end_reason, actor=actor, now=utcnow())
+        await _close_ja_cargo(db, current, actor=actor or member)
         await db.flush()
     return current
 
@@ -401,9 +667,12 @@ async def leave(
     membership = await active_membership(db, member.id)
     if membership is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, NO_MEMBERSHIP_DETAIL)
-    if membership.role == CLUB_DIRECTOR and await count_active_directors(db, membership.club_id) <= 1:
-        # A club without a director has nobody to certify or to decide.
-        raise HTTPException(status.HTTP_409_CONFLICT, ONLY_DIRECTOR_DETAIL)
+    await _lock_director(db, membership)
+    if membership.status != ACTIVE:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, NO_MEMBERSHIP_DETAIL)
+    # They may have been named a direction while this waited: `end` reads it from the account.
+    await db.refresh(member)
+    await _require_another_direction(db, membership)
     return await end(
         db,
         membership,
@@ -421,45 +690,76 @@ async def change_role(
     *,
     new_role: str,
     actor: User,
+    reach: Reach,
     request: Request | None = None,
 ) -> ClubMembership:
     """`PATCH /clubs/{club_id}/members/{id}`: the role inside the club, which
     is also the account's role while the membership lasts."""
+    await lock_membership(db, membership, reach=reach)
     member = await member_known_to_club(db, membership)
     if member.id == actor.id:
         raise HTTPException(status.HTTP_403_FORBIDDEN, "No puedes cambiar tu propio rol.")
     if is_minor_user(member) and new_role != STUDENT:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, MINOR_ROLE_DETAIL)
-    if not can_grant_club_role(actor, new_role):
-        raise HTTPException(
-            status.HTTP_403_FORBIDDEN, f"No puedes conceder el rol {new_role} en este club."
-        )
+    if not can_grant_club_role(actor, new_role, reach):
+        raise _cannot_grant(new_role)
     # You cannot act on somebody whose role you do not outrank (a secretary
     # never touches an instructor, a director never touches another director).
-    if not can_grant_club_role(actor, membership.role):
+    if not can_act_on_membership(actor, membership, reach):
         raise HTTPException(
             status.HTTP_403_FORBIDDEN, "No puedes gestionar a esta persona en el club."
         )
+    if new_role == CLUB_DIRECTOR:
+        await _require_a_ministry_to_direct(db, membership)
 
-    previous = membership.role
-    membership.role = new_role
-    membership.updated_at = utcnow()
-    if membership.status == ACTIVE:
-        if not _attached_elsewhere(member, membership.club_id):
-            member.role = new_role
-        await db.flush()
-        await _mirror_roles(db, member.id, membership.club_id, actor)
-    record_audit(
+    if membership.status != ACTIVE or new_role == membership.role:
+        # A request that waits, or nothing to change: only the row.
+        _write_role(db, membership, new_role, actor=actor, request=request)
+        return membership
+    own = await ministry_service.refs_by_id(db, [membership.ministry_id])
+    return await change_in_place(
         db,
-        action="MEMBERSHIP_ROLE_CHANGE",
-        entity_type=MEMBERSHIP,
-        entity_id=membership.id,
+        membership,
+        member=member,
+        role=new_role,
+        ministry=own.get(membership.ministry_id),
         actor=actor,
-        details=f"{previous} -> {new_role}",
-        metadata={"club_id": str(membership.club_id), "from": previous, "to": new_role},
+        via=VIA_ADMIN if reach.administration else VIA_ROSTER,
         request=request,
     )
-    return membership
+
+
+def _cannot_grant(role: str) -> HTTPException:
+    return HTTPException(
+        status.HTTP_403_FORBIDDEN, f"No puedes conceder el rol {role} en este club."
+    )
+
+
+async def _require_a_ministry_to_direct(db: AsyncSession, membership: ClubMembership) -> None:
+    """The roster only names the direction of a ministry, among the people who are in the club.
+    A club without ministries has none to direct: the answer it always gave."""
+    club = await get_club(db, membership.club_id)
+    ministries = await ministry_service.list_of(db, club)
+    if membership.status != ACTIVE or not ministries:
+        raise _cannot_grant(CLUB_DIRECTOR)
+    if membership.ministry_id is None:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, DIRECTOR_KIND_REQUIRED)
+    await require_ministry_to_direct(db, club, membership.ministry_id)
+
+
+async def require_ministry_to_direct(
+    db: AsyncSession, club: Organization, ministry_id: uuid.UUID
+) -> None:
+    """A ministry has a direction of its own only in a club of two or more, and one of them."""
+    ministries = await ministry_service.list_of(db, club)
+    if len(ministries) < 2:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_ENTITY, MINISTRY_DIRECTION_NEEDS_MINISTRIES
+        )
+    if str(ministry_id) not in {ref.id for ref in ministries}:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_ENTITY, join_rules.MINISTRY_NOT_IN_CLUB
+        )
 
 
 async def remove_member(
@@ -468,19 +768,21 @@ async def remove_member(
     *,
     reason: str,
     actor: User,
+    reach: Reach,
     request: Request | None = None,
 ) -> tuple[ClubMembership, User]:
     """`POST /clubs/{club_id}/members/{id}/remove`, always with a reason."""
+    await lock_membership(db, membership, reach=reach)
     member = await db.get(User, membership.user_id)
     if member is None:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "Membresía no encontrada en este club")
+        raise HTTPException(status.HTTP_404_NOT_FOUND, MEMBERSHIP_NOT_FOUND)
     if member.id == actor.id:
         raise HTTPException(
             status.HTTP_403_FORBIDDEN, "No puedes darte de baja por esta vía; sal del club."
         )
     if membership.status != ACTIVE:
         raise HTTPException(status.HTTP_409_CONFLICT, "Esta membresía ya no está activa.")
-    if not can_grant_club_role(actor, membership.role):
+    if not can_act_on_membership(actor, membership, reach):
         raise HTTPException(
             status.HTTP_403_FORBIDDEN, "No puedes dar de baja a esta persona en el club."
         )
@@ -511,6 +813,12 @@ def _is_administrative(user: User) -> bool:
     return user.role not in CLUB_LEVEL_ROLES
 
 
+def already_a_member() -> join_rules.JoinRefused:
+    return join_rules.JoinRefused(
+        status.HTTP_409_CONFLICT, "Ya eres miembro de este club.", join_rules.ALREADY_MEMBER
+    )
+
+
 async def check_can_join(
     db: AsyncSession, member: User, club: Organization, *, confirm_transfer: bool
 ) -> ClubMembership | None:
@@ -530,17 +838,14 @@ async def check_can_join(
     current = await active_membership(db, member.id)
     if current is not None:
         if current.club_id == club.id:
-            raise join_rules.JoinRefused(
-                status.HTTP_409_CONFLICT,
-                "Ya eres miembro de este club.",
-                join_rules.ALREADY_MEMBER,
-            )
+            raise already_a_member()
         if not confirm_transfer:
             raise join_rules.JoinRefused(
                 status.HTTP_409_CONFLICT,
                 "Ya perteneces a otro club: confirma el traslado para cambiarte.",
                 join_rules.ALREADY_MEMBER,
             )
+        await require_a_direction_stays(db, current)
     existing = [row for row in await open_memberships(db, member.id) if row.club_id == club.id]
     if existing:
         raise join_rules.JoinRefused(
@@ -573,6 +878,21 @@ def stage_consent_token(membership: ClubMembership) -> str:
     return token
 
 
+async def check_can_start(
+    db: AsyncSession, member: User, *, role: str, guardian_email: str | None
+) -> None:
+    """What `start_membership` asks of a minor: only STUDENT, and somebody to authorize them."""
+    if not is_minor_user(member):
+        return
+    if role != STUDENT:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, MINOR_ROLE_DETAIL)
+    if not (guardian_email or "").strip() and not await approved_guardians(db, member.id):
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_ENTITY,
+            "Indica el correo de tu madre, padre o tutor para pedir su autorización.",
+        )
+
+
 async def start_membership(
     db: AsyncSession,
     *,
@@ -594,17 +914,9 @@ async def start_membership(
     Create the membership in the state its origin and the member's age dictate.
     Returns the row and, for a minor, the plain consent token to e-mail.
     """
+    await check_can_start(db, member, role=role, guardian_email=guardian_email)
     minor = is_minor_user(member)
-    if minor and role != STUDENT:
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, MINOR_ROLE_DETAIL)
-
     guardian_email = (guardian_email or "").strip().lower() or None
-    guardians = await approved_guardians(db, member.id) if minor else []
-    if minor and guardian_email is None and not guardians:
-        raise HTTPException(
-            status.HTTP_422_UNPROCESSABLE_ENTITY,
-            "Indica el correo de tu madre, padre o tutor para pedir su autorización.",
-        )
 
     # The row is always born pending and only `activate` turns it ACTIVE: that
     # is what closes a previous membership first, so the "one active club"
@@ -974,8 +1286,11 @@ async def _set_ministry(
     *,
     actor: User,
     request: Request | None = None,
+    audit_extra: dict | None = None,
 ) -> None:
-    """Write the membership's ministry, with its audit row, when it changes."""
+    """The one writer of a membership's ministry. When it changes: its audit row, and the person
+    leaves the unit, and the posts of counselor, of another ministry. A unit without one is
+    never «of another»."""
     ministry_id = uuid.UUID(ministry.id) if ministry else None
     if ministry_id == membership.ministry_id:
         return
@@ -994,9 +1309,31 @@ async def _set_ministry(
             "club_id": str(membership.club_id),
             "from": previous.slug if previous else None,
             "to": ministry.slug if ministry else None,
+            **(audit_extra or {}),
         },
         request=request,
     )
+    await _close_ja_cargo(db, membership, actor=actor, request=request)
+
+    if membership.unit_id is not None:
+        unit = await db.get(ClubUnit, membership.unit_id)
+        if not units.fits(unit, membership):
+            club = await get_club(db, membership.club_id)
+            await units.assign_member(
+                db,
+                club=club,
+                membership=membership,
+                unit_id=None,
+                actor=actor,
+                reach=None,  # they only leave a unit: none is looked up
+                request=request,
+            )
+    led = select(ClubUnit).where(
+        ClubUnit.club_id == membership.club_id, ClubUnit.counselor_id == membership.user_id
+    )
+    for unit in (await db.execute(led)).scalars().all():
+        if not units.may_lead(unit, membership):
+            await units.set_counselor(db, unit, membership=None, actor=actor, request=request)
 
 
 async def change_ministry(
@@ -1006,14 +1343,24 @@ async def change_ministry(
     club: Organization,
     slug: str | None,
     actor: User,
+    reach: Reach,
     request: Request | None = None,
 ) -> ClubMembership:
-    """`PATCH /clubs/{club_id}/members/{id}/ministry`: a fact about an ACTIVE member, so it
-    takes no role check; `None` clears it."""
+    """`PATCH /clubs/{club_id}/members/{id}/ministry`; `None` clears it. The ministry of the
+    staff is how far they reach, so who may change it depends on the row (D5)."""
+    if membership.role == CLUB_DIRECTOR:
+        await _lock_director(db, membership)
+    else:
+        await lock_membership(db, membership, reach=reach)
     await member_known_to_club(db, membership)
+    refusal = ministry_change_refusal(actor, membership, reach)
+    if refusal is not None:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, refusal)
     if membership.status != ACTIVE:
         raise HTTPException(status.HTTP_409_CONFLICT, "Esta persona no es miembro activo del club.")
     ministry = None if slug is None else await join_rules.club_ministry(db, club, slug)
+    if ministry is not None:
+        await _require_another_direction(db, membership)
     await _set_ministry(db, membership, ministry, actor=actor, request=request)
     return membership
 
@@ -1023,6 +1370,7 @@ async def decide_request(
     membership: ClubMembership,
     *,
     actor: User,
+    reach: Reach,
     approve: bool,
     role: str | None = None,
     reason: str | None = None,
@@ -1031,20 +1379,20 @@ async def decide_request(
 ) -> tuple[ClubMembership, User]:
     """Approve or reject what is waiting. A minor whose guardian has not
     answered yet is not in this queue at all, so approving cannot bypass rule 2.
-    `ministry`, a slug, corrects the requested one on approval; `None` keeps it."""
+    `ministry`, a slug, corrects the requested one on approval; `None` keeps it. Only the
+    whole club may correct it to another ministry than the caller's."""
     member = await db.get(User, membership.user_id)
     if member is None:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "Membresía no encontrada en este club")
+        raise HTTPException(status.HTTP_404_NOT_FOUND, MEMBERSHIP_NOT_FOUND)
     if member.id == actor.id:
         raise HTTPException(status.HTTP_403_FORBIDDEN, "No puedes decidir tu propia solicitud.")
     if membership.status != PENDING_APPROVAL:
         raise HTTPException(status.HTTP_409_CONFLICT, "Esta solicitud ya fue decidida.")
 
     new_role = role or membership.role
-    if not can_grant_club_role(actor, new_role):
-        raise HTTPException(
-            status.HTTP_403_FORBIDDEN, f"No puedes conceder el rol {new_role} en este club."
-        )
+    # A direction is named by invitation or from the roster, never by approving a request.
+    if new_role == CLUB_DIRECTOR or not can_grant_club_role(actor, new_role, reach):
+        raise _cannot_grant(new_role)
 
     if not approve:
         now = utcnow()
@@ -1068,7 +1416,10 @@ async def decide_request(
     corrected = None
     if ministry is not None:
         club = await get_club(db, membership.club_id)
-        corrected = await join_rules.club_ministry(db, club, ministry)
+        corrected = await born_with(db, reach, club, ministry)
+    current = await active_membership(db, member.id)
+    if current is not None and current.club_id != membership.club_id:
+        await require_a_direction_stays(db, current, LAST_CLUB_DIRECTION)
 
     membership.role = new_role
     if corrected is not None:
@@ -1077,9 +1428,11 @@ async def decide_request(
     return membership, member
 
 
-async def pending_requests(db: AsyncSession, club_id: uuid.UUID) -> list[ClubMembership]:
-    """What the club has to decide. Minors appear ONLY once their guardian
-    authorized: a minor who asks is invisible to the club until then (§7)."""
+async def pending_requests(
+    db: AsyncSession, club_id: uuid.UUID, *, reach: Reach | None
+) -> list[ClubMembership]:
+    """What the club has to decide, cut by the caller's `reach` (None: all of it). Minors appear ONLY once
+    their guardian authorized: a minor who asks is invisible to the club until then (§7)."""
     await expire_stale_requests(db, club_id=club_id)
     stmt = (
         select(ClubMembership)
@@ -1089,11 +1442,13 @@ async def pending_requests(db: AsyncSession, club_id: uuid.UUID) -> list[ClubMem
         )
         .order_by(ClubMembership.created_at)
     )
+    if reach is not None:
+        stmt = stmt.where(reach.where(ClubMembership.ministry_id))
     return list((await db.execute(stmt)).scalars().all())
 
 
-async def club_directors(db: AsyncSession, club_id: uuid.UUID) -> list[User]:
-    stmt = (
+def _directors_of(club_id: uuid.UUID):
+    return (
         select(User)
         .join(ClubMembership, ClubMembership.user_id == User.id)
         .where(
@@ -1102,7 +1457,85 @@ async def club_directors(db: AsyncSession, club_id: uuid.UUID) -> list[User]:
             ClubMembership.role == CLUB_DIRECTOR,
         )
     )
-    return list((await db.execute(stmt)).scalars().all())
+
+
+async def directors_reaching(
+    db: AsyncSession, club: Organization, ministry_id: uuid.UUID | None
+) -> list[tuple[User, Reach]]:
+    """The directors who see a row of `ministry_id` (None: of no ministry), each with their
+    reach: whoever tells them something counts only what they see."""
+    directors = (await db.execute(_directors_of(club.id))).scalars().all()
+    reaches = [(director, await reach_of(db, director, club)) for director in directors]
+    return [(director, reach) for director, reach in reaches if reach.covers(ministry_id)]
+
+
+async def director_for(
+    db: AsyncSession, club_id: uuid.UUID, ministry_id: uuid.UUID | None
+) -> User | None:
+    """Who answers for somebody of `ministry_id`: the direction of that ministry, or else the
+    direction of the whole club; the oldest of them. In a club with fewer than two ministries
+    every direction is of the whole club (D1), whatever its membership says. Never a suspended
+    account nor one whose club is not approved."""
+    stmt = _directors_of(club_id).where(
+        User.status == "ACTIVE",
+        or_(User.club_approval.is_(None), User.club_approval == CLUB_APPROVED),
+    )
+    oldest = (ClubMembership.started_at, ClubMembership.id)
+    club = await db.get(Organization, club_id)
+    if club is not None and len(await ministry_service.list_of(db, club)) >= 2:
+        stmt = stmt.where(
+            or_(ClubMembership.ministry_id.is_(None), ClubMembership.ministry_id == ministry_id)
+        ).order_by(ClubMembership.ministry_id.is_(None), *oldest)
+    else:
+        stmt = stmt.order_by(*oldest)
+    return (await db.execute(stmt.limit(1))).scalars().first()
+
+
+async def listed_directors(
+    db: AsyncSession, ministries: dict[uuid.UUID, list[MinistryRef]]
+) -> dict[uuid.UUID, User]:
+    """Who the administration's list names as the director of each club of a page, in one query.
+    `ministries`: those of each club.
+
+    Not `director_for`: here a pending or rejected club still shows its founder, and a suspended
+    director is better than none. Of the directions of the whole club, one the administration
+    named goes before one the club invited; then an ACTIVE account; then the oldest. A club
+    without any lists the oldest director's account attached to it."""
+    directs = (ClubMembership.status == ACTIVE, ClubMembership.role == CLUB_DIRECTOR)
+    people = union_all(
+        select(ClubMembership.user_id).where(ClubMembership.club_id.in_(ministries), *directs),
+        select(User.id).where(User.organization_id.in_(ministries), User.role == CLUB_DIRECTOR),
+    )
+    stmt = (
+        select(User, ClubMembership)
+        .outerjoin(ClubMembership, and_(ClubMembership.user_id == User.id, *directs))
+        .where(User.id.in_(people))
+        .order_by(User.created_at, User.id)
+    )
+    rows = (await db.execute(stmt)).all()
+
+    directions = [
+        (person, row)
+        for person, row in rows
+        if row is not None
+        and row.club_id in ministries
+        and (row.ministry_id is None or len(ministries[row.club_id]) < 2)
+    ]
+    directions.sort(
+        key=lambda pair: (
+            pair[0].club_approval_via is not None,
+            pair[0].status != "ACTIVE",
+            pair[1].started_at or pair[1].created_at,
+            pair[1].id,
+        )
+    )
+    found: dict[uuid.UUID, User] = {}
+    for person, row in directions:
+        found.setdefault(row.club_id, person)
+    for person, _ in rows:
+        if person.role == CLUB_DIRECTOR and person.organization_id in ministries:
+            found.setdefault(person.organization_id, person)
+    return found
 
 
 # ----------------------------------------------------------------------------
@@ -1128,9 +1561,19 @@ async def apply_admin_change(
     if not wants_org and not wants_role:
         return False
 
+    current = await active_membership(db, target.id)
+    if current is not None:
+        # Before anything is read from the account: they may have left while this waited.
+        current = await lock_active(db, current, target)
     new_role = changes.get("role", target.role)
     new_org_id = changes["organization_id"] if wants_org else target.organization_id
-    current = await active_membership(db, target.id)
+
+    # Asked before anything is written: whatever they directed ends with the role.
+    released = (
+        current is not None
+        and _is_the_clubs_to_give(target, current)
+        and new_role != CLUB_DIRECTOR
+    )
 
     club = None
     if new_org_id is not None and new_role in CLUB_LEVEL_ROLES:
@@ -1157,6 +1600,16 @@ async def apply_admin_change(
 
     if current is not None and current.club_id == club.id:
         # Same club: only the role can have moved. No transfer, no re-activation.
+        # A form that sends back the role they already have names nobody.
+        named = (
+            wants_role
+            and new_role == CLUB_DIRECTOR
+            and (
+                current.role != CLUB_DIRECTOR
+                or target.role != CLUB_DIRECTOR
+                or target.organization_id != club.id
+            )
+        )
         if current.role != new_role:
             current.role = new_role
             current.updated_at = utcnow()
@@ -1170,10 +1623,17 @@ async def apply_admin_change(
                 metadata={"club_id": str(club.id), "from": target.role, "to": new_role},
                 request=request,
             )
+            await _close_ja_cargo(db, current, actor=actor, request=request)
         target.organization_id = club.id
         target.role = new_role
         await db.flush()
         await _mirror_roles(db, target.id, club.id, actor)
+        if named:
+            # The administration names the direction of the club, never that of a ministry (D6).
+            target.club_approval_via = None
+            await _set_ministry(db, current, None, actor=actor, request=request)
+        elif released:
+            await release_direction(db, target, current, actor=actor, request=request)
         return True
 
     membership = stage_membership(
@@ -1188,17 +1648,28 @@ async def apply_admin_change(
     await activate(
         db, membership, actor=actor, member=target, request=request, audit_action="MEMBERSHIP_APPROVE"
     )
+    if new_role == CLUB_DIRECTOR:
+        # Whoever named them before, now it is the administration.
+        target.club_approval_via = None
+    elif released:
+        await release_direction(db, target, current, actor=actor, request=request)
     return True
 
 
 async def membership_out(db: AsyncSession, membership, club, *, unit=None, counselor=None):
     """`MembershipOut` with the club's ministries (019/022), principal first: what the
     selector of the desk shell and every «my club» screen show instead of assuming one.
-    `ministry` is the membership's own."""
+    `ministry` is the membership's own; `scope`, how far its holder reaches in the club, and
+    `titles`, their open cargos."""
     from app.schemas.membership import as_membership_out
 
     ministries = await ministry_service.list_of(db, club) if club is not None else []
     own = await ministry_service.refs_by_id(db, [membership.ministry_id])
+    scope = "club"
+    if membership.status == ACTIVE and club is not None:
+        holder = await db.get(User, membership.user_id)
+        scope = (await reach_of(db, holder, club)).scope
+    titles = await officers.titles_by_membership(db, [membership.id])
     return as_membership_out(
         membership,
         club,
@@ -1206,4 +1677,6 @@ async def membership_out(db: AsyncSession, membership, club, *, unit=None, couns
         counselor=counselor,
         ministries=ministries,
         ministry=own.get(membership.ministry_id),
+        scope=scope,
+        titles=titles.get(membership.id, []),
     )

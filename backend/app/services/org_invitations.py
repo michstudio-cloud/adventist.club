@@ -436,15 +436,15 @@ async def accept(
         from app.services import memberships as membership_service
 
         current = await membership_service.active_membership(db, user.id)
-        already = (
+        directs_it = (
             current is not None
             and current.club_id == organization.id
             and current.role == CLUB_DIRECTOR
         )
-        if not already:
-            if await club_service.leads_a_club(db, user):
-                raise HTTPException(status.HTTP_409_CONFLICT, club_service.DIRECTOR_HAS_CLUB)
-            appoint = True
+        if not directs_it and await club_service.leads_a_club(db, user):
+            raise HTTPException(status.HTTP_409_CONFLICT, club_service.DIRECTOR_HAS_CLUB)
+        # The direction of one of its ministries is appointed too: they lose the ministry (D6).
+        appoint = not directs_it or current.ministry_id is not None
 
     # Spend it BEFORE creating anything: the same token twice must not grant twice.
     if not await _claim(db, invitation, user):

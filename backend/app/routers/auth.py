@@ -50,6 +50,7 @@ from app.schemas.auth import (
 from app.schemas.user import MeResponse, UserResponse
 from app.security import (
     ADMIN_ROLES,
+    CLUB_APPROVED,
     CLUB_DIRECTOR,
     INSTRUCTOR,
     PASSWORD_CLAIM,
@@ -346,7 +347,8 @@ async def register(
         message += "Your request to direct the club is waiting for the event's approval. "
     if director_request == "requested_club":
         message += "Your request to direct the club is waiting for your association's approval. "
-    if user.role == CLUB_DIRECTOR:
+    # Not somebody a club's own link has just made its director: nothing is pending for them.
+    if user.role == CLUB_DIRECTOR and user.club_approval != CLUB_APPROVED:
         message += (
             "Your club is pending approval by your association. "
             if user.club_approval

@@ -11,7 +11,7 @@ from typing import Literal
 from pydantic import BaseModel, EmailStr, Field, field_validator, model_validator
 
 from app.config import settings
-from app.schemas.ministry import MinistryRef
+from app.schemas.ministry import MINISTRY_SLUG_PATTERN, MinistryRef
 from app.schemas.secretaria import Completeness
 from app.schemas.unit import PersonRef, UnitRef
 
@@ -19,8 +19,8 @@ MembershipStatus = Literal[
     "PENDING_CONSENT", "PENDING_APPROVAL", "ACTIVE", "ENDED", "REJECTED", "CANCELLED"
 ]
 # Every role a membership can hold. Which of them the caller may actually grant
-# is decided in `rbac.can_grant_club_role`, never here: asking for
-# CLUB_DIRECTOR has to come back as a 403 that says the association appoints it.
+# is decided in `rbac.can_grant_club_role`, never here: whoever may not name a
+# direction gets a 403, not a 422.
 ClubRole = Literal["STUDENT", "COUNSELOR", "INSTRUCTOR", "CLUB_SECRETARY", "CLUB_DIRECTOR"]
 # What an adult says they come to serve as when asking to join. A hint for whoever approves:
 # no permission check reads it.
@@ -59,6 +59,10 @@ class MembershipOut(BaseModel):
     counselor: PersonRef | None = None
     # The person's own ministry in this club (`club.ministry` is the club's principal one).
     ministry: MinistryRef | None = None
+    # How far they reach in the club (`app.reach`); "club" while the membership is not ACTIVE.
+    scope: Literal["club", "ministry"]
+    # Their open cargos, as `officer_titles` of the roster.
+    titles: list[str]
 
 
 class MyMembership(BaseModel):
@@ -204,7 +208,7 @@ class ClubProfileOut(BaseModel):
 # What a link may grant. Since E8 that includes CLUB_SECRETARY, which — like
 # every staff role — is always single-use and nominal (spec §5.7). Who may
 # actually hand each one out is decided in `rbac.can_grant_club_role`.
-InvitableRole = Literal["STUDENT", "COUNSELOR", "INSTRUCTOR", "CLUB_SECRETARY"]
+InvitableRole = Literal["STUDENT", "COUNSELOR", "INSTRUCTOR", "CLUB_SECRETARY", "CLUB_DIRECTOR"]
 
 
 class InvitationCreate(BaseModel):
@@ -216,6 +220,10 @@ class InvitationCreate(BaseModel):
     # E5: the link may already point at a unit. If it is full when the person
     # arrives, they still join the club — without a unit.
     unit_id: uuid_module.UUID | None = None
+    # The slug of the ministry the person joins; whoever reaches one ministry may leave it out.
+    ministry: str | None = Field(default=None, pattern=MINISTRY_SLUG_PATTERN)
+    # A CLUB_DIRECTOR directs a ministry or holds this post, never both nor neither.
+    post: Literal["DIRECTOR_JA"] | None = None
 
     model_config = {"extra": "forbid"}
 
@@ -236,6 +244,8 @@ class InvitationOut(BaseModel):
     requires_approval: bool
     created_by: str | None = None
     created_at: datetime
+    ministry: MinistryRef | None = None
+    post: str | None = None
 
 
 class InvitationCreated(BaseModel):
@@ -259,6 +269,8 @@ class InvitationPreview(BaseModel):
     role: str
     requires_approval: bool
     expires_at: datetime
+    ministry: MinistryRef | None = None
+    post: str | None = None
 
 
 class InvitationAccept(BaseModel):
@@ -413,7 +425,9 @@ def as_club_ref(club, model=ClubRef, **extra):
     )
 
 
-def as_invitation_out(invitation, *, state: str, requires_approval: bool) -> InvitationOut:
+def as_invitation_out(
+    invitation, *, state: str, requires_approval: bool, ministry: MinistryRef | None = None
+) -> InvitationOut:
     return InvitationOut(
         id=str(invitation.id),
         club_id=str(invitation.club_id),
@@ -427,6 +441,8 @@ def as_invitation_out(invitation, *, state: str, requires_approval: bool) -> Inv
         requires_approval=requires_approval,
         created_by=str(invitation.created_by_id) if invitation.created_by_id else None,
         created_at=invitation.created_at,
+        ministry=ministry,
+        post=invitation.post,
     )
 
 
@@ -438,6 +454,8 @@ def as_membership_out(
     counselor=None,
     ministries: list[MinistryRef] | None = None,
     ministry: MinistryRef | None = None,
+    scope: Literal["club", "ministry"],
+    titles: list[str],
 ) -> MembershipOut:
     """`ministries`: the club's, principal first (`services.ministries.list_of`); the async
     `services.memberships.membership_out` fills them."""
@@ -456,6 +474,8 @@ def as_membership_out(
             PersonRef(id=str(counselor.id), name=counselor.name) if counselor is not None else None
         ),
         ministry=ministry,
+        scope=scope,
+        titles=titles,
     )
 
 

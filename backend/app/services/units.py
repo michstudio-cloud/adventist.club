@@ -14,20 +14,27 @@ Two rules with opposite hardness (spec §5.4):
   * the AGE BRACKET is a warning. Birthdays move people out of their bracket in
     the middle of the year; refusing would be wrong every September.
 
+A unit may belong to one ministry of the club (`ministry_id`; NULL = the whole club). Then only
+members of that ministry sit in it (`fits`) and only its staff, or staff without a ministry,
+lead it (`may_lead`).
+
 Everything here only *stages* its change on the caller's session (rows and
 audit), so the router commits a change and its audit row together.
 """
 import uuid
 
 from fastapi import HTTPException, Request, status
-from sqlalchemy import func, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import ClubMembership, ClubUnit, Organization, User
 from app.people import age_in_years, is_minor_user
+from app.reach import Reach
+from app.schemas.ministry import MinistryRef
 from app.schemas.unit import MemberUnitOut, PersonRef, UnitOut, UnitRef
 from app.security import CLUB_DIRECTOR, CLUB_SECRETARY, COUNSELOR, INSTRUCTOR
 from app.security import utcnow
+from app.services import ministries as ministry_service
 from app.services.audit import record_audit
 
 ACTIVE = "active"
@@ -42,31 +49,47 @@ COUNSELOR_ROLES = (COUNSELOR, INSTRUCTOR, CLUB_SECRETARY, CLUB_DIRECTOR)
 UNIT_NOT_FOUND = "Unidad no encontrada en este club"
 UNIT_FULL = "Unidad llena: sube el cupo o elige otra unidad."
 DUPLICATE_NAME = "Ya existe una unidad activa con ese nombre en el club."
+# The code of a person, or a unit, of another ministry.
+UNIT_MINISTRY_MISMATCH = "unit_ministry_mismatch"
 
 
 # ----------------------------------------------------------------------------
 # Lookups
 # ----------------------------------------------------------------------------
 async def get_unit(
-    db: AsyncSession, club: Organization, unit_id: uuid.UUID, *, lock: bool = False
+    db: AsyncSession,
+    club: Organization,
+    unit_id: uuid.UUID,
+    *,
+    lock: bool = False,
+    reach: Reach | None,
 ) -> ClubUnit:
-    """404 for a unit of another club: an outsider learns nothing."""
+    """404 for a unit of another club, and for one out of the caller's `reach` (None: the whole
+    club): an outsider learns nothing."""
     stmt = select(ClubUnit).where(ClubUnit.id == unit_id, ClubUnit.club_id == club.id)
     if lock:
         # Serializes two people taking the last place of the same unit.
         stmt = stmt.with_for_update()
     unit = (await db.execute(stmt)).scalar_one_or_none()
-    if unit is None or unit.status != ACTIVE:
+    if unit is None or unit.status != ACTIVE or not _in_reach(unit, reach):
         raise HTTPException(status.HTTP_404_NOT_FOUND, UNIT_NOT_FOUND)
     return unit
 
 
-async def active_units(db: AsyncSession, club_id: uuid.UUID) -> list[ClubUnit]:
+def _in_reach(unit: ClubUnit, reach: Reach | None) -> bool:
+    return reach is None or reach.covers(unit.ministry_id)
+
+
+async def active_units(
+    db: AsyncSession, club_id: uuid.UUID, *, reach: Reach | None
+) -> list[ClubUnit]:
     stmt = (
         select(ClubUnit)
         .where(ClubUnit.club_id == club_id, ClubUnit.status == ACTIVE)
         .order_by(ClubUnit.name, ClubUnit.id)
     )
+    if reach is not None:
+        stmt = stmt.where(reach.where(ClubUnit.ministry_id))
     return list((await db.execute(stmt)).scalars().all())
 
 
@@ -123,8 +146,17 @@ def unit_ref(unit: ClubUnit | None) -> UnitRef | None:
     return UnitRef(id=str(unit.id), name=unit.name) if unit is not None else None
 
 
-async def as_out(db: AsyncSession, unit: ClubUnit, *, members: int | None = None) -> UnitOut:
+async def as_out(
+    db: AsyncSession,
+    unit: ClubUnit,
+    *,
+    members: int | None = None,
+    ministries: dict[uuid.UUID, MinistryRef] | None = None,
+) -> UnitOut:
+    """`ministries`: those of a whole page, already read (see `refs_by_id`)."""
     counselor = await db.get(User, unit.counselor_id) if unit.counselor_id else None
+    if ministries is None:
+        ministries = await ministry_service.refs_by_id(db, [unit.ministry_id])
     return UnitOut(
         id=str(unit.id),
         club_id=str(unit.club_id),
@@ -136,24 +168,80 @@ async def as_out(db: AsyncSession, unit: ClubUnit, *, members: int | None = None
         counselor=(
             PersonRef(id=str(counselor.id), name=counselor.name) if counselor is not None else None
         ),
+        ministry=ministries.get(unit.ministry_id),
         status=unit.status,
     )
+
+
+# ----------------------------------------------------------------------------
+# A unit and its ministry (D8)
+# ----------------------------------------------------------------------------
+def takes(unit: ClubUnit, ministry_id: uuid.UUID | None) -> bool:
+    """May somebody of that ministry (None: of none) sit in the unit?"""
+    return unit.ministry_id is None or unit.ministry_id == ministry_id
+
+
+def fits(unit: ClubUnit, membership: ClubMembership) -> bool:
+    """May this member sit in the unit?"""
+    return takes(unit, membership.ministry_id)
+
+
+def may_lead(unit: ClubUnit, membership: ClubMembership) -> bool:
+    """May this person lead the unit, as far as ministries go? Staff without one may."""
+    return membership.ministry_id is None or fits(unit, membership)
+
+
+def _ministry_mismatch() -> HTTPException:
+    return HTTPException(status.HTTP_409_CONFLICT, UNIT_MINISTRY_MISMATCH)
+
+
+async def _require_people_of(db: AsyncSession, unit: ClubUnit, ministry_id: uuid.UUID) -> None:
+    """The unit may become of `ministry_id`: `fits` for every ACTIVE member and `may_lead` for
+    whoever leads it, asked before the change."""
+    stmt = select(ClubMembership.id).where(
+        ClubMembership.club_id == unit.club_id,
+        ClubMembership.status == "ACTIVE",
+        or_(
+            and_(
+                ClubMembership.unit_id == unit.id,
+                ClubMembership.ministry_id.is_distinct_from(ministry_id),
+            ),
+            # `!=` is not true of a NULL: staff without a ministry stay.
+            and_(
+                ClubMembership.user_id == unit.counselor_id,
+                ClubMembership.ministry_id != ministry_id,
+            ),
+        ),
+    )
+    if (await db.execute(stmt.limit(1))).scalar_one_or_none() is not None:
+        raise _ministry_mismatch()
 
 
 # ----------------------------------------------------------------------------
 # Writes
 # ----------------------------------------------------------------------------
 async def _name_is_free(
-    db: AsyncSession, club_id: uuid.UUID, name: str, *, except_id: uuid.UUID | None = None
+    db: AsyncSession,
+    club_id: uuid.UUID,
+    ministry_id: uuid.UUID | None,
+    name: str,
+    *,
+    except_id: uuid.UUID | None = None,
 ) -> bool:
+    """Unique per club and ministry, and among the units that have none."""
     stmt = select(ClubUnit.id).where(
         ClubUnit.club_id == club_id,
         ClubUnit.status == ACTIVE,
+        ClubUnit.ministry_id.is_not_distinct_from(ministry_id),
         func.lower(ClubUnit.name) == name.lower(),
     )
     if except_id is not None:
         stmt = stmt.where(ClubUnit.id != except_id)
     return (await db.execute(stmt.limit(1))).scalar_one_or_none() is None
+
+
+def _ministry_id(ministry: MinistryRef | None) -> uuid.UUID | None:
+    return uuid.UUID(ministry.id) if ministry is not None else None
 
 
 async def create(
@@ -165,16 +253,19 @@ async def create(
     min_age: int | None,
     max_age: int | None,
     capacity: int | None,
+    ministry: MinistryRef | None = None,
     request: Request | None = None,
 ) -> ClubUnit:
     name = " ".join(name.split())
-    if not await _name_is_free(db, club.id, name):
+    ministry_id = _ministry_id(ministry)
+    if not await _name_is_free(db, club.id, ministry_id, name):
         raise HTTPException(status.HTTP_409_CONFLICT, DUPLICATE_NAME)
     now = utcnow()
     unit = ClubUnit(
         id=uuid.uuid4(),
         club_id=club.id,
         name=name,
+        ministry_id=ministry_id,
         min_age=min_age,
         max_age=max_age,
         capacity=capacity,
@@ -191,7 +282,8 @@ async def create(
         entity_id=unit.id,
         actor=actor,
         details=f"Unit {unit.name} of club {club.id}",
-        metadata={"club_id": str(club.id), "capacity": capacity},
+        metadata={"club_id": str(club.id), "capacity": capacity,
+                  "ministry": ministry.slug if ministry is not None else None},
         request=request,
     )
     return unit
@@ -201,15 +293,23 @@ async def update(
     db: AsyncSession,
     unit: ClubUnit,
     *,
+    club: Organization,
     actor: User,
     changes: dict,
     request: Request | None = None,
 ) -> ClubUnit:
+    """`changes["ministry"]` is a ministry of the club or None (the router resolves the slug);
+    None asks nothing of the people inside. Read the unit with `lock=True` to change it."""
+    ministry_id = _ministry_id(changes["ministry"]) if "ministry" in changes else unit.ministry_id
     if "name" in changes:
         if changes["name"] is None:
             raise HTTPException(status.HTTP_400_BAD_REQUEST, "El nombre no puede quedar vacío")
         changes["name"] = " ".join(changes["name"].split())
-        if not await _name_is_free(db, unit.club_id, changes["name"], except_id=unit.id):
+    if "ministry" in changes and ministry_id is not None:
+        await _require_people_of(db, unit, ministry_id)
+    if "name" in changes or "ministry" in changes:
+        name = changes.get("name", unit.name)
+        if not await _name_is_free(db, club.id, ministry_id, name, except_id=unit.id):
             raise HTTPException(status.HTTP_409_CONFLICT, DUPLICATE_NAME)
     if changes.get("capacity") is not None:
         current = await count_members(db, unit.id)
@@ -226,9 +326,16 @@ async def update(
             status.HTTP_422_UNPROCESSABLE_ENTITY, "La edad mínima no puede superar la máxima"
         )
 
+    metadata = {"club_id": str(unit.club_id), "fields": sorted(changes)}
+    if "ministry" in changes:
+        # It decides who sees the unit, so the trail says from which to which.
+        before = await ministry_service.refs_by_id(db, [unit.ministry_id])
+        metadata["ministry_from"] = before[unit.ministry_id].slug if unit.ministry_id else None
+        metadata["ministry_to"] = changes["ministry"].slug if changes["ministry"] else None
     for column in ("name", "min_age", "max_age", "capacity"):
         if column in changes:
             setattr(unit, column, changes[column])
+    unit.ministry_id = ministry_id
     unit.updated_at = utcnow()
     record_audit(
         db,
@@ -237,7 +344,7 @@ async def update(
         entity_id=unit.id,
         actor=actor,
         details=f"Updated fields: {', '.join(sorted(changes))}",
-        metadata={"club_id": str(unit.club_id), "fields": sorted(changes)},
+        metadata=metadata,
         request=request,
     )
     return unit
@@ -305,6 +412,8 @@ async def set_counselor(
                 status.HTTP_400_BAD_REQUEST,
                 "Concede primero el rol de consejero(a), instructor(a) o secretaría a esta persona.",
             )
+        if not may_lead(unit, membership):
+            raise _ministry_mismatch()
         if not may_handle_minors(person):
             raise HTTPException(
                 status.HTTP_409_CONFLICT,
@@ -348,6 +457,7 @@ async def assign_member(
     membership: ClubMembership,
     unit_id: uuid.UUID | None,
     actor: User,
+    reach: Reach | None,
     request: Request | None = None,
 ) -> MemberUnitOut:
     """Put a member in a unit, move them, or take them out (`unit_id = null`)."""
@@ -361,7 +471,9 @@ async def assign_member(
 
     unit: ClubUnit | None = None
     if unit_id is not None:
-        unit = await _unit_of_this_club(db, club, unit_id, lock=True)
+        unit = await _unit_of_this_club(db, club, unit_id, lock=True, reach=reach)
+        if not fits(unit, membership):
+            raise _ministry_mismatch()
         if membership.unit_id != unit.id and not _has_room(unit, await count_members(db, unit.id)):
             raise HTTPException(status.HTTP_409_CONFLICT, UNIT_FULL)
 
@@ -391,15 +503,26 @@ async def assign_member(
 
 
 async def _unit_of_this_club(
-    db: AsyncSession, club: Organization, unit_id: uuid.UUID, *, lock: bool = False
+    db: AsyncSession,
+    club: Organization,
+    unit_id: uuid.UUID,
+    *,
+    lock: bool = False,
+    reach: Reach | None,
 ) -> ClubUnit:
     """A unit and a member always belong to the same club (rule 5). A unit of
-    somebody else's club is a 400, not a 404: the caller named it themselves."""
+    somebody else's club is a 400, not a 404: the caller named it themselves. One
+    out of the caller's `reach` answers the same."""
     stmt = select(ClubUnit).where(ClubUnit.id == unit_id)
     if lock:
         stmt = stmt.with_for_update()
     unit = (await db.execute(stmt)).scalar_one_or_none()
-    if unit is None or unit.club_id != club.id or unit.status != ACTIVE:
+    if (
+        unit is None
+        or unit.club_id != club.id
+        or unit.status != ACTIVE
+        or not _in_reach(unit, reach)
+    ):
         raise HTTPException(
             status.HTTP_400_BAD_REQUEST, "Esa unidad no es de este club o ya está archivada."
         )
@@ -414,15 +537,16 @@ async def place_on_activation(
     db: AsyncSession, membership: ClubMembership, unit_id: uuid.UUID | None
 ) -> bool:
     """An invitation may carry a unit: the membership enters it when it becomes
-    ACTIVE, IF there is room. A full unit never stops somebody joining the club
-    — they land without a unit and the club is told (spec §5.4)."""
+    ACTIVE, IF there is room and it is not of another ministry. A full unit never
+    stops somebody joining the club — they land without a unit and the club is
+    told (spec §5.4)."""
     if unit_id is None or membership.unit_id is not None:
         return False
     stmt = select(ClubUnit).where(ClubUnit.id == unit_id).with_for_update()
     unit = (await db.execute(stmt)).scalar_one_or_none()
     if unit is None or unit.club_id != membership.club_id or unit.status != ACTIVE:
         return False
-    if not _has_room(unit, await count_members(db, unit.id)):
+    if not fits(unit, membership) or not _has_room(unit, await count_members(db, unit.id)):
         return False
     membership.unit_id = unit.id
     return True
@@ -442,9 +566,9 @@ async def release_counselor_posts(db: AsyncSession, club_id: uuid.UUID, user_id:
 
 
 async def unit_of_club_or_400(
-    db: AsyncSession, club: Organization, unit_id: uuid.UUID | None
+    db: AsyncSession, club: Organization, unit_id: uuid.UUID | None, *, reach: Reach | None
 ) -> ClubUnit | None:
     """Used when a unit id arrives on something else (an invitation)."""
     if unit_id is None:
         return None
-    return await _unit_of_this_club(db, club, unit_id)
+    return await _unit_of_this_club(db, club, unit_id, reach=reach)

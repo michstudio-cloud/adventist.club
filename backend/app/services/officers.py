@@ -15,15 +15,16 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import ClubMembership, ClubOfficer, Organization, User
-from app.schemas.secretaria import OTHER_TITLE, OfficerOut
+from app.reach import Reach
+from app.schemas.secretaria import JA_TITLE, OTHER_TITLE, OfficerOut
 from app.security import utcnow
 from app.services.audit import record_audit
 
 OFFICER = "CLUB_OFFICER"
 # The order a club reads its officers in (the public page and the roster pills).
 TITLE_ORDER = (
-    "DIRECTOR", "SUBDIRECTOR", "SECRETARIO", "TESORERO", "CAPELLAN", "CONSEJERO", "INSTRUCTOR",
-    OTHER_TITLE,
+    "DIRECTOR", "DIRECTOR_JA", "SUBDIRECTOR", "SECRETARIO", "TESORERO", "CAPELLAN", "CONSEJERO",
+    "INSTRUCTOR", OTHER_TITLE,
 )
 
 NOT_FOUND = "Cargo no encontrado en este club"
@@ -48,8 +49,11 @@ def active_condition(today: date | None = None):
 
 
 def label(title: str, custom_title: str | None) -> str:
-    """The pill of the roster: the code, or the free text of OTRO."""
-    return custom_title if title == OTHER_TITLE and custom_title else title
+    """The pill of the roster: the code, or the free text of OTRO. Free text that reads as the
+    JA code (stored before it was refused) is not one: whoever reads the pill trusts it."""
+    if title != OTHER_TITLE or not custom_title or custom_title.strip().upper() == JA_TITLE:
+        return title
+    return custom_title
 
 
 def as_out(officer: ClubOfficer, member: User) -> OfficerOut:
@@ -75,8 +79,14 @@ def _rank(title: str) -> int:
 # Reads
 # ----------------------------------------------------------------------------
 async def list_officers(
-    db: AsyncSession, club_id: uuid.UUID, *, include_closed: bool = False
+    db: AsyncSession,
+    club_id: uuid.UUID,
+    *,
+    include_closed: bool = False,
+    reach: Reach | None,
 ) -> list[tuple[ClubOfficer, User]]:
+    """A cargo has the ministry of its holder's membership: only those within `reach` (None: the
+    whole club)."""
     stmt = (
         select(ClubOfficer, User)
         .join(ClubMembership, ClubMembership.id == ClubOfficer.membership_id)
@@ -85,6 +95,8 @@ async def list_officers(
     )
     if not include_closed:
         stmt = stmt.where(active_condition(), ClubMembership.status == "ACTIVE")
+    if reach is not None:
+        stmt = stmt.where(reach.where(ClubMembership.ministry_id))
     rows = (await db.execute(stmt)).all()
     return sorted(
         rows,
@@ -110,8 +122,16 @@ async def titles_by_membership(
     return out
 
 
-async def get_officer(db: AsyncSession, club: Organization, officer_id: uuid.UUID) -> ClubOfficer:
+async def get_officer(
+    db: AsyncSession, club: Organization, officer_id: uuid.UUID, *, reach: Reach | None
+) -> ClubOfficer:
+    """404 for a cargo of another club, and for one whose holder is out of the caller's
+    `reach` (None: the whole club)."""
     stmt = select(ClubOfficer).where(ClubOfficer.id == officer_id, ClubOfficer.club_id == club.id)
+    if reach is not None:
+        stmt = stmt.join(ClubMembership, ClubMembership.id == ClubOfficer.membership_id).where(
+            reach.where(ClubMembership.ministry_id)
+        )
     officer = (await db.execute(stmt)).scalar_one_or_none()
     if officer is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, NOT_FOUND)
@@ -194,6 +214,34 @@ async def create(
     return officer, member
 
 
+async def ensure_open(
+    db: AsyncSession,
+    *,
+    club: Organization,
+    membership: ClubMembership,
+    title: str,
+    actor: User,
+    request: Request | None = None,
+) -> ClubOfficer:
+    """The open cargo with that title, created only when there is none. Not for OTRO."""
+    stmt = select(ClubOfficer).where(
+        ClubOfficer.membership_id == membership.id, ClubOfficer.title == title, active_condition()
+    )
+    officer = (await db.execute(stmt.limit(1))).scalar_one_or_none()
+    if officer is None:
+        officer, _ = await create(
+            db,
+            club=club,
+            membership=membership,
+            actor=actor,
+            title=title,
+            custom_title=None,
+            since=None,
+            request=request,
+        )
+    return officer
+
+
 async def update(
     db: AsyncSession,
     officer: ClubOfficer,
@@ -263,3 +311,16 @@ async def close(
     )
     await db.flush()
     return officer
+
+
+async def close_ja(
+    db: AsyncSession, membership_id: uuid.UUID, *, actor: User, request: Request | None = None
+) -> None:
+    """Closes the JA cargo of that membership, if it has one open."""
+    stmt = select(ClubOfficer).where(
+        ClubOfficer.membership_id == membership_id,
+        ClubOfficer.title == JA_TITLE,
+        active_condition(),
+    )
+    for officer in (await db.execute(stmt)).scalars().all():
+        await close(db, officer, actor=actor, request=request)

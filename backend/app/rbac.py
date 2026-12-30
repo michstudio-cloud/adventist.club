@@ -8,6 +8,7 @@ equality and left the hierarchy as a TODO.
 """
 import uuid
 from datetime import date, datetime, timedelta, timezone
+from typing import TYPE_CHECKING
 
 from sqlalchemy import exists, false, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -16,6 +17,7 @@ from sqlalchemy.orm import aliased
 from app.config import settings
 from app.models import (
     ChurchLetter,
+    ClubMembership,
     Course,
     Guardianship,
     HonorEnrollment,
@@ -29,6 +31,7 @@ from app.security import (
     ADMIN_ASSOCIATION,
     ADMIN_ROLES,
     CLUB_APPROVED,
+    CLUB_APPROVED_BY_CLUB,
     CLUB_DIRECTOR,
     CLUB_SECRETARY,
     COORDINATOR_ZONE,
@@ -38,6 +41,9 @@ from app.security import (
     ROLE_RANK,
     STUDENT,
 )
+
+if TYPE_CHECKING:
+    from app.reach import Reach  # that module imports this one
 
 # Roles that may look at the members of their own organization subtree through
 # `GET /users`, which carries e-mails and birth dates. CLUB_SECRETARY and
@@ -206,8 +212,8 @@ async def can_decide_club(db: AsyncSession, actor: User, club: Organization) -> 
 # ----------------------------------------------------------------------------
 # Staff roles that may act on the members of their own club.
 CLUB_MANAGER_ROLES = (CLUB_DIRECTOR, CLUB_SECRETARY)
-# Roles the club's own staff grants. CLUB_DIRECTOR is NOT one of them: handing
-# over the directorship is an administrator's act (`PATCH /users/{id}`).
+# Roles the club's own staff grants. CLUB_DIRECTOR is NOT one of them: it goes by
+# `Reach.names_directions` (D6).
 GRANTABLE_CLUB_ROLES = (STUDENT, COUNSELOR, INSTRUCTOR, CLUB_SECRETARY)
 # ...and of those, the ones only a director (or an administrator) may grant.
 CLUB_STAFF_ROLES = (COUNSELOR, INSTRUCTOR, CLUB_SECRETARY)
@@ -230,17 +236,40 @@ async def can_manage_members(db: AsyncSession, actor: User, club: Organization) 
     return not director_blocked(actor)
 
 
-def can_grant_club_role(actor: User, role: str) -> bool:
+def can_grant_club_role(actor: User, role: str, reach: "Reach") -> bool:
     """
     Nobody hands out a role they do not outrank, the staff roles are the
     director's (or an administrator's) to give, and the secretary only ever
-    handles STUDENT.
+    handles STUDENT. A direction is named by a director without a ministry or by the
+    administration (D6). `reach`: the actor's, in the club of the role.
     """
+    if role == CLUB_DIRECTOR:
+        return reach.names_directions
     if role not in GRANTABLE_CLUB_ROLES or not outranks(actor, role):
         return False
     if role in CLUB_STAFF_ROLES:
         return is_admin_role(actor) or actor.role == CLUB_DIRECTOR
     return True
+
+
+def can_act_on_membership(actor: User, target: ClubMembership, reach: "Reach") -> bool:
+    """Change the role of that row, or remove it. Nobody touches a direction without a
+    ministry through the club: it is relieved by the administration, in `PATCH /users/{id}`."""
+    if target.role == CLUB_DIRECTOR and target.ministry_id is None:
+        return False
+    return can_grant_club_role(actor, target.role, reach)
+
+
+def ministry_change_refusal(actor: User, target: ClubMembership, reach: "Reach") -> str | None:
+    """The code that refuses changing the ministry of that row, or None (D5). A ministry gives
+    authority to whoever is staff, so nobody changes their own nor that of a peer."""
+    if target.user_id == actor.id:
+        return "own_ministry"
+    if target.role == CLUB_DIRECTOR:
+        return None if reach.administration else "direction_ministry_forbidden"
+    if target.role != STUDENT and not reach.names_directions:
+        return "staff_ministry_forbidden"
+    return None
 
 
 async def can_view_guardian_contact(db: AsyncSession, actor: User, club: Organization) -> bool:
@@ -291,8 +320,10 @@ def director_in_grace(user: User, today: date | None = None) -> bool:
     covers a director for 60 days, counted from the later of that approval and
     the day enforcement was switched on. Without it no club could rule on a
     minor until a zone coordinator existed and acted, and block A would be born
-    standing still."""
+    standing still. A director the club itself named has no such act behind them."""
     if user.role != CLUB_DIRECTOR or director_blocked(user):
+        return False
+    if user.club_approval_via == CLUB_APPROVED_BY_CLUB:
         return False
     started = user.club_approval_at or user.created_at
     if started is None:
@@ -330,6 +361,19 @@ async def can_appoint_counselor(db: AsyncSession, actor: User, club: Organizatio
     return is_admin_role(actor) or actor.role == CLUB_DIRECTOR
 
 
+async def _covers_member(
+    db: AsyncSession, actor: User, member: User, reach: "Reach | None" = None
+) -> bool:
+    """Staff with a ministry act on the people of that ministry only (`app.reach`). It narrows
+    a club-staff branch AFTER that branch's own check: alone it allows strangers.
+
+    `reach`, here and in the functions that take it: the reach of `actor` a caller that asks
+    for many people already holds (`reach.with_people`), so it costs no query per person."""
+    from app.reach import covers_member  # that module imports this one
+
+    return await covers_member(db, actor, member, reach)
+
+
 async def can_view_user(db: AsyncSession, actor: User, target: User) -> bool:
     if actor.id == target.id or is_master(actor):
         return True
@@ -340,6 +384,10 @@ async def can_view_user(db: AsyncSession, actor: User, target: User) -> bool:
         # letter reads nothing of a minor — not even the user record, which
         # carries an e-mail and a birth date.
         return False
+    if actor.role in CLUB_REVIEW_ROLES:
+        return await org_in_user_scope(
+            db, actor, target.organization_id
+        ) and await _covers_member(db, actor, target)
     if actor.role in MEMBER_VIEW_ROLES:
         return await org_in_user_scope(db, actor, target.organization_id)
     return False
@@ -389,7 +437,11 @@ def club_staff_in_good_standing(actor: User, roles: tuple[str, ...] = CLUB_REVIE
 
 
 async def _has_club_jurisdiction(
-    db: AsyncSession, actor: User, enrollment: HonorEnrollment, roles: tuple[str, ...]
+    db: AsyncSession,
+    actor: User,
+    enrollment: HonorEnrollment,
+    roles: tuple[str, ...],
+    reach: "Reach | None" = None,
 ) -> bool:
     """`actor` holds one of `roles` in the club the enrolled member belongs to today
     (not the club stored on the enrollment: a member who moves takes their reviewers along)."""
@@ -401,21 +453,27 @@ async def _has_club_jurisdiction(
         return False
     # E7: staff without a church letter in force never rule on a MINOR. They
     # keep every other power, including ruling on the enrollments of adults.
-    return member is None or not is_minor_user(member) or may_handle_minors(actor)
+    if is_minor_user(member) and not may_handle_minors(actor):
+        return False
+    return await _covers_member(db, actor, member, reach)
 
 
-async def can_review(db: AsyncSession, actor: User, enrollment: HonorEnrollment) -> bool:
+async def can_review(
+    db: AsyncSession, actor: User, enrollment: HonorEnrollment, *, reach: "Reach | None" = None
+) -> bool:
     """The single place that decides who gives verdicts on an enrollment."""
     if actor.id == enrollment.user_id:
         return False  # nobody reviews their own work, whatever their role
     if is_master(actor):
         return True
-    if await _has_club_jurisdiction(db, actor, enrollment, CLUB_REVIEW_ROLES):
+    if await _has_club_jurisdiction(db, actor, enrollment, CLUB_REVIEW_ROLES, reach):
         return True
     return await is_course_instructor(db, actor, enrollment)  # Bloque B · I3
 
 
-async def can_issue(db: AsyncSession, actor: User, enrollment: HonorEnrollment) -> bool:
+async def can_issue(
+    db: AsyncSession, actor: User, enrollment: HonorEnrollment, *, reach: "Reach | None" = None
+) -> bool:
     if actor.id == enrollment.user_id:
         return False
     if is_master(actor):
@@ -427,7 +485,7 @@ async def can_issue(db: AsyncSession, actor: User, enrollment: HonorEnrollment) 
         return False
     if enrollment.mode != "CLUB":
         return await is_course_instructor(db, actor, enrollment)  # COURSE (Bloque D · I3)
-    return await _has_club_jurisdiction(db, actor, enrollment, (CLUB_DIRECTOR,))
+    return await _has_club_jurisdiction(db, actor, enrollment, (CLUB_DIRECTOR,), reach)
 
 
 async def can_view_portfolio(db: AsyncSession, actor: User, target: User) -> bool:
@@ -444,6 +502,7 @@ async def can_view_portfolio(db: AsyncSession, actor: User, target: User) -> boo
             club_staff_in_good_standing(actor)
             and target_club is not None
             and target_club.id == actor.organization_id
+            and await _covers_member(db, actor, target)
         )
         if own_or_admin or staff_of_target_club:
             return True
@@ -667,7 +726,12 @@ ATTENDANCE_CATEGORY = "ATTENDANCE"
 
 
 async def can_approve_activity(
-    db: AsyncSession, actor: User, member: User, category: str | None = None
+    db: AsyncSession,
+    actor: User,
+    member: User,
+    category: str | None = None,
+    *,
+    reach: "Reach | None" = None,
 ) -> bool:
     """Approve (or reject) a service / attendance log of `member` — F2 §1.3.
 
@@ -693,7 +757,9 @@ async def can_approve_activity(
     if club is None or club.id != actor.organization_id:
         return False
     # E7: staff without a church letter in force never decide about a MINOR.
-    return not is_minor_user(member) or may_handle_minors(actor)
+    if is_minor_user(member) and not may_handle_minors(actor):
+        return False
+    return await _covers_member(db, actor, member, reach)
 
 
 # ----------------------------------------------------------------------------
@@ -730,8 +796,9 @@ async def profile_access(
     """-> (may see the profile, may see the private figures: the XP number and the
     conduct bar).
 
-    Always: the person, their approved guardians, the staff of their club and the
-    hierarchy above them — and those, the figures too (a guardian, of a minor only).
+    Always: the person, their approved guardians, the staff of their club (staff with a
+    ministry, for that ministry only) and the hierarchy above them — and those, the figures
+    too (a guardian, of a minor only).
     Then, for an ADULT only: everybody when `public`, the members of the same club when
     `club`, without the figures. Anybody else gets a 404 from the caller, never a 403.
     """
@@ -745,6 +812,7 @@ async def profile_access(
             and viewer.organization_id == target_club.id
             and club_staff_in_good_standing(viewer, PROFILE_STAFF_ROLES)
             and (not is_minor or may_handle_minors(viewer))
+            and await _covers_member(db, viewer, target)
         )
         hierarchy = is_master(viewer) or (
             viewer.role in ADMIN_ROLES
@@ -783,21 +851,23 @@ async def can_award_xp(
     if is_minor_user(member) and not may_handle_minors(actor):
         return False
     if actor.role in XP_AWARD_ROLES:
-        return True
+        return await _covers_member(db, actor, member)
     # Who leads the unit is `club_units.counselor_id`, whatever their role: an INSTRUCTOR
     # may lead one too (units.COUNSELOR_ROLES).
     from app.services.units import COUNSELOR_ROLES, counselor_unit_ids
 
     if actor.role in COUNSELOR_ROLES and membership.unit_id is not None:
-        return membership.unit_id in await counselor_unit_ids(db, club.id, actor.id)
+        return membership.unit_id in await counselor_unit_ids(
+            db, club.id, actor.id
+        ) and await _covers_member(db, actor, member)
     return False
 
 
 # ----------------------------------------------------------------------------
 # Bloque H: the club's secretariat — officers, «pasar lista» and the club's score.
 # ----------------------------------------------------------------------------
-# Titles only the direction hands out (spec H §1).
-DIRECTION_TITLES = ("DIRECTOR", "SUBDIRECTOR")
+# Titles the secretary never handles (spec H §1).
+DIRECTION_TITLES = ("DIRECTOR", "DIRECTOR_JA", "SUBDIRECTOR")
 # Who records the attendance of the whole club.
 ATTENDANCE_ROLES = (CLUB_DIRECTOR, CLUB_SECRETARY)
 
@@ -807,7 +877,7 @@ async def can_manage_officers(
 ) -> bool:
     """Name, edit or close a cargo (§1): the direction and the secretary of the club, and
     MASTER/the administration in scope — i.e. `can_manage_members`. The secretary names
-    every cargo except DIRECTOR and SUBDIRECTOR. A cargo is a title, never a permission."""
+    every cargo except those of the direction. A cargo is a title, never a permission."""
     if not await can_manage_members(db, actor, club):
         return False
     return not (actor.role == CLUB_SECRETARY and title in DIRECTION_TITLES)
@@ -887,6 +957,8 @@ async def can_bulk_sign(
     member: User,
     member_unit_id: uuid.UUID | None,
     led_units: list[uuid.UUID],
+    *,
+    reach: "Reach | None" = None,
 ) -> bool:
     """Sign a requirement of `enrollment` straight to COMPLETE (F3, §1.8).
 
@@ -896,11 +968,13 @@ async def can_bulk_sign(
     without a church letter in force."""
     if actor.id == enrollment.user_id:
         return False
-    if await can_review(db, actor, enrollment):
+    if await can_review(db, actor, enrollment, reach=reach):
         return True
     if member_unit_id is None or member_unit_id not in led_units:
         return False
-    return not is_minor_user(member) or may_handle_minors(actor)
+    if is_minor_user(member) and not may_handle_minors(actor):
+        return False
+    return await _covers_member(db, actor, member, reach)
 
 
 def can_invest_in_club(actor: User, club: Organization) -> bool:

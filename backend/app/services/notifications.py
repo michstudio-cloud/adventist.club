@@ -33,6 +33,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import settings
 from app.db import SessionLocal
 from app.models import Notification, NotificationLog
+from app.reach import Reach, covers_member, reach_of, with_people
 from app.security import utcnow
 from app.services import email as email_service
 from app.services import memberships
@@ -400,32 +401,37 @@ def club_panel_url() -> str:
 
 
 async def queue_pending_requests_notice(
-    db: AsyncSession, background, *, club, pending: int
+    db: AsyncSession, background, *, club, ministry_id: uuid.UUID | None
 ) -> None:
     """
-    Tell the club's directors there is something to decide, and ONLY when the
-    queue went from nothing to something: a club with a steady trickle is not
-    e-mailed on every request. The message carries a count and a link, never a
-    name — some of the people waiting are minors (spec §5.10).
+    Tell the directors who see a request of `ministry_id` there is something to decide. Each
+    one hears about THEIR queue, never about requests they do not see. By e-mail ONLY when that
+    queue went from nothing to something: a club with a steady trickle is not e-mailed on every
+    request. The message carries a count and a link, never a name — some of the people waiting
+    are minors (spec §5.10).
 
     The inbox follows the queue instead: one unread notice per director and club whose
-    count is the length of the queue right now.
+    count is the length of their queue right now.
     """
-    directors = await memberships.club_directors(db, club.id)
-    for director in directors:
+    queues: dict[uuid.UUID | None, int] = {}  # by reach: most directors share theirs
+    for director, reach in await memberships.directors_reaching(db, club, ministry_id):
+        if reach.ministry_id not in queues:
+            queues[reach.ministry_id] = len(
+                await memberships.pending_requests(db, club.id, reach=reach)
+            )
+        pending = queues[reach.ministry_id]
         await stage_inbox(
             db,
             user_id=director.id,
             kind=PENDING_REQUESTS,
-            data={"club": club.name, "pending": int(pending)},
-            count=max(int(pending), 1),
+            data={"club": club.name, "pending": pending},
+            count=max(pending, 1),
             link="/panel/club",
             entity_type=ORGANIZATION,
             entity_id=club.id,
         )
-    if pending != 1:
-        return
-    for director in directors:
+        if pending != 1:
+            continue
         log = stage_log(
             db,
             kind=PENDING_REQUESTS,
@@ -450,7 +456,7 @@ async def queue_join_request(
     db: AsyncSession, background, *, membership, member, club, consent_token: str | None
 ) -> None:
     """Who hears about a new request: the guardian when there is a consent token (a minor is
-    not announced to the club until authorized), the club's directors otherwise."""
+    not announced to the club until authorized), the directors who see it otherwise."""
     if consent_token:
         await queue_consent_request(
             db,
@@ -462,13 +468,14 @@ async def queue_join_request(
             recipients=await consent_recipients(db, membership, member),
         )
     else:
-        await queue_waiting_for_club(db, background, club=club)
+        await queue_waiting_for_club(db, background, club=club, membership=membership)
 
 
-async def queue_waiting_for_club(db: AsyncSession, background, *, club) -> None:
-    """Somebody has just entered the queue of `club`: tell its directors how long it is now."""
-    pending = await memberships.pending_requests(db, club.id)
-    await queue_pending_requests_notice(db, background, club=club, pending=len(pending))
+async def queue_waiting_for_club(db: AsyncSession, background, *, club, membership) -> None:
+    """`membership` has just entered the queue of `club`: tell the directors who see it."""
+    await queue_pending_requests_notice(
+        db, background, club=club, ministry_id=membership.ministry_id
+    )
 
 
 # ----------------------------------------------------------------------------
@@ -979,9 +986,10 @@ def review_queue_url() -> str:
     return f"{settings.admin_url}/admin/portafolio"
 
 
-async def club_pending_reviews(db: AsyncSession, club_id) -> int:
-    """What the club's queue holds right now: requirements SENT by its members, in cards
-    that are still open. The same rows `portfolio.review_queue` lists to its staff."""
+async def club_pending_reviews(db: AsyncSession, club_id, *, reach: Reach | None) -> int:
+    """What the club's queue holds right now for somebody of that `reach` (None: all of it):
+    requirements SENT by its members, in cards that are still open. The same rows
+    `portfolio.review_queue` lists to its staff."""
     from app.models import HonorEnrollment, RequirementProgress, User
 
     stmt = (
@@ -995,14 +1003,19 @@ async def club_pending_reviews(db: AsyncSession, club_id) -> int:
             User.organization_id == club_id,
         )
     )
+    if reach is not None:
+        stmt = stmt.where(reach.where_person(HonorEnrollment.user_id))
     return int((await db.execute(stmt)).scalar_one() or 0)
 
 
-async def club_reviewers(db: AsyncSession, club, enrollment) -> list:
-    """Who may give a verdict on THIS card among the club's staff: directors and verified
-    instructors attached to the club, passed through the very rule that decides
-    (`rbac.can_review`) — so nobody without a church letter hears about a minor's work and
-    nobody is told about their own submission."""
+async def club_reviewers(db: AsyncSession, club, enrollment) -> list[tuple]:
+    """Who may give a verdict on THIS card among the club's staff, each with their reach:
+    directors and verified instructors attached to the club, passed through the very rule that
+    decides (`rbac.can_review`) — so nobody without a church letter hears about a minor's work
+    and nobody is told about their own submission.
+
+    The reach is asked apart because `can_review` also says yes to the instructor of the
+    enrollment's course, whatever their ministry: they hear about it from the course."""
     from app.models import User
     from app.rbac import CLUB_REVIEW_ROLES, can_review
 
@@ -1016,7 +1029,15 @@ async def club_reviewers(db: AsyncSession, club, enrollment) -> list:
             )
         )
     ).scalars().all()
-    return [person for person in candidates if await can_review(db, person, enrollment)]
+    member = await db.get(User, enrollment.user_id)
+    reviewers = []
+    for person in candidates:
+        reach = await with_people(db, await reach_of(db, person, club), [member])
+        if await covers_member(db, person, member, reach) and await can_review(
+            db, person, enrollment, reach=reach
+        ):
+            reviewers.append((person, reach))
+    return reviewers
 
 
 async def queue_pending_reviews(db: AsyncSession, background, *, enrollment_id) -> bool:
@@ -1024,9 +1045,10 @@ async def queue_pending_reviews(db: AsyncSession, background, *, enrollment_id) 
     very rule `rbac.can_review` applies, so the notice follows it:
 
     * the reviewers of the member's club (directors and verified instructors with
-      jurisdiction): ONE unread notice per club whose count is the club's queue, and by
-      e-mail at most one message per club every 12 hours (kind PENDING_REVIEWS, entity =
-      the club), with the count and the link to the queue;
+      jurisdiction who see that member): ONE unread notice per club whose count is the
+      reviewer's own queue, and by e-mail at most one message every 12 hours (kind
+      PENDING_REVIEWS, entity = `_review_window`: the club, or the ministry of whoever only
+      sees one), with that count and the link to the queue;
     * when the enrollment belongs to a course (mode COURSE), ALSO the instructor of that
       course — who may review it with no club at all: one unread notice per course whose
       count is the course's queue, linking to `/teach/courses/{id}`, and by e-mail at most
@@ -1051,14 +1073,25 @@ async def queue_pending_reviews(db: AsyncSession, background, *, enrollment_id) 
     return queued
 
 
+def _review_window(club, reach: Reach) -> str:
+    """What the 12-hour cap of the reviewers' e-mail is counted by: the club for whoever sees all
+    of it, the ministry for the rest, so no queue they do not see closes their window."""
+    return str(club.id) if reach.club_wide else f"{club.id}:{reach.ministry_id}"
+
+
 async def _queue_club_pending_reviews(db: AsyncSession, background, *, club, enrollment) -> bool:
     reviewers = await club_reviewers(db, club, enrollment)
+    queues: dict[uuid.UUID | None, int] = {}  # by reach: most reviewers share theirs
+    for _, reach in reviewers:
+        if reach.ministry_id not in queues:
+            queues[reach.ministry_id] = await club_pending_reviews(
+                db, club.id, reach=reach
+            )
+    reviewers = [(person, reach) for person, reach in reviewers if queues[reach.ministry_id]]
     if not reviewers:
         return False
-    pending = await club_pending_reviews(db, club.id)
-    if pending == 0:
-        return False
-    for reviewer in reviewers:
+    for reviewer, reach in reviewers:
+        pending = queues[reach.ministry_id]
         await stage_inbox(
             db,
             user_id=reviewer.id,
@@ -1069,15 +1102,24 @@ async def _queue_club_pending_reviews(db: AsyncSession, background, *, club, enr
             entity_type=ORGANIZATION,
             entity_id=club.id,
         )
-    if background is None or not await _email_allowed(db, kind=PENDING_REVIEWS, entity_id=club.id):
+    if background is None:
         return False
-    for reviewer in reviewers:
+    # Every window is asked before any log is staged: the first log would close it for the rest.
+    windows = {_review_window(club, reach) for _, reach in reviewers}
+    is_open = {
+        window: await _email_allowed(db, kind=PENDING_REVIEWS, entity_id=window)
+        for window in windows
+    }
+    for reviewer, reach in reviewers:
+        window = _review_window(club, reach)
+        if not is_open[window]:
+            continue
         log = stage_log(
             db,
             kind=PENDING_REVIEWS,
             email=reviewer.email,
             entity_type=ORGANIZATION,
-            entity_id=club.id,
+            entity_id=window,
             user_id=reviewer.id,
         )
         background.add_task(
@@ -1087,10 +1129,10 @@ async def _queue_club_pending_reviews(db: AsyncSession, background, *, club, enr
             reviewer.email,
             reviewer.name,
             club.name,
-            pending,
+            queues[reach.ministry_id],
             review_queue_url(),
         )
-    return True
+    return any(is_open.values())
 
 
 def course_path(course_id) -> str:

@@ -264,6 +264,7 @@ async def test_who_may_change_it(client, factory):
     instructor = await _attach(factory, "who-instructor", club, "INSTRUCTOR")
     outside = await factory.user("who-outside", "ADMIN_ASSOCIATION", elsewhere["id"])
     inside = await factory.user("who-inside", "ADMIN_ASSOCIATION", association["id"])
+    secretary = await _attach(factory, "who-secretary", club, "CLUB_SECRETARY")
     body = {"ministry": "adventurers"}
 
     for actor in (plain, instructor, other["director"], outside):
@@ -271,9 +272,23 @@ async def test_who_may_change_it(client, factory):
         assert refused.status_code == 403, refused.text
     assert (await _row(member["membership_id"]))["ministry"] is None
 
-    allowed = await _change(client, club, member["membership_id"], inside, body)
-    assert allowed.status_code == 200, allowed.text
-    assert allowed.json()["ministry"]["slug"] == "adventurers"
+    # A ministry of the staff gives authority (D5): the direction of the club or whoever is above.
+    # Nobody their own.
+    for actor, person, detail in (
+        (secretary, instructor, "staff_ministry_forbidden"),
+        (secretary, secretary, "own_ministry"),
+    ):
+        refused = await _change(client, club, person["membership_id"], actor, body)
+        assert refused.status_code == 403, refused.text
+        assert refused.json() == {"detail": detail}
+        assert (await _row(person["membership_id"]))["ministry"] is None
+
+    for actor, person in (
+        (inside, member), (secretary, plain), (club["director"], instructor), (inside, secretary)
+    ):
+        allowed = await _change(client, club, person["membership_id"], actor, body)
+        assert allowed.status_code == 200, allowed.text
+        assert allowed.json()["ministry"]["slug"] == "adventurers"
 
 
 async def test_change_refusals(client, factory, mails):

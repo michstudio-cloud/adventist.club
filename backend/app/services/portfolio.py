@@ -18,7 +18,7 @@ import uuid
 from datetime import timedelta
 
 from fastapi import HTTPException, Request, status
-from sqlalchemy import func, or_, select, text, update
+from sqlalchemy import and_, func, or_, select, text, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -52,6 +52,7 @@ from app.rbac import (
     is_master,
     member_club,
 )
+from app.reach import Reach, reach_of, with_people
 from app.schemas.portfolio import (
     CertificateIssue,
     CertificateOut,
@@ -77,11 +78,11 @@ from app.schemas.portfolio import (
     SignedUrl,
     UploadTarget,
 )
-from app.security import CLUB_APPROVED, CLUB_DIRECTOR, utcnow
+from app.security import CLUB_DIRECTOR, utcnow
 from app.services import private_storage
 # Bloque F: the requirement adapter (§1.1) and everything a program adds on top of block A.
 # Neither module imports this one at import time, so there is no cycle.
-from app.services import certificate_signatures, curriculum, programs
+from app.services import certificate_signatures, curriculum, memberships, programs
 from app.services.audit import record_audit
 from app.services.certificates import (
     get_or_create_club,
@@ -929,26 +930,30 @@ async def remove_evidence(
 # ----------------------------------------------------------------------------
 # Review
 # ----------------------------------------------------------------------------
-async def _reviewer_scope(db: AsyncSession, actor: User) -> list | None:
-    """Whose work `actor` sees in the queue. None = everyone (MASTER_GC).
+async def _reviewer_scope(
+    db: AsyncSession, actor: User, club: Organization | None
+) -> tuple[list, Reach | None]:
+    """-> (whose work `actor` sees in the queue: conditions, none for MASTER_GC, who sees
+    everyone's; their reach in `club`, the one they staff, if any).
 
     Two ways in, and a verified instructor attached to a club has both: the members of the
-    club they staff (Bloque A) and the enrollments of the courses they teach (Bloque B).
+    club they staff (Bloque A), those of their ministry when they have one, and the
+    enrollments of the courses they teach (Bloque B).
     """
     if is_master(actor):
-        return None
-    reach = []
-    club = await member_club(db, actor) if club_staff_in_good_standing(actor) else None
+        return [], None
+    arms, reach = [], None
     if club is not None:
-        reach.append(User.organization_id == club.id)
+        reach = await reach_of(db, actor, club)
+        arms.append(and_(User.organization_id == club.id, reach.where_person(User.id)))
     course_ids = await _taught_course_ids(db, actor)
     if course_ids:
-        reach.append(HonorEnrollment.course_id.in_(course_ids))
-    if not reach:
+        arms.append(HonorEnrollment.course_id.in_(course_ids))
+    if not arms:
         raise HTTPException(
             status.HTTP_403_FORBIDDEN, "Solo los revisores de un club aprobado tienen cola de revisión"
         )
-    return [or_(*reach)] if len(reach) > 1 else reach
+    return ([or_(*arms)] if len(arms) > 1 else arms), reach
 
 
 async def _taught_course_ids(db: AsyncSession, actor: User) -> list[uuid.UUID]:
@@ -967,10 +972,12 @@ async def _taught_course_ids(db: AsyncSession, actor: User) -> list[uuid.UUID]:
 async def review_queue(
     db: AsyncSession, actor: User, queue_status: str, limit: int, offset: int
 ) -> list[QueueRequirement] | list[QueueReady]:
-    reach = await _reviewer_scope(db, actor)
+    # Held for the whole page: `can_issue` finds the club in the session, row after row.
+    club = await member_club(db, actor) if club_staff_in_good_standing(actor) else None
+    conditions, reach = await _reviewer_scope(db, actor, club)
     # Jurisdiction is the member's club of today (or the reviewer's own courses), and never
     # the reviewer's own work.
-    scope = [HonorEnrollment.user_id != actor.id, *(reach or [])]
+    scope = [HonorEnrollment.user_id != actor.id, *conditions]
 
     if queue_status == READY:
         stmt = (
@@ -980,6 +987,8 @@ async def review_queue(
             .order_by(HonorEnrollment.ready_at, HonorEnrollment.id)
         )
         rows = (await db.execute(stmt.limit(limit).offset(offset))).all()
+        if reach is not None:
+            reach = await with_people(db, reach, [member for _, member in rows])
         queued = [enrollment for enrollment, _ in rows]
         honors = await _honor_refs(db, queued)
         program_refs = await programs.program_refs(db, queued)   # Bloque F
@@ -991,7 +1000,7 @@ async def review_queue(
                 type="program" if enrollment.program_id else "honor",
                 program=program_refs.get(enrollment.id),
                 ready_at=enrollment.ready_at,
-                can_issue=await can_issue(db, actor, enrollment),
+                can_issue=await can_issue(db, actor, enrollment, reach=reach),
             )
             for enrollment, member in rows
         ]
@@ -1149,22 +1158,22 @@ async def _course_signatures(
     )
 
 
-async def _director_name(db: AsyncSession, actor: User, club: Organization | None) -> str | None:
+async def _director_name(
+    db: AsyncSession, actor: User, member: User, club: Organization | None
+) -> str | None:
+    """The issuer's own name when they are a director (the signature is theirs); otherwise the
+    director who answers for `member` in `club`."""
     if actor.role == CLUB_DIRECTOR:
         return actor.name
     if club is None:
         return None
-    stmt = (
-        select(User.name)
-        .where(
-            User.role == CLUB_DIRECTOR,
-            User.organization_id == club.id,
-            User.status == "ACTIVE",
-            or_(User.club_approval.is_(None), User.club_approval == CLUB_APPROVED),
-        )
-        .order_by(User.created_at)
+    membership = await memberships.active_membership(db, member.id)
+    # Somebody attached to the club without a membership has no ministry there.
+    in_club = membership is not None and membership.club_id == club.id
+    director = await memberships.director_for(
+        db, club.id, membership.ministry_id if in_club else None
     )
-    return (await db.execute(stmt.limit(1))).scalar_one_or_none()
+    return director.name if director is not None else None
 
 
 async def issue(
@@ -1246,7 +1255,7 @@ async def issue(
         instructor_name, director_name = await _course_signatures(db, enrollment)
     else:
         instructor_name = payload.instructor_name
-        director_name = await _director_name(db, actor, member_org)
+        director_name = await _director_name(db, actor, member, member_org)
     certificate = await issue_certificate(
         db,
         ministry_id=award.ministry_id,

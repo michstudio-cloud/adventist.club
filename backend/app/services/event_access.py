@@ -26,6 +26,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import ClubMembership, Event, EventStaff, Organization, User
 from app.rbac import director_blocked, has_role, is_master
+from app.reach import reach_of
 from app.security import ADMIN_ASSOCIATION, ADMIN_DIVISION, ADMIN_UNION, CLUB_DIRECTOR
 
 # Platform roles that manage the events of the organizations in their scope.
@@ -68,6 +69,18 @@ async def director_club_ids(db: AsyncSession, actor: User) -> set[uuid.UUID]:
         if club is not None and club.type == "club" and club.status == "active":
             clubs.add(club.id)
     return clubs
+
+
+async def _clubs_reaching(
+    db: AsyncSession, actor: User, club_ids: set[uuid.UUID], ministry_id: uuid.UUID
+) -> set[uuid.UUID]:
+    """Those of `club_ids` where `actor` reaches the whole club or that ministry."""
+    reaching = set()
+    for club_id in club_ids:
+        club = await db.get(Organization, club_id)
+        if club is not None and (await reach_of(db, actor, club)).covers(ministry_id):
+            reaching.add(club_id)
+    return reaching
 
 
 @dataclass
@@ -121,7 +134,8 @@ async def event_roles(
     registered_club_ids: set[uuid.UUID] | None = None,
 ) -> EventRoles:
     """Everything `actor` is in `event`. `registered_club_ids` (clubs with a registration in
-    this event, any status) narrows the director role to clubs that take part."""
+    this event, any status) narrows the director role to clubs that take part. The direction
+    of a ministry directs its club only in the events of that ministry."""
     roles = EventRoles()
     if actor is None or actor.status != "ACTIVE":
         return roles
@@ -144,5 +158,5 @@ async def event_roles(
     clubs = await director_club_ids(db, actor)
     if registered_club_ids is not None:
         clubs &= registered_club_ids
-    roles.director_club_ids = clubs
+    roles.director_club_ids = await _clubs_reaching(db, actor, clubs, event.ministry_id)
     return roles

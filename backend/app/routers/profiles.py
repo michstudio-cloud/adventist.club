@@ -15,10 +15,10 @@ from sqlalchemy.orm import aliased
 
 from app.db import get_db
 from app.deps import get_current_user, get_optional_user
-from app.models import ClubMembership, User, XpAward
-from app.people import is_minor_user
-from app.rbac import can_award_xp, can_manage_members, can_view_roster, may_handle_minors
+from app.models import User, XpAward
+from app.rbac import can_award_xp, can_view_roster
 from app.rate_limit import limiter
+from app.reach import reach_of
 from app.schemas.profile import (
     ClubXpMember,
     ClubXpSummary,
@@ -32,7 +32,8 @@ from app.schemas.profile import (
     XpAwardOut,
     XpAwardPage,
 )
-from app.security import COUNSELOR, utcnow
+from app.security import utcnow
+from app.services import attendance as attendance_service
 from app.services import memberships as membership_service
 from app.services import notifications
 from app.services import profiles as profile_service
@@ -136,7 +137,9 @@ async def award_xp(
     db: AsyncSession = Depends(get_db),
 ):
     club = await membership_service.get_club(db, club_id)
-    membership = await membership_service.get_membership_of_club(db, club, membership_id)
+    membership = await membership_service.get_membership_of_club(
+        db, club, membership_id, reach=await reach_of(db, current_user, club)
+    )
     member = await db.get(User, membership.user_id)
     if member is None or not await can_award_xp(db, current_user, club, membership, member):
         raise HTTPException(status.HTTP_403_FORBIDDEN, "xp_award_forbidden")
@@ -176,25 +179,14 @@ async def club_xp(
     db: AsyncSession = Depends(get_db),
 ):
     """Points of the week and conduct bar of every ACTIVE member, for the club's staff.
-    The same reading scope as the roster: a counselor sees their units, and staff who may
-    not handle minors (E7) do not see minors."""
+    The same reading scope as the roster: a counselor sees their units, staff who may
+    not handle minors (E7) do not see minors, and staff with a ministry see that ministry."""
     club = await membership_service.get_club(db, club_id)
     if not await can_view_roster(db, current_user, club):
         raise HTTPException(status.HTTP_403_FORBIDDEN, "club_xp_forbidden")
     monday, sunday, label = xp.parse_iso_week(week, utcnow().date())
-    manages = await can_manage_members(db, current_user, club)
-
-    stmt = (
-        select(ClubMembership, User)
-        .join(User, User.id == ClubMembership.user_id)
-        .where(ClubMembership.club_id == club.id, ClubMembership.status == membership_service.ACTIVE)
-    )
-    if not manages and current_user.role == COUNSELOR:
-        mine = await unit_service.counselor_unit_ids(db, club.id, current_user.id)
-        stmt = stmt.where(ClubMembership.unit_id.in_(mine or [uuid.uuid4()]))
-    rows = (await db.execute(stmt.order_by(User.name, User.id))).all()
-    hide_minors = not manages and not may_handle_minors(current_user)
-    rows = [(m, u) for m, u in rows if not (hide_minors and is_minor_user(u))]
+    reading = await attendance_service.reading_scope(db, current_user, club)
+    rows = await attendance_service.active_members(db, club, reading)
 
     user_ids = [user.id for _, user in rows]
     points = await xp.week_points(db, club.id, user_ids, monday)

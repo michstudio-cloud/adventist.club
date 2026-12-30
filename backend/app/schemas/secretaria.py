@@ -5,11 +5,11 @@ a birth date or a guardian: the roster's privacy rules (spec E §7) hold for eve
 """
 import uuid as uuid_module
 from datetime import date, datetime
-from typing import Annotated, Literal
+from typing import Annotated, Literal, get_args
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
-from app.schemas.ministry import MinistryRef
+from app.schemas.ministry import MINISTRY_SLUG_PATTERN, MinistryRef
 from app.schemas.org import OrgRef
 from app.schemas.unit import UnitRef
 
@@ -17,6 +17,9 @@ OfficerTitle = Literal[
     "DIRECTOR", "SUBDIRECTOR", "SECRETARIO", "TESORERO", "CAPELLAN", "CONSEJERO", "INSTRUCTOR", "OTRO"
 ]
 OTHER_TITLE = "OTRO"
+# Born only by invitation, so no request names it.
+JA_TITLE = "DIRECTOR_JA"
+TITLE_CODES = frozenset((*get_args(OfficerTitle), JA_TITLE))
 MeetingKind = Literal["REUNION", "CAMPAMENTO", "SERVICIO", "OTRO"]
 AttendanceStatus = Literal["PRESENT", "LATE", "ABSENT", "JUSTIFIED"]
 MAX_ENTRIES = 500
@@ -26,6 +29,7 @@ MarkKey = Annotated[str, Field(max_length=40)]
 MAX_PROGRAMME_LINES = 20
 
 CUSTOM_TITLE_RULE = "custom_title sólo se usa con el cargo OTRO, que siempre lo necesita"
+CUSTOM_TITLE_IS_A_CODE = "custom_title no puede ser el nombre de otro cargo"
 
 
 def _squeeze(value: str | None) -> str | None:
@@ -40,6 +44,14 @@ def _squeeze_text(value):
     return _squeeze(value) if isinstance(value, str) else value
 
 
+def _free_title(value: str | None) -> str | None:
+    """The free text of OTRO, which never reads as a title code: the pills carry both."""
+    value = _squeeze(value)
+    if value is not None and value.upper() in TITLE_CODES:
+        raise ValueError(CUSTOM_TITLE_IS_A_CODE)
+    return value
+
+
 # ----------------------------------------------------------------------------
 # 1. Cargos
 # ----------------------------------------------------------------------------
@@ -51,7 +63,7 @@ class OfficerCreate(BaseModel):
 
     model_config = {"extra": "forbid"}
 
-    _clean = field_validator("custom_title", mode="before")(_squeeze)
+    _clean = field_validator("custom_title", mode="before")(_free_title)
 
     @model_validator(mode="after")
     def _custom_title_only_with_other(self):
@@ -66,7 +78,7 @@ class OfficerUpdate(BaseModel):
 
     model_config = {"extra": "forbid"}
 
-    _clean = field_validator("custom_title", mode="before")(_squeeze)
+    _clean = field_validator("custom_title", mode="before")(_free_title)
 
 
 class OfficerOut(BaseModel):
@@ -110,6 +122,8 @@ class MeetingCreate(BaseModel):
     title: str | None = Field(default=None, max_length=120)
     notes: str | None = Field(default=None, max_length=500)
     programme: list[ProgrammeLine] = Field(default_factory=list, max_length=MAX_PROGRAMME_LINES)
+    # A slug; without one, the meeting is born in the creator's ministry, if they have only one.
+    ministry: str | None = Field(default=None, pattern=MINISTRY_SLUG_PATTERN)
 
     model_config = {"extra": "forbid"}
 
@@ -118,11 +132,12 @@ class MeetingCreate(BaseModel):
 
 class MeetingUpdate(BaseModel):
     """Only what comes changes. A null `title` or `notes` empties it; the programme is emptied
-    with an empty list."""
+    with an empty list. A null `ministry` makes it a meeting of the whole club."""
 
     title: str | None = Field(default=None, max_length=120)
     notes: str | None = Field(default=None, max_length=500)
     programme: list[ProgrammeLine] = Field(default_factory=list, max_length=MAX_PROGRAMME_LINES)
+    ministry: str | None = Field(default=None, pattern=MINISTRY_SLUG_PATTERN)
 
     model_config = {"extra": "forbid"}
 
@@ -146,6 +161,8 @@ class MeetingOut(BaseModel):
     created_at: datetime
     counts: MeetingCounts
     programme: list[ProgrammeLine] = []
+    # null = a meeting of the whole club.
+    ministry: MinistryRef | None = None
 
 
 class MeetingSheetMark(BaseModel):
