@@ -100,8 +100,9 @@ frases reales de la fuente y no debe encontrar ninguna (esa búsqueda no se guar
 - La tabla vive en el código del importador: son nombres de clases, no textos del currículo.
 - `code` (único por ministerio): un programa que ya existe conserva el suyo; los tres nuevos reciben uno nuevo.
 - `description`: siempre se sobrescribe. Es la introducción del nivel (`levels[].intro`) cuando la fuente la trae, y
-  vacía cuando no. La traen las avanzadas de **Viajero** y **Guía**, que en la fuente son solo dos y tres títulos del
-  plan del Medallón de Plata: sin esa introducción no se entienden. Esos títulos entran como requisitos FREE.
+  vacía cuando no. La traen las avanzadas de **Viajero** y **Guía**, que en la fuente son solo dos y tres títulos de
+  otro plan: sin esa introducción no se entienden. Esos títulos entran como requisitos FREE. También la trae Guía
+  Mayor Instructor.
 - Una sección sin requisitos en la fuente no se escribe (las hay en la avanzada de Orientador y en los seminarios).
 
 ### D3 · Reescribir en su sitio, y solo borradores
@@ -123,7 +124,7 @@ simulacro por defecto (una transacción y ROLLBACK) y `--commit` para escribir.
 - **Rótulo** (`label`, 12 caracteres): numeral de la sección, punto, número del requisito en su sección: «II.3». Si la
   fuente no da numeral a la sección (todas las de Líder Juvenil, los prerrequisitos de Guía Mayor Avanzado e
   Instructor, la sección única de las avanzadas de Viajero y Guía), el número de orden de la sección en la fuente, en
-  arábigos: «3.2». En los seminarios de Líder Juvenil, «S» y ese número: «S2.1». El rótulo es único dentro de su
+  arábigos: «3.2». En los seminarios de Líder Juvenil, «S» y ese número: «S1.1». El rótulo es único dentro de su
   sección.
 - **Texto** (`program_requirement_texts.description`, locale `es`): el `text` de la fuente y debajo sus incisos, uno por
   renglón. Los de primer nivel, en la forma que la web ya convierte en campos de respuesta («a. …», la letra sale de
@@ -223,3 +224,42 @@ producción (borradores), ensayada antes en una copia; y publicar las clases, cu
 - El permiso de la División para estos textos. Quedan marcados «permiso pendiente», como los de Aventureros.
 - Publicar las clases en producción.
 - Si las horas de servicio deben contarse solas (tipo HOURS) cuando los clubes usen el registro de horas.
+
+## Cambios al construir (29 dic 2026)
+
+Lo que se decidió mientras se construía y completa o corrige lo de arriba. El detalle de uso está en el `ESTADO.md` de
+cada repositorio.
+
+**Carga (API)**
+- Los incisos de segundo y tercer nivel llevan solo sangría (4 y 6 espacios); las letras «a. b. c.» son solo del primer
+  nivel.
+- «Pide una sola» especialidad quiere decir: sin cantidad o con cantidad 1, y sin «elige N».
+- La carpeta de la fuente tiene que traer exactamente los 18 archivos conocidos, con los niveles conocidos. Un archivo
+  de más o de menos detiene la carga entera, con su nombre.
+- El requisito «Base» va en la primera sección de cada avanzada, antes del primero de la fuente.
+- Códigos de los tres programas nuevos: `GUIA-MAYOR-AV`, `GUIA-MAYOR-IN`, `LIDER-JUVENIL`. Si otro programa del
+  ministerio ya tiene el código, la carga se detiene antes de escribir.
+- El archivo SQL (`--sql-out`) es una sola transacción: fija la codificación, comprueba con una guarda que la base es
+  la misma sobre la que se calculó (los programas que escribe y aquello a lo que apuntan) y solo entonces escribe. Hay
+  que aplicarlo de una vez, en una sola sesión. `--commit` pasa por la misma guarda.
+- `--check` mira la última versión de cada programa, esté en borrador o publicada, y dice en qué estado están. Compara
+  textos, secciones, rótulos, nombres, quién inviste, la fuente y la marca de permiso de cada requisito, y que los
+  requisitos que piden otro programa apunten a él. No compara si un requisito quedó enlazado a una especialidad ni a
+  cuál: eso depende del catálogo de especialidades del día.
+- En producción la carga sigue los pasos de `docs/ESTADO.md` del API: copia previa como vuelta atrás, calcular y
+  ensayar sobre una copia, aplicar, comprobar sobre una copia nueva; y publicar, cuando se decida, con un archivo
+  calculado sobre una copia tomada después de la carga.
+
+**Web**
+- Un renglón es «anidado» si está **más sangrado que el renglón de «a.»**, no si tiene cualquier sangría: las
+  especialidades publicadas guardan sus listas enteras con dos espacios y habrían perdido sus campos.
+- Los campos por inciso ya no se comen los espacios ni los saltos de línea al escribir (pasaba antes de este sprint).
+- Hay campos por inciso solo si **toda** la respuesta guardada tiene esa forma; una respuesta escrita antes en la caja
+  única, también si era una lista a renglón seguido, se queda entera en su caja. Nada se reparte ni se pierde.
+- Si un requisito se enseña con una caja o con campos se decide una vez, al abrirlo, y no cambia mientras se escribe.
+- En la matriz del club, un programa que inviste la Asociación (Guía Mayor, Líder Juvenil) no ofrece «Investir» y dice
+  por qué. Si no se sabe quién inviste, la matriz se porta como antes y el rechazo del API se lee en español.
+- Administración → Clases tiene cinco grupos: Conquistadores, Aventureros, Guía Mayor, Certificaciones de Guías Mayores
+  y Jóvenes.
+- Una certificación terminada dice «investidura» donde «certificación» sería exacto: se deja para cuando se trabajen
+  las certificaciones.
