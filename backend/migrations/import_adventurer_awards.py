@@ -9,23 +9,25 @@ English, names/descriptions in English and the patch image.
 
 Data (all in backend/data/, nothing is downloaded here):
   * adventurer_awards.json            English, extracted from the PDF by extract_adventurer_awards.py
-  * adventurer_awards_mundoja_es.json Spanish of the 34 Spiritual awards from mundoja.org
-                                      (catalog_tools/fetch_mundoja_awards.py)
-  * adventurer_awards_es.json         Spanish names of the other awards and an UNOFFICIAL Spanish
-                                      translation of their requirements (and of the book's intros)
+  * adventurer_awards_mundoja_es.json Spanish name and requirements of the 164 awards as
+                                      mundoja.org has them (catalog_tools/fetch_mundoja_awards.py)
+  * adventurer_awards_es.json         UNOFFICIAL Spanish translation of the book: its intros (used
+                                      in the descriptions) and its requirements (used only where
+                                      mundoja's page is not usable, see MUNDOJA_HELD)
   * adventurer_awards_library.csv     patch library: category/class in Spanish and `webp_url`
 
 Rules:
   * the model keeps one requirement list per language in `honor_requirements` (locale); the
     Spanish list is the base one (the editor's SOURCE_LOCALE), English is loaded next to it:
-      es  mundoja.org (source='mundoja.org', source_url=ficha, license NULL) for the Spiritual
-          awards whose mundoja list is the book's list; otherwise the unofficial translation
-          (source='traduccion-no-oficial-gc-award-book-2020', GC licence, book page as URL)
+      es  mundoja.org (source='mundoja.org', source_url=ficha, license NULL): mundoja governs
+          the Spanish of the Adventurer catalogue, like it does for the classes, even where its
+          list is another version than the book's; the unofficial translation
+          (source='traduccion-no-oficial-gc-award-book-2020', GC licence, book page as URL) only
+          for an award without a usable ficha
       en  the book (source='gc-award-book-2020', source_url=GC page #page=N,
           license='© GC Youth Ministries, permiso pendiente' — 40 characters, the column's width);
-  * three mundoja fichas (Amigo de Jesús, Temperancia, Mayordomo sabio) carry an older list that
-    is not the book's (different number of requirements): by default their Spanish list is the
-    translation of the book and only the mundoja name is used; --mundoja-always loads mundoja's;
+  * MUNDOJA_HELD: fichas whose page does not carry that award's requirements. Their Spanish list
+    stays the translation of the book and only the mundoja name is used;
   * the instructor's «Supporting Answers» (and mundoja's «Ayuda») stay in the JSON and are NOT
     loaded by default: `honor_requirements.instructions` is printed under each requirement on the
     member's worksheet (honour sheet), and those notes carry the answers. --instructor-notes loads
@@ -58,6 +60,11 @@ EN_JSON = DATA / "adventurer_awards.json"
 MUNDOJA_JSON = DATA / "adventurer_awards_mundoja_es.json"
 ES_JSON = DATA / "adventurer_awards_es.json"
 LIBRARY_CSV = DATA / "adventurer_awards_library.csv"
+
+# slug -> why mundoja's page is not loaded for it (checked on the date given).
+MUNDOJA_HELD = {
+    "swimmer-iii": "2026-12-30: la página «Nadador III» trae los requisitos de raquetas de nieve",
+}
 
 MINISTRY = "adventurers"
 SLUG_PREFIX = "av-"
@@ -128,11 +135,7 @@ def description(text: str, sub: list[str]) -> str:
     return "\n".join([text.strip(), *[line.rstrip() for line in sub if line.strip()]])
 
 
-def mundoja_matches(award: dict, ficha: dict | None) -> bool:
-    return bool(ficha) and len(ficha["requirements"]) == len(award["requirements"])
-
-
-def build(data: dict, *, mundoja_always: bool = False, instructor_notes: bool = False) -> list[dict]:
+def build(data: dict, *, instructor_notes: bool = False) -> list[dict]:
     """One plan per award: honour fields, translations and the requirement rows per locale."""
     plans = []
     seen = set()
@@ -150,7 +153,9 @@ def build(data: dict, *, mundoja_always: bool = False, instructor_notes: bool = 
             raise ImportError_(f"{slug}: sin requisitos en inglés")
         ficha = data["mundoja"].get(slug)
         tr = data["es"].get(slug) or {}
-        use_mundoja = bool(ficha) and (mundoja_always or mundoja_matches(award, ficha))
+        use_mundoja = bool(ficha) and slug not in MUNDOJA_HELD
+        if use_mundoja and not ficha["requirements"]:
+            raise ImportError_(f"{slug}: la ficha de mundoja no tiene requisitos")
         name_es = (ficha or {}).get("name_es") or tr.get("name_es")
         if not name_es:
             raise ImportError_(f"{slug}: falta el nombre en español")
@@ -407,14 +412,12 @@ def main() -> None:
     mode.add_argument("--dry-run", action="store_true", help="por defecto: todo en una transacción y ROLLBACK")
     mode.add_argument("--commit", action="store_true", help="escribe en DATABASE_URL")
     parser.add_argument("--publish", action="store_true", help="pone los 164 en PUBLISHED (decisión del propietario)")
-    parser.add_argument("--mundoja-always", action="store_true",
-                        help="usa la lista de mundoja aunque no sea la del libro (3 fichas)")
     parser.add_argument("--instructor-notes", action="store_true",
                         help="carga las «Supporting Answers»/«Ayuda» en instructions (se imprimen en la hoja del miembro)")
     parser.add_argument("--operator", default=os.environ.get("USER"), help="quién importa (audit_log)")
     args = parser.parse_args()
     try:
-        plans = build(load(), mundoja_always=args.mundoja_always, instructor_notes=args.instructor_notes)
+        plans = build(load(), instructor_notes=args.instructor_notes)
     except ImportError_ as exc:
         sys.exit(f"ERROR: {exc}")
     for category, row in summary(plans).items():

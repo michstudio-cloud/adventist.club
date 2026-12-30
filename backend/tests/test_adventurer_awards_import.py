@@ -7,8 +7,9 @@ Three things are proved here:
      requirement 1 printed without its «1.», multi-level award, sub-items a–d, a closing sentence
      after the sub-items and a roman list inside a letter) and are pinned below. When the PDF and
      pymupdf are on the machine, those six are extracted again and must match the JSON;
-  2. the Spanish data: mundoja.org for the Spiritual awards (parsed from both markups the site
-     uses), the unofficial translation for the rest with exactly the book's structure;
+  2. the Spanish data: mundoja.org for the 164 awards (parsed from every markup the site uses,
+     each ficha under the award it belongs to), and the unofficial translation of the book, with
+     exactly the book's structure, for the one ficha that is held back;
   3. migrations/import_adventurer_awards.py loads DRAFT honours with the `av-` slug prefix, is
      idempotent (a second run changes nothing), keeps edits made in the app when its own data did
      not change, replaces the lists when it did, and --publish publishes.
@@ -23,6 +24,9 @@ import importlib.util
 import json
 import pathlib
 import sys
+
+import re
+import unicodedata
 
 import pytest
 
@@ -200,18 +204,59 @@ MUNDOJA = json.loads((DATA / "adventurer_awards_mundoja_es.json").read_text(enco
 TRANSLATION = json.loads((DATA / "adventurer_awards_es.json").read_text(encoding="utf-8"))
 
 
-def test_mundoja_covers_the_34_spiritual_awards_with_their_names_and_lists():
-    spiritual = [a["slug"] for a in AWARDS["awards"] if a["category_en"] == "Spiritual"]
-    assert sorted(MUNDOJA) == sorted(spiritual) and len(MUNDOJA) == 34
+def test_mundoja_covers_the_164_awards_with_their_names_and_lists():
+    assert sorted(MUNDOJA) == sorted(BY_SLUG) and len(MUNDOJA) == 164
     with (DATA / "adventurer_awards_mundoja_map.csv").open(encoding="utf-8") as fh:
-        names = {row["slug"]: row["name_es"] for row in csv.DictReader(fh)}
+        rows = list(csv.DictReader(fh))
+    names = {row["slug"]: row["name_es"] for row in rows}
+    assert len({row["ficha_url"] for row in rows}) == 164          # one page per award
     for slug, ficha in MUNDOJA.items():
         assert ficha["name_es"] == names[slug]
         assert ficha["source"] == "mundoja.org" and ficha["license"] is None
         assert ficha["source_url"].startswith("https://mundoja.org/")
         assert ficha["requirements"] and all(r["text_es"].strip() for r in ficha["requirements"])
-    different = sorted(s for s, f in MUNDOJA.items() if len(f["requirements"]) != len(BY_SLUG[s]["requirements"]))
-    assert different == ["friend-of-jesus", "temperance", "wise-steward"]
+        assert [r["position"] for r in ficha["requirements"]] == list(range(1, len(ficha["requirements"]) + 1))
+        assert not any("Categoría:" in line for r in ficha["requirements"] for line in [r["text_es"], *r["sub"]]), slug
+    assert sum(len(f["requirements"]) for f in MUNDOJA.values()) == 993
+    # the names: mundoja's words with this catalogue's capitals; the class page's name where the
+    # class that asks for the award calls it otherwise than its ficha
+    assert names["building-blocks"] == "Bloques" and names["media-critic"] == "Analista de comunicación"
+    assert names["wooly-lamb"] == "Corderito lanudo" and names["listening"] == "Escuchar"
+    # «Pajaritos» is the book's Birds (Early Bird) and «Aves» its Feathered Friends (Sunbeam)
+    urls = {row["slug"]: row["ficha_url"].rsplit("/", 1)[-1] for row in rows}
+    assert (names["birds"], urls["birds"]) == ("Pajaritos", "627-pajaritos-av")
+    assert (names["feathered-friends"], urls["feathered-friends"]) == ("Aves", "537-aves")
+
+
+def _words(requirements: list[dict]) -> set[str]:
+    text = " ".join(" ".join([r["text_es"], *r["sub"]]) for r in requirements).lower()
+    text = "".join(c for c in unicodedata.normalize("NFD", text) if unicodedata.category(c) != "Mn")
+    return set(re.sub(r"[^a-z0-9 ]+", " ", text).split())
+
+
+def test_no_ficha_reads_like_another_award():
+    """A page paired by its name can carry another award's requirements (mundoja's «Nadador III»
+    has the snowshoeing ones; «Aves»/«Pajaritos» were first paired the wrong way round). Each
+    ficha of the 133 awards that have a translation of the book is compared with all 133
+    translations: one that shares few words with its own award and far more with another is
+    either held back by the importer or known. (The other 31, Spiritual, were paired by name and
+    by the image of the patch.)"""
+    book = {slug: _words(entry["requirements"]) for slug, entry in TRANSLATION["awards"].items()
+            if entry.get("requirements")}
+
+    def likeness(a: set[str], b: set[str]) -> float:
+        return len(a & b) / max(1, len(a | b))
+
+    misplaced = set()
+    for slug, own in book.items():
+        ficha = _words(MUNDOJA[slug]["requirements"])
+        other = max(likeness(ficha, words) for name, words in book.items() if name != slug)
+        if likeness(ficha, own) < 0.3 and other - likeness(ficha, own) > 0.25:
+            misplaced.add(slug)
+    # zoo-animals: mundoja's list is the four-step Little Lamb pattern (book, three things, game,
+    # craft), word for word like other Little Lamb awards, and about zoo animals: another version.
+    assert misplaced == set(importer.MUNDOJA_HELD) | {"zoo-animals"}
+    assert set(importer.MUNDOJA_HELD) == {"swimmer-iii"}
 
 
 def test_the_mundoja_parser_reads_both_markups():
@@ -235,19 +280,53 @@ def test_the_mundoja_parser_reads_both_markups():
     ]
 
 
+def test_the_mundoja_parser_reads_tabs_left_as_plugin_source():
+    html = ('<div itemprop="articleBody"><p><img src="x.png"/></p><p>{tab I. Requisitos }</p>'
+            '<p>El certificado se le dará a los niños que leyeron:<br/>1. Génesis 1:1-2:3.<br/>'
+            '2. Un libro sobre la naturaleza.<br/>Los requisitos de lectura para Abejitas, son dirigidos'
+            ' a los temas de la clase.</p><p>{tab II. Ayuda} </p><p>⇒ Un adulto puede leerles.</p>'
+            '<p>Evaluación:<br/>Una lista firmada.</p><p>{/tabs}</p></div>')
+    requirements, notes, extra = mundoja.parse(html)
+    assert [(r["text_es"], r["sub"]) for r in requirements] == [
+        ("Génesis 1:1-2:3.", []), ("Un libro sobre la naturaleza.", [])]
+    assert notes == {}
+    assert extra.split("\n") == ["Los requisitos de lectura para Abejitas, son dirigidos a los temas de la clase.",
+                                 "⇒ Un adulto puede leerles.", "Evaluación:", "Una lista firmada."]
+    assert MUNDOJA["reading-i"]["requirements"][0]["text_es"].startswith("Génesis 1:1-2:3 o Apocalipsis")
+    assert [len(MUNDOJA[f"reading-{n}"]["requirements"]) for n in ("i", "ii", "iii", "iv")] == [6, 6, 6, 6]
+
+
+def test_the_mundoja_parser_drops_the_category_label_and_reads_two_columns():
+    html = ('<ul class="sppb-nav"><li><a>Requisitos</a></li></ul><div class="sppb-tab-pane">'
+            '<p>1. Enumere cinco flores.<br/>2. Identifique 10:<br/>   a. Narciso         g. Rosa<br/>'
+            '   b. Margarita      h. Clavel<br/>   c. Geranio<br/>3. Diga qué atrae a las abejas. Categoría: Naturaleza</p>'
+            '<p>4. Categoría de un animal: mamífero o ave.</p><p>5. Ordene cada animal por Categoría: mamífero.</p>'
+            '<p>6. Elija:<br/>a. Uno   d. Cuatro   g. Siete<br/>b. Dos   e. Cinco   h. Ocho</p></div>')
+    requirements, _, _ = mundoja.parse(html)
+    assert [(r["text_es"], r["sub"]) for r in requirements] == [
+        ("Enumere cinco flores.", []),
+        ("Identifique 10:", ["  a. Narciso", "  b. Margarita", "  c. Geranio", "  g. Rosa", "  h. Clavel"]),
+        ("Diga qué atrae a las abejas.", []),
+        ("Categoría de un animal: mamífero o ave.", []),
+        ("Ordene cada animal por Categoría: mamífero.", []),
+        ("Elija:", ["  a. Uno", "  b. Dos", "  d. Cuatro", "  e. Cinco", "  g. Siete", "  h. Ocho"]),
+    ]
+    assert [line.strip()[0] for line in MUNDOJA["flowers"]["requirements"][1]["sub"]] == list("abcdefghijkl")
+    assert MUNDOJA["gods-world"]["requirements"][4]["text_es"].endswith("ha creado para usted.")
+
+
 def test_the_translation_mirrors_the_book_and_every_award_has_a_spanish_name():
     assert TRANSLATION["source"] == "traduccion-no-oficial-gc-award-book-2020"
     translated = TRANSLATION["awards"]
     for award in AWARDS["awards"]:
         slug = award["slug"]
-        ficha = MUNDOJA.get(slug)
-        needs_translation = not ficha or len(ficha["requirements"]) != len(award["requirements"])
         entry = translated.get(slug, {})
-        assert (ficha or {}).get("name_es") or entry.get("name_es"), slug
+        assert MUNDOJA[slug]["name_es"], slug
         if award.get("intro_en"):
             assert entry.get("intro_es"), slug
-        if not needs_translation:
-            assert "requirements" not in entry, slug
+        if slug in importer.MUNDOJA_HELD:
+            assert entry.get("requirements"), slug        # the list the importer loads for it
+        if "requirements" not in entry:
             continue
         assert [r["position"] for r in entry["requirements"]] == [r["position"] for r in award["requirements"]], slug
         for es, en in zip(entry["requirements"], award["requirements"]):
@@ -255,7 +334,6 @@ def test_the_translation_mirrors_the_book_and_every_award_has_a_spanish_name():
             assert len(es["sub"]) == len(en["sub"]), (slug, en["position"])
             for line_es, line_en in zip(es["sub"], en["sub"]):
                 assert len(line_es) - len(line_es.lstrip(" ")) == len(line_en) - len(line_en.lstrip(" "))
-    assert translated["community-helpers"]["name_es"] == "Ayudantes de la comunidad"
 
 
 def test_the_plans_are_complete_and_attributed():
@@ -264,25 +342,35 @@ def test_the_plans_are_complete_and_attributed():
     assert all(p["image_url"] and p["image_url"].startswith("https://media.adventist.club/patches/") for p in plans)
     es = [r for p in plans for r in p["requirements"]["es"]]
     en = [r for p in plans for r in p["requirements"]["en"]]
-    assert len(en) == 989 and len(es) == 989
+    assert len(en) == 989 and len(es) == 993          # mundoja's lists are not always the book's length
     assert {r["source"] for r in en} == {"gc-award-book-2020"}
     assert {r["license"] for r in en} == {"© GC Youth Ministries, permiso pendiente"}
     assert len("© GC Youth Ministries, permiso pendiente") <= 40
-    assert sum(1 for r in es if r["source"] == "mundoja.org") == 191
+    assert sum(1 for r in es if r["source"] == "mundoja.org") == 984
     assert {r["license"] for r in es if r["source"] == "mundoja.org"} == {None}
-    assert sum(1 for r in es if r["source"] == "traduccion-no-oficial-gc-award-book-2020") == 798
+    assert sum(1 for r in es if r["source"] == "traduccion-no-oficial-gc-award-book-2020") == 9
     assert all(r["instructions"] is None for r in es + en)          # notes are opt-in
     by_slug = {p["slug"]: p for p in plans}
-    assert by_slug["temperance"]["es_source"] == "traduccion-no-oficial-gc-award-book-2020"
-    assert by_slug["temperance"]["name_es"] == "Temperancia"
-    assert by_slug["prayer"]["es_source"] == "mundoja.org"
+    # mundoja governs the Spanish, also where its list is another version than the book's
+    assert by_slug["temperance"]["es_source"] == "mundoja.org"
+    assert (len(by_slug["temperance"]["requirements"]["es"]), len(by_slug["temperance"]["requirements"]["en"])) == (8, 7)
+    assert by_slug["building-blocks"]["name_es"] == "Bloques"
+    assert {r["source_url"] for r in by_slug["colors"]["requirements"]["es"]} == {
+        "https://mundoja.org/component/content/article/617-colores"}
+    # the one page that carries another award's requirements: the book's list, mundoja's name
+    held = by_slug["swimmer-iii"]
+    assert held["es_source"] == "traduccion-no-oficial-gc-award-book-2020" and held["name_es"] == "Nadador III"
+    assert len(held["requirements"]["es"]) == 9 and "nieve" not in " ".join(r["description"] for r in held["requirements"]["es"])
+    assert [p["slug"] for p in plans if p["es_source"] != "mundoja.org"] == ["swimmer-iii"]
     assert by_slug["community-helpers"]["description_es"] == "Clase sugerida: Corderitos."
     assert by_slug["dogs"]["description_es"].startswith("Multinivel")
     assert by_slug["reading-i"]["description_en"].startswith("Awarded to Adventurers who read")
     with_notes = importer.build(importer.load(), instructor_notes=True)
     assert any(r["instructions"] for p in with_notes for r in p["requirements"]["en"])
-    forced = {p["slug"]: p for p in importer.build(importer.load(), mundoja_always=True)}
-    assert len(forced["temperance"]["requirements"]["es"]) == 8
+    broken = importer.load()
+    broken["mundoja"]["colors"] = {**broken["mundoja"]["colors"], "requirements": []}
+    with pytest.raises(importer.ImportError_, match="colors"):
+        importer.build(broken)
 
 
 # ----------------------------------------------------------------------------
@@ -305,13 +393,13 @@ async def test_the_importer_loads_drafts_and_a_rerun_changes_nothing(factory):
     plans = importer.build(importer.load())
     first, after_first = _run(factory, plans)
     assert first["honors_created"] == 164 and first["categories_created"] == 6
-    assert first["requirement_rows_written"] == 989 * 2
+    assert first["requirement_rows_written"] == 989 + 993
     assert after_first["honors"] == 164 and after_first["draft"] == 164 and after_first["published"] == 0
     assert after_first["with_image"] == 164 and after_first["honor_translations"] == 164
     assert after_first["requirements"] == {
         "en/gc-award-book-2020": 989,
-        "es/mundoja.org": 191,
-        "es/traduccion-no-oficial-gc-award-book-2020": 798,
+        "es/mundoja.org": 984,
+        "es/traduccion-no-oficial-gc-award-book-2020": 9,
     }
     second, after_second = _run(factory, plans)
     assert after_second == after_first
@@ -334,8 +422,11 @@ async def test_the_importer_loads_drafts_and_a_rerun_changes_nothing(factory):
         assert names == [("en", "Recreation"), ("pt-BR", "Atividades Recreativas")]
         description = conn.execute(
             "SELECT r.description FROM honor_requirements r JOIN honors h ON h.id = r.honor_id"
-            " WHERE h.slug = %s AND r.locale = 'es' AND r.position = 3", (f"{factory.prefix}-av-temperance",)).fetchone()[0]
-        assert description.split("\n")[2] == "    i. Tabaco"
+            " WHERE h.slug = %s AND r.locale = 'es' AND r.position = 2", (f"{factory.prefix}-av-flowers",)).fetchone()[0]
+        assert description.split("\n")[:2] == ["Identifique 10 de los siguientes:", "  a. Narciso"]
+        assert len(description.split("\n")) == 13
+        name = conn.execute("SELECT name FROM honors WHERE slug = %s", (f"{factory.prefix}-av-birds",)).fetchone()[0]
+        assert name == f"{factory.prefix} Pajaritos"
 
 
 @requires_db
@@ -361,7 +452,7 @@ async def test_edits_survive_a_rerun_and_changed_data_replaces_the_lists(factory
     with _connect() as conn:
         rows = conn.execute("SELECT r.locale, r.description FROM honor_requirements r JOIN honors h ON h.id = r.honor_id"
                             " WHERE h.slug = %s AND r.position = 1 ORDER BY r.locale", (slug,)).fetchall()
-        assert rows == [("en", "Listen to a book about colors."), ("es", "Escuchar un libro sobre los colores")]
+        assert rows == [("en", "Listen to a book about colors."), ("es", "Escuchar un libro sobre los colores.")]
         audit = conn.execute("SELECT count(*) FROM audit_log WHERE action = 'HONOR_IMPORT' AND user_email = %s",
                              (factory.email("importer"),)).fetchone()[0]
         assert audit >= 164

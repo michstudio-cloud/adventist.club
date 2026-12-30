@@ -113,6 +113,8 @@ especialidades para esta clase» en la ficha.
    libro de imágenes», «Bloques» / «Bloques de construcción», «Escuchar» / «Escuchando»… Los
    destinos se resolvieron a mano (no dependen del nombre). Si se quiere que el español del
    catálogo de awards coincida con mundoja, es otra tarea (nombres de 136 awards no espirituales).
+   **Hecho el 30 de diciembre de 2026**: el catálogo usa los nombres y los requisitos de mundoja
+   (ver «Español: mundoja gobierna» en `AVENTUREROS_PARCHES.md`).
 5. **«Miel» en los opcionales de Manos Ayudadoras**: la página de awards de la clase muestra
    *Abejas* (Honeybees); *Honey* es de Abejas Industriosas. Se tomó Honeybees (inferido).
 6. **Cartilla anterior DIA** (enlazada desde cada clase): estructura distinta (Castorcitos en
