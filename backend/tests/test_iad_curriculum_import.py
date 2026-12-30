@@ -431,6 +431,29 @@ async def test_publish_stops_at_a_program_without_requirements(factory):
     assert snapshot(prefix) == []
 
 
+@requires_db
+async def test_a_program_published_between_the_plan_and_the_write_stops_everything(factory, monkeypatch):
+    prefix, _ = load_drafts(factory, "carrera")
+    plan, after = importer.plan, []
+
+    def plan_and_someone_publishes(*args, **kwargs):
+        planned = plan(*args, **kwargs)
+        assert planned.statements
+        _execute("UPDATE programs SET status = 'PUBLISHED', published_at = now() WHERE slug = %s", f"{prefix}-amigo")
+        after.append((snapshot(prefix), _stamps(prefix)))
+        return planned
+
+    monkeypatch.setattr(importer, "plan", plan_and_someone_publishes)
+    with connect() as conn:
+        with pytest.raises(importer.ImportError_) as error:
+            importer.run(conn, _reworded({"companero", "amigo"}), prefix=prefix, operator=factory.email("importer"))
+        conn.commit()  # on purpose: nothing had been written
+    assert str(error.value) == ("la base cambió desde que se leyó y no se ha escrito nada:"
+                                " vuelve a correr el importador")
+    assert [(snapshot(prefix), _stamps(prefix))] == after
+    assert _statuses(prefix)["amigo"] == "PUBLISHED"
+
+
 # ----------------------------------------------------------------------------
 # The same change as a SQL file
 # ----------------------------------------------------------------------------

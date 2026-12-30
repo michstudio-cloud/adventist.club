@@ -535,8 +535,19 @@ def plan(conn, programs: list[Program], *, operator: str | None = None, prefix: 
 
 def run(conn, programs: list[Program], *, operator: str | None = None, prefix: str = "",
         publish: bool = False) -> dict:
-    """Write the plan inside the caller's transaction (the caller commits or rolls back)."""
+    """Write the plan inside the caller's transaction (the caller commits or rolls back). First, the guard of
+    the SQL file: somebody may have changed the programs since plan() read them."""
+    import psycopg
+
     planned = plan(conn, programs, operator=operator, prefix=prefix, publish=publish)
+    if not planned.statements:
+        return planned.report
+    guard = _guard(planned.found)
+    try:
+        psycopg.ClientCursor(conn).execute(guard.sql, guard.params)  # a DO block takes no params from the server
+    except psycopg.errors.RaiseException:
+        raise ImportError_("la base cambió desde que se leyó y no se ha escrito nada:"
+                           " vuelve a correr el importador") from None
     with conn.cursor() as cur:
         for statement in planned.statements:
             cur.execute(statement.sql, statement.params)
