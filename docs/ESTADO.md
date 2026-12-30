@@ -834,11 +834,24 @@ quien llega a un solo ministerio.
 filas de otro. Una ruta nueva bajo un club la hace fallar hasta que alguien la ponga en su tabla o, con su razón, en la
 lista de las que no tienen nada que proteger.
 
-## Clases cargadas (importador) — listo, sin cargar en producción
+## Clases cargadas (importador) — cargadas y publicadas en producción
 
 Spec: `docs/superpowers/specs/2026-12-29-clases-cargadas-design.md` (D1–D8 son de este repositorio; D9, de la app web).
 Plan: `docs/superpowers/plans/2026-12-29-clases-cargadas-backend.md`. Código: `backend/migrations/import_iad_curriculum.py`.
-**En producción no se ha cargado ni publicado nada.** No hay migración ni cambia el contrato del API.
+**En producción están cargadas desde el 29 dic 2026 (30 dic UTC) y publicadas desde el 30 dic 2026**, por decisión
+del propietario. No hay migración ni cambia el contrato del API.
+
+La carga se hizo como dicen «los pasos para producción» de más abajo: una rama de Neon de antes de la carga como vuelta
+atrás (`pre-clases-iad-2026-12-29`), el archivo calculado y ensayado sobre otra copia por el mismo canal (`psql -f`), el
+informe `created 3, updated 13, unchanged 0` sin omitidos, el archivo aplicado a producción en una sola ejecución, y
+después `--check` contra producción: «Sin diferencias», 16 en borrador. Las clases de Aventureros, las EMC y los dos
+ejemplos quedaron idénticos (misma huella antes y después).
+
+La publicación, al día siguiente: `--check` limpio contra producción, el archivo generado con `--publish` (informe
+`updated 0, unchanged 16, published 16`; 16 actualizaciones de estado y sus 16 asientos de auditoría, ninguna sentencia
+de contenido), aplicado en una sola ejecución, y `--check` otra vez: «Sin diferencias», 16 publicadas. Desde entonces el
+importador ya no reescribe estas clases: corregir una es sacar una versión nueva. La rama de Neon
+`pre-clases-iad-2026-12-29` es anterior a la carga y a la publicación.
 
 El importador compone como programas del catálogo, en español, las clases de la División Interamericana:
 
