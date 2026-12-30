@@ -119,6 +119,26 @@ def test_an_or_with_a_short_joining_phrase_is_still_one_to_choose(honors, catego
                       honors, categories)
     assert found.honors == ["Nudos", "Orientación", "Excursionismo"]
     assert found.choose == "one"
+    # ...also when one of the options is not in the catalogue, or the verb is said again.
+    for text_ in ("Completar la especialidad de Nudos, Cestería fina o Orientación.",
+                  "Completar la especialidad de Nudos o completar la especialidad de Orientación.",
+                  "Completar la especialidad de Nudos (nivel 1) o la de Orientación."):
+        found = _mentions(text_, honors, categories)
+        assert found.honors == ["Nudos", "Orientación"], text_
+        assert found.choose == "one", text_
+
+
+def test_the_or_rules_hold_in_english():
+    index = NameIndex([("Knots", "knots"), ("Orienteering", "orienteering"), ("Hiking", "hiking")])
+    for text_ in ("Earn the Knots honor or complete the Orienteering honor.",
+                  "Earn the Knots, Basketry or Orienteering honor."):
+        found = find_mentions(text_, index, None)
+        assert found.honors == ["knots", "orienteering"], text_
+        assert found.choose == "one", text_
+    found = find_mentions(
+        "Earn the following honors:\na. Knots\nb. First steps (Blue Cross or its equivalent)\n"
+        "c. Hiking", index, None)
+    assert found.honors == ["knots", "hiking"] and found.choose == "all"
 
 
 def test_one_of_the_following_is_one_to_choose(honors, categories):
@@ -190,6 +210,18 @@ def test_no_false_positives_inside_other_proper_names_or_prose():
                          index, None).honors == ["nudos", "fisica"]
     assert find_mentions("Completar las especialidades de Nudos y de Física.",
                          index, None).honors == ["nudos", "fisica"]
+    # A capitalised verb that opens an item of the list does not make a title of what follows.
+    assert find_mentions("Especialidades:\na. Obtener la de Nudos\nb. Completar la de Física",
+                         index, None).honors == ["nudos", "fisica"]
+    english = NameIndex([("Knots", "knots"), ("Orienteering", "orienteering")])
+    assert find_mentions("Do the following:\na. Earn the Knots honor\nb. Earn the Orienteering"
+                         " honor", english, None).honors == ["knots", "orienteering"]
+    assert find_mentions("Learn about ropes.\nComplete the Knots honor.",
+                         english, None).honors == ["knots"]
+    # Nor does a capitalised word before it when nothing capitalised follows: only a word in
+    # the MIDDLE of a title («Manual de la Física de la Iglesia») is part of it.
+    assert find_mentions("Completar la Especialidad JA de Nudos y la especialidad del Club de"
+                         " Física.", index, None).honors == ["nudos", "fisica"]
 
 
 def test_two_categories_or_three_are_found(honors, categories):
@@ -202,6 +234,12 @@ def test_two_categories_or_three_are_found(honors, categories):
         "Completar una especialidad a su nivel aún no adquirida en el área de Recreación,"
         " Vocación o Industrias Agropecuarias. (Nivel de destreza 1)", honors, categories)
     assert found.categories == ["recreation", "vocational", "outdoor-industries"]
+
+
+def test_a_category_named_after_a_capitalised_word_is_still_found(honors, categories):
+    found = _mentions("Completar una especialidad de la Categoría de Naturaleza o del Área de"
+                      " Recreación.", honors, categories)
+    assert found.categories == ["nature", "recreation"] and found.choose == "one"
 
 
 def test_a_category_is_only_read_where_an_honor_of_it_is_asked_for(honors, categories):

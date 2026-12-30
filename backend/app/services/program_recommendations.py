@@ -62,8 +62,13 @@ QUALIFIERS = frozenset({"avanzado", "avanzada", "advanced", "avancado", "avance"
 LEVEL_WORDS = frozenset({"nivel", "level", "niveau"})
 DISJUNCTIONS = frozenset({"o", "or", "ou", "u"})
 JOINERS = DISJUNCTIONS | frozenset({"y", "e", "and", "et"})
-# «X o bien la de Y»: what may stand beside the « o » that offers two honors as alternatives.
-JOINING_WORDS = frozenset({"bien", "sea", "ya", "either", "else", "soit"})
+# «X o bien completar la de Y»: what may stand between the « o » that offers two honors as
+# alternatives and the second of them.
+JOINING_WORDS = frozenset({
+    "bien", "sea", "ya", "either", "else", "soit",
+    "completar", "completa", "complete", "obtener", "obten", "obtenga", "earn", "tener", "have",
+    "hacer", "realizar", "fazer", "obter", "concluir",
+})
 MAX_JOINING_WORDS = 6
 # A name that opens with one of these («La iglesia») is only read when written as a name.
 FUNCTION_WORDS = frozenset({
@@ -167,19 +172,31 @@ def _glued(tokens: list[Token], i: int) -> bool:
 
 
 def _in_a_title(tokens: list[Token], i: int) -> bool:
-    """Is the lone word at `i` the tail of a title joined by articles: «Manual de la Herencia»?
+    """Is the lone word at `i` in the MIDDLE of a title joined by articles and prepositions:
+    «Manual de la Herencia de la Iglesia»?
 
-    Walks back over the articles and prepositions right before it; a capitalised word there
-    makes it a title — unless that word is «Especialidad» itself («Especialidad de Nudos»)."""
+    It needs a capitalised word on BOTH sides, each reached over nothing but particles. The
+    one before must sit inside its line (a capitalised verb that opens an item, «a. Obtener la
+    de Nudos», is no title) and must not be «Especialidad» itself («Especialidad de Nudos»).
+    A capitalised word on one side only («la Categoría de Naturaleza», «del Club de Nudos»)
+    leaves the name alone."""
     j = i
-    while j > 0 and tokens[j].follows_space and i - j < MAX_TITLE_PARTICLES:
-        previous = tokens[j - 1]
-        if previous.norm in TITLE_PARTICLES and not previous.capitalized:
-            j -= 1
-            continue
-        return (j < i and previous.capitalized and not previous.opens_sentence
-                and not previous.norm.startswith(HONOR_WORDS))
-    return False
+    while j > 0 and tokens[j].follows_space and tokens[j - 1].norm in TITLE_PARTICLES \
+            and not tokens[j - 1].capitalized and i - j < MAX_TITLE_PARTICLES:
+        j -= 1
+    if j == i or j == 0 or not tokens[j].follows_space:
+        return False
+    head = tokens[j - 1]
+    if not (head.capitalized and head.follows_space and not head.opens_sentence) \
+            or head.norm.startswith(HONOR_WORDS):
+        return False
+    k = i
+    while k + 1 < len(tokens) and tokens[k + 1].follows_space \
+            and tokens[k + 1].norm in TITLE_PARTICLES and not tokens[k + 1].capitalized \
+            and k - i < MAX_TITLE_PARTICLES:
+        k += 1
+    return (k > i and k + 1 < len(tokens) and tokens[k + 1].follows_space
+            and tokens[k + 1].capitalized)
 
 
 def name_key(name: str) -> tuple[str, ...]:
@@ -302,19 +319,23 @@ def talks_about_honors(text: str | None) -> bool:
 def _joined_by_or(gap: list[Token]) -> bool:
     """Do the words between two honor names offer them as alternatives, and nothing else?
 
-    «X o Y», «X, o bien la de Y», «X o la especialidad de Y» do. An « o » that merely sits
+    «X o Y», «X, Z o Y», «X o completar la especialidad de Y» do. An « o » that merely sits
     somewhere between the two names — inside another item of the list, in a parenthesis, in
     another sentence — does not: «c. Primeros auxilios (Cruz Roja o su equivalente)» between
     «b. Mayordomía» and «d. Evangelismo personal» leaves both required."""
     if not gap or len(gap) > MAX_JOINING_WORDS:
         return False
-    return any(t.norm in DISJUNCTIONS for t in gap) and all(
-        t.norm in DISJUNCTIONS
-        or t.norm in FUNCTION_WORDS
+    disjunctions = [index for index, t in enumerate(gap) if t.norm in DISJUNCTIONS]
+    if not disjunctions:
+        return False
+    # Before the last « o » anything short may stand («X, Cestería o Y», «X (nivel 1) o Y»);
+    # after it, only what leads to the second name.
+    return all(
+        t.norm in FUNCTION_WORDS
         or t.norm in JOINING_WORDS
         or t.norm.startswith(HONOR_WORDS)
         or len(t.norm) == 1 or t.norm.isdigit()  # the marker of the next item: «b.», «2.»
-        for t in gap
+        for t in gap[disjunctions[-1] + 1:]
     )
 
 
