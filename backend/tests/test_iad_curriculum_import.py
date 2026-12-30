@@ -332,6 +332,23 @@ async def test_a_missing_ministry_stops_everything(factory):
     assert snapshot(prefix) == []
 
 
+@requires_db
+async def test_a_code_held_by_another_program_stops_everything(factory):
+    prefix = f"{factory.prefix}-codigo"
+    _execute("INSERT INTO programs (ministry_id, kind, slug, code, name)"
+             " SELECT id, 'CURRICULUM', %s, %s, %s FROM ministries WHERE slug = 'master-guides'",
+             f"{prefix}-otro", f"{prefix}-GUIA-MAYOR-AV", f"{prefix} Otro")
+    before = snapshot(prefix)
+    with connect() as conn:
+        with pytest.raises(importer.ImportError_) as error:
+            importer.run(conn, built(), prefix=prefix)
+        conn.commit()  # on purpose: nothing had been written
+    message = str(error.value)
+    assert all(name in message for name in (
+        f"{prefix}-guia-mayor-avanzado:", f"{prefix}-GUIA-MAYOR-AV ", f"{prefix}-otro"))
+    assert snapshot(prefix) == before and len([r for r in before if r[0] == "program"]) == 1
+
+
 # ----------------------------------------------------------------------------
 # The command line
 # ----------------------------------------------------------------------------

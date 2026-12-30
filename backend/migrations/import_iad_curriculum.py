@@ -475,7 +475,9 @@ def plan(conn, programs: list[Program], *, operator: str | None = None, prefix: 
                 action = "unchanged" if _last_import(cur, stored_id) == (IMPORTER, digest) else "updated"
 
             if action == "created":
-                result.statements.append(_insert_program(program_id, ministry_id, _tag(prefix, spec.code), content))
+                code = _tag(prefix, spec.code)
+                _check_code_is_free(cur, ministry_id, slug, code)
+                result.statements.append(_insert_program(program_id, ministry_id, code, content))
             elif action == "updated":
                 result.statements.extend(_rewrite_program(program_id, content))
             if action in ("created", "updated"):
@@ -531,6 +533,13 @@ def _stored(cur, ministry_id, slug: str) -> tuple:
     cur.execute("SELECT id, status, updated_at FROM programs WHERE ministry_id = %s AND (slug = %s OR slug ~ %s)"
                 " ORDER BY version DESC LIMIT 1", (ministry_id, slug, "^" + re.escape(slug) + "-v[0-9]+$"))
     return cur.fetchone() or (None, None, None)
+
+
+def _check_code_is_free(cur, ministry_id, slug: str, code: str) -> None:
+    """A code is unique in its ministry: the program could not be created."""
+    cur.execute("SELECT slug FROM programs WHERE ministry_id = %s AND code = %s", (ministry_id, code))
+    if holder := cur.fetchone():
+        raise ImportError_(f"{slug}: no se puede crear, el código {code} ya lo tiene {holder[0]}")
 
 
 def _last_import(cur, program_id) -> tuple | None:
