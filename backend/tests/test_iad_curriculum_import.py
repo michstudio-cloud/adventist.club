@@ -9,11 +9,14 @@ import contextlib
 import uuid
 from dataclasses import replace
 
+import psycopg
 import pytest
 
 from app.config import settings
 from tests.conftest import DB_AVAILABLE, TEST_DATABASE_URL, module_factory, requires_db
-from tests.iad_helpers import FIXTURES, add_honor, built, connect, importer, load_drafts, program, seed_honors, snapshot
+from tests.iad_helpers import (
+    BACKEND_DIR, FIXTURES, add_honor, built, connect, importer, load_drafts, program, seed_honors, snapshot,
+)
 from tests.test_activity import ENROLLMENTS, _certified_honor, _detail, _enroll_program
 
 factory = module_factory("iad")
@@ -423,6 +426,157 @@ async def test_publish_stops_at_a_program_without_requirements(factory):
 
 
 # ----------------------------------------------------------------------------
+# The same change as a SQL file
+# ----------------------------------------------------------------------------
+def _render(factory, prefix: str, programs: list, **kwargs) -> str:
+    """The SQL file of the plan. The connection it is computed on is rolled back."""
+    with connect() as conn:
+        planned = importer.plan(conn, programs, prefix=prefix, operator=factory.email("importer"), **kwargs)
+        sql = importer.render_sql(conn, planned)
+        conn.rollback()
+    return sql
+
+
+def _apply(sql: str) -> None:
+    """What applying the file does: the whole text, on a connection that opens no transaction of its own."""
+    with connect() as conn:
+        conn.autocommit = True
+        try:
+            conn.execute(sql)
+        except psycopg.Error:
+            conn.execute("ROLLBACK")
+            raise
+
+
+def _untagged(prefix: str) -> list[tuple]:
+    """The snapshot without the prefix and without the ids of the programs."""
+    rows = [row[:2] + row[3:] if row[0] == "program" else row for row in snapshot(prefix)]
+    return [tuple(value.replace(prefix, "") if isinstance(value, str) else value for value in row) for row in rows]
+
+
+@requires_db
+async def test_the_sql_file_leaves_what_commit_leaves(factory):
+    prefix = f"{factory.prefix}-sqla"
+    seed_honors(prefix)
+    sql = _render(factory, prefix, built())
+    assert snapshot(prefix) == []  # rendering writes nothing
+    _apply(sql)
+    seed_honors(f"{factory.prefix}-sqlb")
+    committed, _ = load_drafts(factory, "sqlb")
+    assert _untagged(prefix) == _untagged(committed) != []
+    [text] = [r[10] for r in snapshot(prefix) if r[:4] == ("requirement", f"{prefix}-amigo", 2, "I.2")]
+    assert all(character in text for character in "'%\\ñ")
+    assert _run(factory, prefix, built())["unchanged"] == 16
+
+
+@requires_db
+async def test_the_sql_file_rewrites_drafts(factory):
+    prefix, _ = load_drafts(factory, "sqlotra")
+    programs = _reworded({"amigo", "guia-mayor"})
+    ids = {r[1]: r[2] for r in snapshot(prefix) if r[0] == "program"}
+    _apply(_render(factory, prefix, programs))
+    assert {r[1]: r[2] for r in snapshot(prefix) if r[0] == "program"} == ids
+    assert _run(factory, prefix, programs)["unchanged"] == 16
+
+
+@requires_db
+async def test_the_sql_file_can_publish(factory):
+    prefix = f"{factory.prefix}-sqlpub"
+    seed_honors(prefix)
+    _apply(_render(factory, prefix, built(), publish=True))
+    assert list(_statuses(prefix).values()) == ["PUBLISHED"] * 16
+
+
+@requires_db
+async def test_the_sql_file_is_one_transaction(factory):
+    lines = _render(factory, f"{factory.prefix}-sqltx", built()).splitlines()
+    assert (lines[0], lines[-1]) == ("BEGIN;", "COMMIT;")
+    assert (lines.count("BEGIN;"), lines.count("COMMIT;")) == (1, 1)
+    assert not any(line.startswith("\\") for line in lines)
+
+
+_ARCHIVE = "UPDATE programs SET status = 'ARCHIVED' WHERE slug = %(prefix)s || '-amigo'"
+_ARCHIVE_HONOR = "UPDATE honors SET status = 'ARCHIVED' WHERE slug = %(prefix)s || '-nudos'"
+_CREATE = ("INSERT INTO programs (ministry_id, kind, slug, code, name, version) SELECT id, 'CLASS', %(prefix)s || '{}',"
+           " %(prefix)s || '{}', %(prefix)s, {} FROM ministries WHERE slug = 'pathfinders'")
+# what the plan was for -> what changes before the file is applied. Statuses change alone, without updated_at.
+STALE = {
+    "publicado": ("rewrite", "UPDATE programs SET status = 'PUBLISHED' WHERE slug = %(prefix)s || '-amigo'"),
+    "reescrito": ("rewrite", "UPDATE programs SET updated_at = now() WHERE slug = %(prefix)s || '-amigo'"),
+    "versión nueva": ("rewrite", _CREATE.format("-amigo-v2", "-V2", 2)),
+    "creado": ("create", _CREATE.format("-amigo", "-OTRO", 1)),
+    "creado, versión 2": ("create", _CREATE.format("-amigo-v2", "-V2", 2)),
+    "especialidad": ("create", _ARCHIVE_HONOR),
+    "archivado antes de publicar": ("publish", _ARCHIVE),
+    "especialidad antes de publicar": ("publish", _ARCHIVE_HONOR),
+    "destino que el plan no escribe": ("publish the rest", _ARCHIVE),
+}
+
+
+@requires_db
+@pytest.mark.parametrize("change", STALE)
+async def test_a_stale_sql_file_writes_nothing(factory, change):
+    purpose, sql_change = STALE[change]
+    label = f"viejo{list(STALE).index(change)}"
+    prefix = f"{factory.prefix}-{label}"
+    seed_honors(prefix)
+    if purpose != "create":
+        load_drafts(factory, label)
+    if purpose == "publish the rest":
+        _execute("UPDATE programs SET status = 'PUBLISHED' WHERE slug = %s", f"{prefix}-amigo")
+    programs = _reworded({p.spec.slug for p in built()}) if purpose == "rewrite" else built()
+    sql = _render(factory, prefix, programs, publish=purpose.startswith("publish"))
+    with connect() as conn:
+        conn.execute(sql_change, {"prefix": prefix})
+    before = snapshot(prefix), _stamps(prefix)
+    with pytest.raises(psycopg.errors.RaiseException) as error:
+        _apply(sql)
+    assert "No se ha escrito nada" in str(error.value)
+    assert (snapshot(prefix), _stamps(prefix)) == before
+
+
+@requires_db
+async def test_a_code_taken_after_the_plan_undoes_the_whole_file(factory):
+    prefix = f"{factory.prefix}-sqlcod"
+    sql = _render(factory, prefix, built())
+    with connect() as conn:
+        conn.execute(_CREATE.format("-otro", "-GUIA", 1), {"prefix": prefix})
+    before = snapshot(prefix)
+    with pytest.raises(psycopg.errors.UniqueViolation, match="programs_ministry_code_key"):
+        _apply(sql)
+    assert snapshot(prefix) == before
+
+
+@requires_db
+async def test_nobody_can_change_a_program_between_the_guard_and_the_end_of_the_file(factory):
+    prefix, _ = load_drafts(factory, "sqlcandado")
+    begin_and_guard = _render(factory, prefix, built(), publish=True).split("$guarda$;")[0] + "$guarda$;"
+    with connect() as conn, connect() as other:
+        conn.execute(begin_and_guard)
+        other.execute("SET lock_timeout = '200ms'")
+        with pytest.raises(psycopg.errors.LockNotAvailable):
+            other.execute(_ARCHIVE, {"prefix": prefix})
+        other.rollback()
+        conn.rollback()
+
+
+def test_the_file_is_not_written_inside_the_repository(tmp_path):
+    inside = BACKEND_DIR / "migrations" / "x.sql"
+    with pytest.raises(importer.ImportError_, match="repositorio"):
+        importer.write_sql(inside, "")
+    assert not inside.exists()
+    link = tmp_path / "enlace"
+    link.symlink_to(BACKEND_DIR)
+    with pytest.raises(importer.ImportError_, match="repositorio"):
+        importer.write_sql(link / "x.sql", "")
+    assert not (BACKEND_DIR / "x.sql").exists()
+    with pytest.raises(importer.ImportError_, match="no existe la carpeta"):
+        importer.write_sql(tmp_path / "no-existe" / "x.sql", "")
+    importer.write_sql(tmp_path / "x.sql", "-- ñ\n")
+    assert (tmp_path / "x.sql").read_bytes() == "-- ñ\n".encode()
+
+
+# ----------------------------------------------------------------------------
 # What the API does with these programs
 # ----------------------------------------------------------------------------
 @requires_db
@@ -587,3 +741,48 @@ def test_commit_needs_a_database_and_excludes_the_rehearsal(monkeypatch):
         importer.main(["--data-dir", str(FIXTURES), "--commit"])
     with pytest.raises(SystemExit):
         importer.main(["--data-dir", str(FIXTURES), "--commit", "--dry-run"])
+
+
+@requires_db
+def test_sql_out_writes_the_file_and_not_the_database(monkeypatch, capsys, tmp_path):
+    monkeypatch.setenv("DATABASE_URL", TEST_DATABASE_URL)
+    counts = "SELECT (SELECT count(*) FROM programs), (SELECT count(*) FROM audit_log)"
+    before, path = _query(counts), tmp_path / "clases.sql"
+    importer.main(["--data-dir", str(FIXTURES), "--sql-out", str(path)])
+    out = capsys.readouterr().out
+    assert "youth/lider-juvenil: created, 4 secciones, 6 requisitos, FREE 6, HONOR 0, PROGRAM 0" in out
+    assert str(path) in out and " sentencias" in out
+    assert "Lleva los textos del currículo: no lo guardes en un repositorio público." in out
+    assert path.read_text(encoding="utf-8").startswith("BEGIN;\n")
+    assert _query(counts) == before
+    assert not any(line in out for p in built() for r in p.requirements for line in r.text.split("\n"))
+
+
+def test_sql_out_writes_no_file_when_there_is_nothing_to_change(monkeypatch, capsys, tmp_path):
+    class Connection:
+        def rollback(self):
+            pass
+
+    monkeypatch.setenv("DATABASE_URL", "postgresql://nowhere/none")
+    monkeypatch.setattr(importer, "connect", lambda url: contextlib.nullcontext(Connection()))
+    monkeypatch.setattr(importer, "plan", lambda *args, **kwargs: importer.Plan([], _EMPTY_REPORT, []))
+    importer.main(["--data-dir", str(FIXTURES), "--sql-out", str(tmp_path / "x.sql")])
+    assert "no se ha escrito ningún archivo" in capsys.readouterr().out
+    assert not (tmp_path / "x.sql").exists()
+
+
+def test_sql_out_checks_its_arguments_before_connecting(monkeypatch, tmp_path):
+    def connect(url):
+        raise AssertionError("no debía conectar")
+
+    monkeypatch.setattr(importer, "connect", connect)
+    monkeypatch.setenv("DATABASE_URL", "postgresql://nowhere/none")
+    with pytest.raises(SystemExit, match="ERROR: .*repositorio"):
+        importer.main(["--data-dir", str(FIXTURES), "--sql-out", str(BACKEND_DIR / "x.sql")])
+    path = str(tmp_path / "x.sql")
+    for other in ("--commit", "--dry-run"):
+        with pytest.raises(SystemExit):
+            importer.main(["--data-dir", str(FIXTURES), "--sql-out", path, other])
+    monkeypatch.delenv("DATABASE_URL")
+    with pytest.raises(SystemExit, match="Set DATABASE_URL"):
+        importer.main(["--data-dir", str(FIXTURES), "--sql-out", path])

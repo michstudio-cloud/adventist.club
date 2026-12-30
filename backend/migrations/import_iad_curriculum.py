@@ -6,6 +6,8 @@ Mayor, its two follow-ups and Líder Juvenil) as programs of the catalogue (012_
     DATABASE_URL=... python import_iad_curriculum.py --data-dir CARPETA            # simulacro: ROLLBACK
     DATABASE_URL=... python import_iad_curriculum.py --data-dir CARPETA --commit   # escribe (BORRADOR)
     ... --commit --publish                                                         # y publica los borradores
+    DATABASE_URL=... python import_iad_curriculum.py --data-dir CARPETA --sql-out ARCHIVO [--publish]
+    psql -v ON_ERROR_STOP=1 -f ARCHIVO                                             # otra persona lo aplica
 
 The texts are NOT in this repository, which is public: the folder with the JSON files is always given
 by hand and has no default. Nothing is downloaded here.
@@ -30,7 +32,10 @@ Rules:
     and image, and only when what would be written changed or another importer wrote it since (content
     hash in audit_log, action PROGRAM_IMPORT). A PUBLISHED or ARCHIVED program is never touched;
   * --publish publishes every program of the table that is a DRAFT after the load, changed or not, with
-    the checks of the publish route. If one of them fails, nothing is written.
+    the checks of the publish route. If one of them fails, nothing is written;
+  * --sql-out writes the same change as one transaction in a SQL file, and nothing in the database it is
+    computed on. The file refuses to run where the programs or their targets are no longer as they were
+    there. It carries the texts, so it cannot be written inside a copy of this repository.
 """
 # No `from __future__ import annotations` here: with it, @dataclass needs the module in sys.modules, and
 # the tests load this script by path.
@@ -420,7 +425,8 @@ class Plan:
     statements: list[Statement]
     report: dict
     # One per program, in order: ministry_id, ministry, slug, id, status and updated_at (as the database had
-    # them, None if it did not exist), action and targets {"honors": ids, "programs": ids}.
+    # them, None if it did not exist), action, targets {"honors": ids, "programs": ids} and writes (whether it
+    # has statements).
     found: list[dict]
 
 
@@ -510,6 +516,7 @@ def plan(conn, programs: list[Program], *, operator: str | None = None, prefix: 
             result.found.append({
                 "ministry_id": ministry_id, "ministry": spec.ministry, "slug": slug, "id": stored_id,
                 "status": status, "updated_at": updated_at, "action": action,
+                "writes": action in ("created", "updated") or (publish and action != "skipped"),
                 "targets": {"honors": {r["target_honor_id"] for r in rows if r["target_honor_id"]},
                             "programs": {r["target_program_id"] for r in rows if r["target_program_id"]}}})
     return result
@@ -542,10 +549,15 @@ def _honors(cur, ministry_id) -> dict[str, list[tuple[uuid.UUID, str]]]:
     return honors
 
 
+def _versions(slug: str) -> str:
+    """The regular expression of the slugs of the versions after the first: `slug-vN`."""
+    return "^" + re.escape(slug) + "-v[0-9]+$"
+
+
 def _stored(cur, ministry_id, slug: str) -> tuple:
     """(id, status, updated_at) of the latest version of the program: `slug` or `slug-vN`."""
     cur.execute("SELECT id, status, updated_at FROM programs WHERE ministry_id = %s AND (slug = %s OR slug ~ %s)"
-                " ORDER BY version DESC LIMIT 1", (ministry_id, slug, "^" + re.escape(slug) + "-v[0-9]+$"))
+                " ORDER BY version DESC LIMIT 1", (ministry_id, slug, _versions(slug)))
     return cur.fetchone() or (None, None, None)
 
 
@@ -696,6 +708,87 @@ def _publish(program_id, operator: str, ministry: str, slug: str, requirements: 
 
 
 # ----------------------------------------------------------------------------
+# The same change as a SQL file
+# ----------------------------------------------------------------------------
+# Rendered with the params of _guard(). It locks what it checks, so it is still true when the file ends.
+_GUARD = """DO $guarda$
+DECLARE
+  esperado record;
+  hallado record;
+BEGIN
+  FOR esperado IN
+    SELECT * FROM unnest(%s::uuid[], %s::text[], %s::text[], %s::uuid[], %s::text[], %s::timestamptz[])
+      AS e(ministry_id, slug, versiones, id, status, updated_at)
+  LOOP
+    SELECT p.id, p.status, p.updated_at INTO hallado FROM programs p
+      WHERE p.ministry_id = esperado.ministry_id AND (p.slug = esperado.slug OR p.slug ~ esperado.versiones)
+      ORDER BY p.version DESC LIMIT 1 FOR UPDATE;
+    IF (hallado.id, hallado.status, hallado.updated_at)
+       IS DISTINCT FROM (esperado.id, esperado.status, esperado.updated_at) THEN
+      RAISE EXCEPTION 'El programa %% cambió después de calcular este archivo. No se ha escrito nada: hay que'
+        ' volver a generarlo.', esperado.slug;
+    END IF;
+  END LOOP;
+  FOR esperado IN SELECT * FROM unnest(%s::uuid[], %s::text[], %s::text[]) AS e(id, slug, status) LOOP
+    PERFORM 1 FROM programs p WHERE p.id = esperado.id AND p.status = esperado.status FOR SHARE;
+    IF NOT FOUND THEN
+      RAISE EXCEPTION 'El programa %%, al que apunta otro, cambió después de calcular este archivo. No se ha'
+        ' escrito nada: hay que volver a generarlo.', esperado.slug;
+    END IF;
+  END LOOP;
+  FOR esperado IN SELECT * FROM unnest(%s::uuid[]) AS e(id) LOOP
+    PERFORM 1 FROM honors h WHERE h.id = esperado.id AND h.status = 'PUBLISHED' FOR SHARE;
+    IF NOT FOUND THEN
+      RAISE EXCEPTION 'La especialidad %% ya no está publicada. No se ha escrito nada: hay que volver a generar'
+        ' este archivo.', esperado.id;
+    END IF;
+  END LOOP;
+END
+$guarda$"""
+
+
+def _guard(found: list[dict]) -> Statement:
+    """It raises when the database is not as plan() found it: the programs the plan writes, the ones they
+    point at and it does not write, and their honors. The targets of the others are not looked at."""
+    written = [f for f in found if f["writes"]]
+    honors = set().union(*(f["targets"]["honors"] for f in written))
+    programs = set().union(*(f["targets"]["programs"] for f in written))
+    others = [f for f in found if not f["writes"] and f["id"] in programs]
+    return Statement(_GUARD, (
+        [f["ministry_id"] for f in written], [f["slug"] for f in written], [_versions(f["slug"]) for f in written],
+        [f["id"] for f in written], [f["status"] for f in written], [f["updated_at"] for f in written],
+        [f["id"] for f in others], [f["slug"] for f in others], [f["status"] for f in others],
+        sorted(honors)))
+
+
+def render_sql(conn, plan: Plan) -> str:
+    """The plan as one transaction of plain SQL, which refuses to run where the database is not as the plan
+    found it. The connection only says how to quote: nothing is executed."""
+    import psycopg
+
+    cursor = psycopg.ClientCursor(conn)
+    statements = [cursor.mogrify(sql, params) for sql, params in [_guard(plan.found), *plan.statements]]
+    return "\n".join(f"{statement};" for statement in ["BEGIN", *statements, "COMMIT"]) + "\n"
+
+
+def _check_sql_path(path: pathlib.Path) -> None:
+    """The file carries the texts, and this repository is public."""
+    folder = path.resolve().parent
+    if any((parent / "backend" / "migrations" / "012_programs.sql").exists() for parent in (folder, *folder.parents)):
+        raise ImportError_(f"{path} está dentro de una copia de este repositorio, que es público: elige otra carpeta")
+    if not folder.is_dir():
+        raise ImportError_(f"no existe la carpeta {folder}")
+
+
+def write_sql(path: pathlib.Path, sql: str) -> None:
+    _check_sql_path(path)
+    try:
+        path.write_text(sql, encoding="utf-8", newline="\n")
+    except OSError as exc:
+        raise ImportError_(f"no se pudo escribir {path}: {exc.strerror}") from None
+
+
+# ----------------------------------------------------------------------------
 # Command line
 # ----------------------------------------------------------------------------
 def main(argv: list[str] | None = None) -> None:
@@ -705,17 +798,25 @@ def main(argv: list[str] | None = None) -> None:
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--dry-run", action="store_true", help="por defecto: todo en una transacción y ROLLBACK")
     mode.add_argument("--commit", action="store_true", help="escribe en DATABASE_URL")
+    mode.add_argument("--sql-out", type=pathlib.Path, metavar="ARCHIVO",
+                      help="no escribe en DATABASE_URL: deja el mismo cambio en un archivo SQL")
     parser.add_argument("--publish", action="store_true",
                         help="publica los borradores de la tabla, con las comprobaciones de la ruta")
     parser.add_argument("--operator", default=os.environ.get("USER"), help="quién importa (audit_log)")
     args = parser.parse_args(argv)
     url = os.environ.get("DATABASE_URL")
-    if args.commit and not url:
+    if (args.commit or args.sql_out) and not url:
         sys.exit("Set DATABASE_URL")
     try:
+        if args.sql_out:
+            args.sql_out = args.sql_out.expanduser()
+            _check_sql_path(args.sql_out)
         programs = build(load(args.data_dir.expanduser()))
     except ImportError_ as exc:
         sys.exit(f"ERROR: {exc}")
+    if args.sql_out:
+        _main_sql_out(url, programs, args)
+        return
     if url:
         with connect(url) as conn:
             try:
@@ -742,6 +843,24 @@ def main(argv: list[str] | None = None) -> None:
         print("SIMULACRO: nada se ha escrito (ROLLBACK). Repite con --commit.")
     elif not args.publish:
         print("Entran como BORRADOR: publicarlas lo decide el propietario.")
+
+
+def _main_sql_out(url: str, programs: list[Program], args: argparse.Namespace) -> None:
+    try:
+        with connect(url) as conn:
+            planned = plan(conn, programs, operator=args.operator, publish=args.publish)
+            sql = render_sql(conn, planned) if planned.statements else None
+            conn.rollback()
+        if sql:
+            write_sql(args.sql_out, sql)
+    except ImportError_ as exc:
+        sys.exit(f"ERROR: {exc}")
+    _print_report(planned.report)
+    if not sql:
+        print("No hay nada que cambiar: no se ha escrito ningún archivo.")
+        return
+    print(f"{args.sql_out}: {len(planned.statements)} sentencias. En la base conectada no se ha escrito nada.")
+    print("Lleva los textos del currículo: no lo guardes en un repositorio público.")
 
 
 def _print_report(report: dict) -> None:
