@@ -222,6 +222,10 @@ def test_no_false_positives_inside_other_proper_names_or_prose():
     # the MIDDLE of a title («Manual de la Física de la Iglesia») is part of it.
     assert find_mentions("Completar la Especialidad JA de Nudos y la especialidad del Club de"
                          " Física.", index, None).honors == ["nudos", "fisica"]
+    # ...and a word that IS introduced as an honor stays one, whatever capitalised name follows.
+    assert find_mentions("Completar la especialidad del Club de Nudos de la Asociación y la"
+                         " Especialidad JA de Física de la División.", index, None).honors == [
+        "nudos", "fisica"]
 
 
 def test_two_categories_or_three_are_found(honors, categories):
@@ -240,6 +244,9 @@ def test_a_category_named_after_a_capitalised_word_is_still_found(honors, catego
     found = _mentions("Completar una especialidad de la Categoría de Naturaleza o del Área de"
                       " Recreación.", honors, categories)
     assert found.categories == ["nature", "recreation"] and found.choose == "one"
+    found = _mentions("Completar una especialidad de la Categoría de Naturaleza de la Asociación"
+                      " General.", honors, categories)
+    assert found.categories == ["nature"]
 
 
 def test_a_category_is_only_read_where_an_honor_of_it_is_asked_for(honors, categories):

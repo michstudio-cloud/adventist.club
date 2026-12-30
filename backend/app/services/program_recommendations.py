@@ -177,9 +177,9 @@ def _in_a_title(tokens: list[Token], i: int) -> bool:
 
     It needs a capitalised word on BOTH sides, each reached over nothing but particles. The
     one before must sit inside its line (a capitalised verb that opens an item, «a. Obtener la
-    de Nudos», is no title) and must not be «Especialidad» itself («Especialidad de Nudos»).
-    A capitalised word on one side only («la Categoría de Naturaleza», «del Club de Nudos»)
-    leaves the name alone."""
+    de Nudos», is no title), and neither it nor the few words before it may be «especialidad»
+    («Especialidad de Nudos», «la especialidad del Club de Nudos de la Asociación»). A
+    capitalised word on one side only («la Categoría de Naturaleza») leaves the name alone."""
     j = i
     while j > 0 and tokens[j].follows_space and tokens[j - 1].norm in TITLE_PARTICLES \
             and not tokens[j - 1].capitalized and i - j < MAX_TITLE_PARTICLES:
@@ -187,8 +187,10 @@ def _in_a_title(tokens: list[Token], i: int) -> bool:
     if j == i or j == 0 or not tokens[j].follows_space:
         return False
     head = tokens[j - 1]
-    if not (head.capitalized and head.follows_space and not head.opens_sentence) \
-            or head.norm.startswith(HONOR_WORDS):
+    if not (head.capitalized and head.follows_space and not head.opens_sentence):
+        return False
+    # «la especialidad del Club de Nudos de la Asociación»: introduced as an honor, it is one.
+    if any(t.norm.startswith(HONOR_WORDS) for t in tokens[max(0, j - 1 - MAX_TITLE_PARTICLES):j]):
         return False
     k = i
     while k + 1 < len(tokens) and tokens[k + 1].follows_space \
