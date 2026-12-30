@@ -608,7 +608,10 @@ def _content(program: Program, slug: str, honors: dict, program_ids: dict, prefi
 
 def _check_publishable(slug: str, rows: list[dict], published: set) -> None:
     """The checks of app/services/programs.py::publish, on what the program will have after the load. Its
-    target honors need none here: _find_honor links only PUBLISHED ones."""
+    target honors need none here: _find_honor links only PUBLISHED ones.
+    The route judges the stored rows and this the content that this run composes. They are the same because
+    nothing but an importer writes the content of a program, and the PROGRAM_IMPORT of any other importer
+    forces a rewrite here."""
     if not rows:
         raise ImportError_(f"{slug}: no se puede publicar: no tiene requisitos")
     for row in rows:

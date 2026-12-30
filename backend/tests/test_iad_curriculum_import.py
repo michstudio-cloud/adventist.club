@@ -427,8 +427,9 @@ async def test_publish_stops_at_a_program_without_requirements(factory):
 # ----------------------------------------------------------------------------
 @requires_db
 async def test_the_route_applies_the_same_checks(client, factory):
-    seed_honors(f"{factory.prefix}-ruta")
+    honor = seed_honors(f"{factory.prefix}-ruta")
     prefix, _ = load_drafts(factory, "ruta")
+    assert _requirement(prefix, "guia-mayor", "I.3")[2] == honor  # the route has a target honor to check
     master = await factory.user("ruta-master", "MASTER_GC")
 
     async def publish(slug: str):
