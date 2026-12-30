@@ -852,7 +852,8 @@ El importador compone como programas del catálogo, en español, las clases de l
   su sitio (mismo id, código e imagen) si está en `DRAFT` y algo cambió; si no existe, se crea. Al reescribirla se van
   sus textos en otros idiomas: queda solo `es`, y quien pida otro idioma recibe el español.
 - **Nunca toca** un programa `PUBLISHED` o `ARCHIVED`, las clases de Aventureros, las certificaciones `emc-*` ni los
-  borradores `ejemplo-*`. Por lo mismo, no sirve para corregir una clase que ya se publicó.
+  borradores `ejemplo-*`. Una clase publicada no se corrige en su fila: si hay por encima una versión nueva en `DRAFT`,
+  lo que se reescribe es ese borrador; si no la hay, se deja como está y el informe lo dice (`skipped`).
 - **Los textos no están aquí**, porque este repositorio es público: los archivos de la fuente viven en el de la app web,
   que es privado, y la carpeta se pasa siempre a mano. Si falta un archivo, sobra uno o aparece un nivel que la tabla no
   conoce, se detiene. Sus errores nombran archivo y posición, nunca el texto.
@@ -864,7 +865,7 @@ python migrations/import_iad_curriculum.py --data-dir CARPETA                   
 DATABASE_URL=... python migrations/import_iad_curriculum.py --data-dir CARPETA   # simulacro: ROLLBACK
 #   --commit                        escribe los borradores
 #   --commit --publish              y publica todos los borradores de la tabla
-#   --sql-out ARCHIVO [--publish]   no escribe en la base: deja el mismo cambio en un archivo SQL
+#   --sql-out ARCHIVO [--publish]   no escribe en la base: deja el mismo cambio en un archivo SQL (con --publish, publica)
 #   --check                         solo lee: compara lo guardado con la fuente
 psql -v ON_ERROR_STOP=1 -f ARCHIVO                                               # aplicar el archivo
 ```
@@ -872,18 +873,30 @@ psql -v ON_ERROR_STOP=1 -f ARCHIVO                                              
 - `--publish` hace las comprobaciones de `POST /programs/{id}/publish`; si una falla, no se escribe nada.
 - `--sql-out` se calcula sobre una copia de producción: así quien prepara la carga no necesita la credencial. **El archivo
   se aplica en una sola ejecución y en una sola sesión**: una consola que confirma cada sentencia por separado anula el
-  `BEGIN` y la guarda. La guarda lo detiene sin escribir nada si los programas, los que piden o sus especialidades ya no
-  están como al calcularlo: entonces se vuelve a generar. Lleva los textos del currículo: no se guarda en ningún
-  repositorio público (dentro de una copia de este, el importador se niega a escribirlo).
+  `BEGIN` y la guarda. **Si publica o no se decide al generarlo** (con o sin `--publish`), no al aplicarlo. Lleva los
+  textos del currículo: no se guarda en ningún repositorio público (dentro de una copia de este, el importador se niega a
+  escribirlo).
+- **La guarda** detiene el archivo sin escribir nada, y entonces se vuelve a generar. No mira todo el catálogo: mira los
+  programas que el archivo escribe (que su última versión sea la misma, con el mismo estado y `updated_at`) y los
+  programas y especialidades a los que esos apuntan (que sigan en el mismo estado), y bloquea esas filas hasta el final.
+  `--commit` pasa la misma guarda antes de escribir.
 - `--check` sale con 1 si algo difiere, y lo nombra por `slug`, rótulo y huella. **Mira la versión más alta de cada
   programa, sea cual sea su estado**: con un borrador nuevo por encima de una versión publicada, compara el borrador, no
-  lo que ven los clubes. No compara el tipo ni el destino de los requisitos (dependen del catálogo de especialidades),
-  salvo en «Base», ni el nombre del programa.
+  lo que ven los clubes. Si no hay diferencias, dice cuántos programas hay en cada estado y, de los que tienen varias
+  versiones, cuál comparó.
+  - Compara, del programa: tipo, nivel que inviste, orden, autoridad, fuente, enlace, licencia, nombre y descripción,
+    también en su traducción `es`. De las secciones: cuáles son, su orden y su nombre. De cada requisito: rótulo,
+    posición, sección, texto `es` con su fuente, enlace y licencia, que no tenga instrucciones, si pide evidencia según su
+    tipo, y que el tipo sea `FREE`, `HONOR` o `PROGRAM`. Los que piden un programa («Base» y el de Guía Mayor Avanzado)
+    tienen que apuntar a él, en cualquiera de sus versiones, y ningún otro puede pedir uno. Tampoco puede haber textos en
+    otro idioma.
+  - No compara si un requisito está enlazado a una especialidad ni a cuál (depende del catálogo de especialidades), ni
+    `code` ni `image_url`.
 
 **Cómo se guarda un requisito**
 
 - Uno de la fuente es una fila. Rótulo: el numeral de la sección y su número («II.3»); sin numeral, el orden de la sección
-  («3.2»); en los seminarios, con «S» delante.
+  («3.2»); en los seminarios, siempre «S» y el orden de la sección en la fuente, tenga el numeral que tenga («S1.1»).
 - Sus incisos van debajo de su texto, uno por renglón: «a. …» los de primer nivel y con sangría los de dentro. No se
   cambia ninguna palabra de la fuente. «Elige dos» se queda en el texto: el API no lo comprueba.
 - **«Base»** es el único requisito nuestro (fuente `adventist.club`): el primero de cada avanzada, que pide su clase
@@ -903,10 +916,29 @@ el freno y desharía la carga: se vuelve a generar, nunca se aplica.**
 - El ensayo completo (archivo SQL, `--check`, segunda corrida sin cambios, freno y publicación) se hizo con la fuente real
   sobre una base local montada con los importadores de este repositorio, **no sobre una copia de producción**. Hay que
   repetirlo en una copia antes de cargar.
-- `--check` en verde no dice nada de los tipos ni de los enlaces: esos se leen en el informe del simulacro.
+- `--check` en verde no dice nada de los enlaces a especialidades: ni si los hay ni a cuál. Sí comprueba que el tipo sea
+  uno de los tres y que los requisitos que piden un programa apunten al suyo.
+- El informe del simulacro tampoco enseña esos enlaces uno a uno: da cuántos requisitos hay de cada tipo y la lista de
+  especialidades que **no** se enlazaron. Y describe lo que se escribiría ahora, no lo que está guardado.
 
-**Para cargarlas en producción:** simulacro y `--sql-out` sobre una copia reciente, ensayar ahí el archivo y `--check`,
-aplicarlo en producción sin `--publish`, y verlas en administración antes de publicar.
+**Para cargarlas en producción**, en este orden:
+
+1. Antes de nada, una rama (o snapshot) de Neon de producción, de antes de la carga: es la única vuelta atrás. Cuando los
+   programas son `IAD`, el freno impide que el importador de la otra división reponga los borradores viejos.
+2. Producción tiene que tener el ministerio `youth`: sin él se rechaza la carga entera, y ninguna migración lo crea.
+3. Generar el archivo sobre una copia de producción (una rama de Neon) con `--sql-out ARCHIVO`, **sin `--publish`**. El
+   informe tiene que decir `created 3, updated 13, unchanged 0` y `skipped 0`. **Con cualquier `skipped`, parar**: alguien
+   publicó o archivó una clase a mano, y una avanzada de la Interamericana acabaría pidiendo la básica de otra división.
+4. Ensayar el archivo en esa copia **por el mismo canal** con el que se aplicará en producción, y después `--check` ahí.
+5. Aplicarlo en producción en una sola ejecución y una sola sesión. Sacar una copia **nueva** de producción y correr en
+   ella `--check` («Sin diferencias», 16 `DRAFT`) y un simulacro (`unchanged 16`).
+6. Publicar, cuando lo diga el propietario y después de verlas en administración: en una copia **nueva**, sacada después
+   de la carga, primero un `--check` limpio (`unchanged` compara con la huella de la última importación, no con las filas:
+   un borrador editado a mano se publicaría como quedó editado) y luego generar el archivo con `--publish`. El informe
+   tiene que decir `updated 0, unchanged 16` y `published 16`. Uno calculado en la copia del ensayo no sirve: la guarda lo
+   rechaza, porque `updated_at` es otro.
+7. La guarda no ve una especialidad renombrada o duplicada entre la copia y producción (solo mira que la enlazada siga
+   publicada): lo enseña el simulacro del paso 5, donde ese programa sale `updated` en vez de `unchanged`.
 
 **Pendiente del propietario**
 

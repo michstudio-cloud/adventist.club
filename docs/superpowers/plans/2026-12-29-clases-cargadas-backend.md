@@ -683,7 +683,7 @@ Expected: 13 `updated`, 3 `created`, and:
 | `guia-mayor-instructor` | 3 | 7 | 7 / 0 / 0 |
 | `lider-juvenil` | 8 | 37 | 37 / 0 / 0 |
 
-The three HONOR are Natación I, Natación II and Orientación, and 8 requirements are listed as not linked. Copy the real numbers and that list (labels, honor names, reasons) into the task report. A different number is a finding, not something to adjust.
+Three requirements are linked to a specialty and eight are listed as not linked. Copy the real numbers and that list (labels, honor names, reasons) into the task report. A different number is a finding, not something to adjust.
 
 - [ ] **Step 4: Apply it through the SQL file and check it**
 
