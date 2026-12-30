@@ -1,0 +1,71 @@
+{
+  "source_url": "https://example.org/clases/viajero",
+  "fetched_on": "2026-01-01",
+  "ministry": "pathfinders",
+  "slug": "viajero",
+  "name": "Viajero",
+  "page_title": "Viajero (página inventada)",
+  "authority": "División inventada",
+  "prerequisites": {
+    "min_age": null,
+    "grade": null,
+    "text": null
+  },
+  "resources": [],
+  "site_notice": null,
+  "flags": [
+    "Datos de prueba: textos inventados"
+  ],
+  "levels": [
+    {
+      "level": "BASIC",
+      "title": "Nivel básico inventado",
+      "intro": null,
+      "sections": [
+        {
+          "position": 1,
+          "numeral": "I",
+          "name": "La maleta parlante",
+          "requirements": [
+            {
+              "position": 1,
+              "text": "Preguntar su nombre a la maleta parlante.",
+              "nature": "OTHER",
+              "app_kind": "FREE",
+              "choose": null,
+              "honors": [],
+              "quantity": null,
+              "options": [],
+              "notes": null
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "level": "ADVANCED",
+      "title": "Nivel avanzado inventado",
+      "intro": "Este nivel inventado trata solo de la maleta de cristal.",
+      "sections": [
+        {
+          "position": 1,
+          "numeral": null,
+          "name": "Plan de la maleta de cristal",
+          "requirements": [
+            {
+              "position": 1,
+              "text": "Medalla inventada de la maleta de cristal",
+              "nature": "PROGRAM",
+              "app_kind": "PROGRAM",
+              "choose": null,
+              "honors": [],
+              "quantity": null,
+              "options": [],
+              "notes": null
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

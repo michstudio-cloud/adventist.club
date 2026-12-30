@@ -285,6 +285,34 @@ async def test_the_importer_never_touches_a_published_program(factory):
 
 
 @requires_db
+async def test_the_importer_never_rewrites_a_draft_of_the_inter_american_division(factory):
+    data = await _prefixed(factory, "iad")
+    slugs = [p["slug"] for p in data["programs"]]
+    slug = f"{factory.prefix}-iad-amigo"
+    operator = factory.email("iad-importer")
+    sql = importer.build_sql(data, operator)
+    importer.execute(sql, TEST_DATABASE_URL)
+    async with SessionLocal() as db:
+        await db.execute(text("UPDATE programs SET authority = 'IAD' WHERE slug = :s"), {"s": slug})
+        await db.commit()
+    program_query = "SELECT id, authority, status, updated_at FROM programs WHERE slug = :s"
+    audit_query = ("SELECT id FROM audit_log WHERE user_email = :e AND action = 'PROGRAM_IMPORT'"
+                   " AND entity_id = :p")
+    program = await fetch_one(program_query, s=slug)
+    audit = await fetch_all(audit_query, e=operator, p=str(program["id"]))
+    before = await _snapshot([slug])
+
+    notices, _ = importer.execute(sql, TEST_DATABASE_URL)
+
+    assert any(n.startswith(f"{slug}: es de la División Interamericana (IAD) y no se toca") for n in notices)
+    assert await _snapshot([slug]) == before
+    assert await fetch_one(program_query, s=slug) == program and program["authority"] == "IAD"
+    assert await fetch_all(audit_query, e=operator, p=str(program["id"])) == audit and len(audit) == 1
+    others = [n for n in notices if not n.startswith(f"{slug}: ")]
+    assert sorted(n.split(": ")[1] for n in others) == ["updated_draft"] * (len(slugs) - 1)
+
+
+@requires_db
 async def test_a_missing_target_fails_loudly_and_writes_nothing(factory):
     data = await _prefixed(factory, "roto")
     for requirement in (r for s in data["programs"][0]["sections"] for r in s["requirements"]):

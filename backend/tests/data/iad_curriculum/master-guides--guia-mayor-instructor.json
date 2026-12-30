@@ -1,0 +1,57 @@
+{
+  "source_url": "https://example.org/clases/guia-mayor-instructor",
+  "fetched_on": "2026-01-01",
+  "ministry": "master-guides",
+  "slug": "guia-mayor-instructor",
+  "name": "Guía Mayor Instructor",
+  "page_title": "Guía Mayor Instructor (página inventada)",
+  "authority": "División inventada",
+  "prerequisites": {
+    "min_age": null,
+    "grade": null,
+    "text": null
+  },
+  "resources": [],
+  "site_notice": null,
+  "flags": [
+    "Datos de prueba: textos inventados"
+  ],
+  "levels": [
+    {
+      "level": "BASIC",
+      "title": "Nivel básico inventado",
+      "intro": "Primera línea de una introducción inventada.\nSegunda línea de la misma introducción.",
+      "sections": [
+        {
+          "position": 1,
+          "numeral": null,
+          "name": "Antes de enseñar",
+          "requirements": [
+            {
+              "position": 1,
+              "text": "Explicar a un espejo cómo se dobla un sombrero.",
+              "nature": "OTHER",
+              "app_kind": "FREE",
+              "choose": null,
+              "honors": [],
+              "quantity": null,
+              "options": [],
+              "notes": null
+            },
+            {
+              "position": 2,
+              "text": "Llevar dos inviernos inventados en el taller.",
+              "nature": "PROGRAM",
+              "app_kind": "PROGRAM",
+              "choose": null,
+              "honors": [],
+              "quantity": null,
+              "options": [],
+              "notes": null
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,27 @@
+{
+  "source_url": "https://example.org/clases/abejas-industriosas",
+  "fetched_on": "2026-01-01",
+  "ministry": "adventurers",
+  "slug": "abejas-industriosas",
+  "name": "Abejas Industriosas",
+  "page_title": "Abejas Industriosas (página inventada)",
+  "authority": "División inventada",
+  "prerequisites": {
+    "min_age": null,
+    "grade": null,
+    "text": null
+  },
+  "resources": [],
+  "site_notice": null,
+  "flags": [
+    "Datos de prueba: textos inventados"
+  ],
+  "levels": [
+    {
+      "level": "BASIC",
+      "title": "Nivel básico inventado",
+      "intro": null,
+      "sections": []
+    }
+  ]
+}

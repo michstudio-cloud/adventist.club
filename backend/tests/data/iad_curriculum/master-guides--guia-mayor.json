@@ -1,0 +1,102 @@
+{
+  "source_url": "https://example.org/clases/guia-mayor",
+  "fetched_on": "2026-01-01",
+  "ministry": "master-guides",
+  "slug": "guia-mayor",
+  "name": "Guía Mayor",
+  "page_title": "Guía Mayor (página inventada)",
+  "authority": "División inventada",
+  "prerequisites": {
+    "min_age": null,
+    "grade": null,
+    "text": null
+  },
+  "resources": [],
+  "site_notice": null,
+  "flags": [
+    "Datos de prueba: textos inventados"
+  ],
+  "levels": [
+    {
+      "level": "BASIC",
+      "title": "Nivel básico inventado",
+      "intro": null,
+      "sections": [
+        {
+          "position": 1,
+          "numeral": "I",
+          "name": "Taller de sombreros",
+          "requirements": [
+            {
+              "position": 1,
+              "text": "Preparar un sombrero para cada estación del reloj.",
+              "nature": "OTHER",
+              "app_kind": "FREE",
+              "choose": null,
+              "honors": [],
+              "quantity": null,
+              "options": [
+                {
+                  "position": 1,
+                  "text": "Sombreros de la mañana:",
+                  "options": [
+                    {
+                      "position": 1,
+                      "text": "Con ala ancha:",
+                      "options": [
+                        {
+                          "position": 1,
+                          "text": "De paja azul."
+                        },
+                        {
+                          "position": 2,
+                          "text": "De papel de seda."
+                        }
+                      ]
+                    },
+                    {
+                      "position": 2,
+                      "text": "Sin ala."
+                    }
+                  ]
+                },
+                {
+                  "position": 2,
+                  "text": "Sombreros de la noche."
+                }
+              ],
+              "notes": null
+            },
+            {
+              "position": 2,
+              "text": "Combinar nudos y faros en un mismo sombrero.",
+              "nature": "HONOR",
+              "app_kind": "HONOR",
+              "choose": null,
+              "honors": [
+                "Nudos de fantasía",
+                "Faros antiguos"
+              ],
+              "quantity": null,
+              "options": [],
+              "notes": null
+            },
+            {
+              "position": 3,
+              "text": "Adornar un sombrero con nudos que no existen.",
+              "nature": "HONOR",
+              "app_kind": "HONOR",
+              "choose": null,
+              "honors": [
+                "Nudos de fantasía"
+              ],
+              "quantity": null,
+              "options": [],
+              "notes": null
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}
