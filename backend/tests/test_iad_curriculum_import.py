@@ -6,6 +6,7 @@ The source is the invented one of tests/data/iad_curriculum. Each test loads it 
 """
 
 import contextlib
+import hashlib
 import uuid
 from dataclasses import replace
 
@@ -674,6 +675,193 @@ async def test_a_class_can_be_finished_by_signing(client, factory, monkeypatch):
                                      headers=director["headers"])
         assert reviewed.status_code == 200, reviewed.text
     assert (await _detail(client, member, enrollment["id"]))["status"] == "READY"
+
+
+# ----------------------------------------------------------------------------
+# What is stored, against the source
+# ----------------------------------------------------------------------------
+def _check(prefix: str) -> list[str]:
+    """What --check would say. No line may carry a line of a requirement or a description."""
+    with connect() as conn:
+        differences = importer.check(conn, built(), prefix=prefix)
+    texts = [line for p in built() for r in p.requirements for line in r.text.split("\n")]
+    texts += [p.description for p in built() if p.description]
+    assert not any(text in line for text in texts for line in differences)
+    return differences
+
+
+def _digest(text: str) -> str:
+    return hashlib.sha256(text.encode()).hexdigest()[:12]
+
+
+@requires_db
+async def test_check_passes_after_a_load_and_after_publishing(factory):
+    seed_honors(f"{factory.prefix}-igual")
+    prefix, _ = load_drafts(factory, "igual")
+    before, stamps = snapshot(prefix), _stamps(prefix)
+    assert _check(prefix) == []
+    assert (snapshot(prefix), _stamps(prefix)) == (before, stamps)  # it only reads
+    load_drafts(factory, "igual", publish=True)
+    assert _check(prefix) == []
+
+
+_OF = "(SELECT id FROM programs WHERE slug = %(prefix)s || '-{}')"
+_ROW = ("(SELECT r.id FROM program_requirements r JOIN programs p ON p.id = r.program_id"
+        " WHERE p.slug = %(prefix)s || '-{}' AND r.label = '{}')")
+_TEXT = "UPDATE program_requirement_texts SET {} WHERE requirement_id = " + _ROW
+_EXTRA = ("INSERT INTO program_requirements (program_id, section_id, position, label)"
+          " SELECT program_id, section_id, 99, '{}' FROM program_requirements WHERE id = " + _ROW)
+_SECTION = "(SELECT id FROM program_sections WHERE program_id = " + _OF + " AND position = 1)"
+
+# one statement after a load -> what the only line says
+CHANGES = {
+    "texto": (_TEXT.format("description = description || 's'", "amigo", "I.1"), "amigo I.1: el texto"),
+    "sin texto": ("DELETE FROM program_requirement_texts WHERE requirement_id = " + _ROW.format("amigo", "I.1"),
+                  "amigo I.1: el texto"),
+    "instrucciones": (_TEXT.format("instructions = 'Algo más'", "amigo", "I.1"), "amigo I.1: tiene instrucciones"),
+    "requisito borrado": ("DELETE FROM program_requirements WHERE id = " + _ROW.format("amigo", "II.2"),
+                          "amigo II.2: falta"),
+    "requisito de más": (_EXTRA.format("IX.9", "amigo", "I.1"), "amigo IX.9: no está en la fuente"),
+    "rótulo repetido": (_EXTRA.format("I.1", "amigo", "I.1"), "amigo I.1: no está en la fuente"),
+    "posición": ("UPDATE program_requirements SET position = 99 WHERE id = " + _ROW.format("amigo", "I.1"),
+                 "amigo I.1: está en la posición 99"),
+    "de sección": ("UPDATE program_requirements SET section_id = (SELECT id FROM program_sections WHERE program_id = "
+                   + _OF.format("amigo") + " AND position = 2) WHERE id = " + _ROW.format("amigo", "I.1"),
+                   "amigo I.1: está en otra sección"),
+    "sección renombrada": ("UPDATE program_sections SET name = 'Otro' WHERE id = " + _SECTION.format("amigo"),
+                           "amigo, sección {section}: el nombre"),
+    "traducción de la sección": ("UPDATE program_section_translations SET name = 'Otro' WHERE section_id = "
+                                 + _SECTION.format("amigo"), "amigo, sección {section}: el nombre en es"),
+    "sección de más": ("INSERT INTO program_sections (program_id, position, slug, name) SELECT id, 99, 'sobra', 'Sobra'"
+                       " FROM programs WHERE slug = %(prefix)s || '-amigo'",
+                       "amigo, sección sobra: no está en la fuente"),
+    "autoridad": ("UPDATE programs SET authority = 'NAD' WHERE slug = %(prefix)s || '-amigo'", "amigo: la autoridad"),
+    "descripción vaciada": ("UPDATE programs SET description = NULL"
+                            " WHERE slug = %(prefix)s || '-viajero-al-aire-libre'",
+                            "viajero-al-aire-libre: la descripción"),
+    "traducción de la descripción": ("UPDATE program_translations SET description = 'Otra' WHERE program_id = "
+                                     + _OF.format("amigo"), "amigo: la descripción en es"),
+    "inglés en un requisito": ("INSERT INTO program_requirement_texts (requirement_id, locale, description)"
+                               " SELECT id, 'en', 'Other' FROM program_requirements WHERE id = "
+                               + _ROW.format("amigo", "I.1"), "amigo I.1: hay un texto en «en»"),
+    "inglés en una sección": ("INSERT INTO program_section_translations (section_id, locale, name)"
+                              " SELECT id, 'en', 'Other' FROM program_sections WHERE id = " + _SECTION.format("amigo"),
+                              "amigo, sección {section}: hay un texto en «en»"),
+    "inglés en el programa": ("INSERT INTO program_translations (program_id, locale, name) SELECT id, 'en', 'Other'"
+                              " FROM programs WHERE slug = %(prefix)s || '-amigo'", "amigo: hay un texto en «en»"),
+}
+
+
+@requires_db
+@pytest.mark.parametrize("change", CHANGES)
+async def test_check_sees_every_difference(factory, change):
+    sql, expected = CHANGES[change]
+    label = f"dif{list(CHANGES).index(change)}"
+    prefix, _ = load_drafts(factory, label)
+    with connect() as conn:
+        assert conn.execute(sql, {"prefix": prefix}).rowcount == 1
+    [line] = _check(prefix)
+    section = program(built(), "amigo").sections[0].slug
+    assert f"{prefix}-{expected.format(section=section)}" in line
+
+
+@requires_db
+async def test_check_gives_the_start_of_both_hashes(factory):
+    prefix, _ = load_drafts(factory, "huella")
+    _execute("UPDATE program_requirement_texts SET description = 'Cambiado' WHERE requirement_id = ("
+             "SELECT r.id FROM program_requirements r JOIN programs p ON p.id = r.program_id"
+             " WHERE p.slug = %s AND r.label = 'I.1')", f"{prefix}-amigo")
+    text = next(r.text for r in program(built(), "amigo").requirements if r.label == "I.1")
+    assert _check(prefix) == [
+        f"{prefix}-amigo I.1: el texto no coincide (guardado {_digest('Cambiado')}, fuente {_digest(text)})"]
+
+
+_BASE = _ROW.format("amigo-de-la-naturaleza", "Base")
+_BASE_CHANGES = {
+    "texto": (_TEXT.format("description = description || ' Ya.'", "amigo-de-la-naturaleza", "Base"),
+              "amigo-de-la-naturaleza Base: el texto"),
+    "destino": ("UPDATE program_requirements SET target_program_id = " + _OF.format("companero")
+                + " WHERE id = " + _BASE,
+                "amigo-de-la-naturaleza Base: no pide la clase básica"),
+    "tipo": ("UPDATE program_requirements SET kind = 'FREE', target_program_id = NULL WHERE id = " + _BASE,
+             "amigo-de-la-naturaleza Base: no pide la clase básica"),
+    "fuente": (_TEXT.format("source = 'mundoja.org'", "amigo-de-la-naturaleza", "Base"),
+               "amigo-de-la-naturaleza Base: la fuente del texto"),
+    "posición": ("UPDATE program_requirements SET position = 99 WHERE id = " + _BASE,
+                 "amigo-de-la-naturaleza Base: está en la posición 99"),
+    "borrada": ("DELETE FROM program_requirements WHERE id = " + _BASE, "amigo-de-la-naturaleza Base: falta"),
+    "en una clase básica": (
+        "WITH nueva AS (INSERT INTO program_requirements (program_id, section_id, position, label, kind,"
+        " target_program_id) SELECT r.program_id, r.section_id, 99, 'Base', 'PROGRAM', " + _OF.format("companero")
+        + " FROM program_requirements r WHERE r.id = " + _ROW.format("amigo", "I.1") + " RETURNING id)"
+        " INSERT INTO program_requirement_texts (requirement_id, locale, description, source)"
+        " SELECT nueva.id, 'es', t.description, t.source FROM nueva, program_requirement_texts t"
+        " WHERE t.requirement_id = " + _BASE, "amigo Base: no está en la fuente"),
+}
+
+
+@requires_db
+@pytest.mark.parametrize("change", _BASE_CHANGES)
+async def test_the_base_row_is_exempt_by_rule(factory, change):
+    sql, expected = _BASE_CHANGES[change]
+    label = f"base{list(_BASE_CHANGES).index(change)}"
+    prefix, _ = load_drafts(factory, label)
+    with connect() as conn:
+        assert conn.execute(sql, {"prefix": prefix}).rowcount == 1
+    [line] = _check(prefix)
+    assert f"{prefix}-{expected}" in line
+
+
+@requires_db
+async def test_check_looks_at_the_highest_version_and_a_base_may_point_at_an_earlier_one(factory):
+    prefix, _ = load_drafts(factory, "nueva", publish=True)
+    _execute("INSERT INTO programs (ministry_id, kind, slug, name, version, previous_version_id, authority,"
+             " description) SELECT ministry_id, kind, slug || '-v2', name, 2, id, authority, description"
+             " FROM programs WHERE slug = %s", f"{prefix}-amigo")
+    differences = _check(prefix)
+    assert differences and all(line.startswith(f"{prefix}-amigo-v2") for line in differences)
+
+
+@requires_db
+async def test_check_reports_a_catalogue_that_was_never_loaded(factory):
+    prefix = f"{factory.prefix}-nada"
+    assert _check(prefix) == [f"{prefix}-{p.spec.slug}: no está en la base" for p in built()]
+
+
+@requires_db
+def test_the_check_command_exits_with_an_error_when_something_differs(monkeypatch, capsys):
+    monkeypatch.setenv("DATABASE_URL", TEST_DATABASE_URL)
+    counts = "SELECT (SELECT count(*) FROM programs), (SELECT count(*) FROM audit_log)"
+    before = _query(counts)
+    with pytest.raises(SystemExit) as error:
+        importer.main(["--data-dir", str(FIXTURES), "--check"])
+    assert error.value.code == 1
+    assert capsys.readouterr().out.splitlines() == [f"{p.spec.slug}: no está en la base" for p in built()]
+    assert _query(counts) == before
+
+
+def test_the_check_command_says_what_it_compared(monkeypatch, capsys):
+    class Connection:
+        def rollback(self):
+            pass
+
+    monkeypatch.setenv("DATABASE_URL", "postgresql://nowhere/none")
+    monkeypatch.setattr(importer, "connect", lambda url: contextlib.nullcontext(Connection()))
+    monkeypatch.setattr(importer, "check", lambda conn, programs: [])
+    importer.main(["--data-dir", str(FIXTURES), "--check"])
+    assert capsys.readouterr().out == "Sin diferencias: 16 programas, 32 requisitos de la fuente y 6 «Base».\n"
+
+
+def test_check_is_a_mode_of_its_own_and_needs_a_database(monkeypatch, capsys, tmp_path):
+    monkeypatch.setattr(importer, "connect", lambda url: pytest.fail("no debía conectar"))
+    monkeypatch.setenv("DATABASE_URL", "postgresql://nowhere/none")
+    for other in (["--commit"], ["--dry-run"], ["--sql-out", str(tmp_path / "x.sql")], ["--publish"]):
+        with pytest.raises(SystemExit) as error:
+            importer.main(["--data-dir", str(FIXTURES), "--check", *other])
+        assert error.value.code == 2, other
+    monkeypatch.delenv("DATABASE_URL")
+    with pytest.raises(SystemExit, match="Set DATABASE_URL"):
+        importer.main(["--data-dir", str(FIXTURES), "--check"])
 
 
 # ----------------------------------------------------------------------------

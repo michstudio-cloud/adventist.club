@@ -8,6 +8,7 @@ Mayor, its two follow-ups and Líder Juvenil) as programs of the catalogue (012_
     ... --commit --publish                                                         # y publica los borradores
     DATABASE_URL=... python import_iad_curriculum.py --data-dir CARPETA --sql-out ARCHIVO [--publish]
     psql -v ON_ERROR_STOP=1 -f ARCHIVO                                             # otra persona lo aplica
+    DATABASE_URL=... python import_iad_curriculum.py --data-dir CARPETA --check    # lo guardado contra la fuente
 
 The texts are NOT in this repository, which is public: the folder with the JSON files is always given
 by hand and has no default. Nothing is downloaded here.
@@ -38,6 +39,8 @@ Rules:
     there. It carries the texts, so it cannot be written inside a copy of this repository. Aplícalo en UNA
     sola ejecución y en una sola sesión (por ejemplo, psql -v ON_ERROR_STOP=1 -f): una consola que confirma
     cada sentencia por separado anula el BEGIN y la guarda.
+  * --check only reads: it compares what the database holds with what the source says, whatever the status
+    of the programs, and lists what differs by slug, label and hash, never by text. Exit code 1 if anything does.
 """
 # No `from __future__ import annotations` here: with it, @dataclass needs the module in sys.modules, and
 # the tests load this script by path.
@@ -798,6 +801,131 @@ def write_sql(path: pathlib.Path, sql: str) -> None:
 
 
 # ----------------------------------------------------------------------------
+# What is stored, against the source: check() only reads
+# ----------------------------------------------------------------------------
+class _StoredRequirement(NamedTuple):
+    position: int
+    label: str
+    section: str  # slug
+    kind: str
+    target_program_id: uuid.UUID | None
+    text: str | None  # in `es`, as the next two
+    source: str | None
+    instructions: str | None
+
+
+def check(conn, programs: list[Program], *, prefix: str = "") -> list[str]:
+    """How the database differs from these programs, one line per difference; empty when it does not.
+    Of each program, the highest version, whatever its status. Kinds and targets are not compared, because
+    they depend on the honor catalogue; those of «Base» are. No line carries a text."""
+    differences = []
+    with conn.cursor() as cur:
+        ministries = _ministries(cur, {p.spec.ministry for p in programs})
+        for program in programs:
+            slug, ministry_id = _tag(prefix, program.spec.slug), ministries[program.spec.ministry]
+            program_id = _stored(cur, ministry_id, slug)[0]
+            if program_id is None:
+                differences.append(f"{slug}: no está en la base")
+                continue
+            base_ids = set()  # any version: a published advanced class keeps pointing at the one it was loaded with
+            if program.spec.base:
+                base = _tag(prefix, program.spec.base)
+                cur.execute("SELECT id FROM programs WHERE ministry_id = %s AND (slug = %s OR slug ~ %s)",
+                            (ministry_id, base, _versions(base)))
+                base_ids = {row[0] for row in cur.fetchall()}
+            cur.execute("SELECT slug FROM programs WHERE id = %s", (program_id,))
+            slug = cur.fetchone()[0]  # the one of the version that is looked at
+            differences += _program_differences(cur, program, program_id, slug)
+            differences += _section_differences(cur, program, program_id, slug)
+            differences += _requirement_differences(cur, program, program_id, slug, base_ids)
+    return differences
+
+
+def _digest(text: str | None) -> str:
+    return "nada" if text is None else hashlib.sha256(text.encode()).hexdigest()[:12]
+
+
+def _compare(what: str, stored: str | None, expected: str | None) -> list[str]:
+    if stored == expected:
+        return []
+    return [f"{what} no coincide (guardado {_digest(stored)}, fuente {_digest(expected)})"]
+
+
+def _program_differences(cur, program: Program, program_id, slug: str) -> list[str]:
+    cur.execute("SELECT p.authority, p.description, t.description FROM programs p LEFT JOIN program_translations t"
+                " ON t.program_id = p.id AND t.locale = %s WHERE p.id = %s", (LOCALE, program_id))
+    authority, description, translated = cur.fetchone()
+    differences = [] if authority == AUTHORITY else [f"{slug}: la autoridad no es {AUTHORITY}"]
+    differences += _compare(f"{slug}: la descripción", description, program.description)
+    differences += _compare(f"{slug}: la descripción en {LOCALE}", translated, program.description)
+    cur.execute("SELECT locale FROM program_translations WHERE program_id = %s AND locale <> %s ORDER BY locale",
+                (program_id, LOCALE))
+    return differences + [f"{slug}: hay un texto en «{locale}»" for locale, in cur.fetchall()]
+
+
+def _section_differences(cur, program: Program, program_id, slug: str) -> list[str]:
+    cur.execute("SELECT s.slug, s.position, s.name, t.name FROM program_sections s"
+                " LEFT JOIN program_section_translations t ON t.section_id = s.id AND t.locale = %s"
+                " WHERE s.program_id = %s ORDER BY s.position", (LOCALE, program_id))
+    stored = {row[0]: row[1:] for row in cur.fetchall()}
+    differences = []
+    for position, section in enumerate(program.sections, start=1):
+        where = f"{slug}, sección {section.slug}"
+        if section.slug not in stored:
+            differences.append(f"{where}: falta")
+            continue
+        stored_position, name, translated = stored.pop(section.slug)
+        if stored_position != position:
+            differences.append(f"{where}: está en la posición {stored_position} y en la fuente en la {position}")
+        differences += _compare(f"{where}: el nombre", name, section.name)
+        differences += _compare(f"{where}: el nombre en {LOCALE}", translated, section.name)
+    differences += [f"{slug}, sección {extra}: no está en la fuente" for extra in stored]
+    cur.execute("SELECT s.slug, t.locale FROM program_sections s JOIN program_section_translations t"
+                " ON t.section_id = s.id WHERE s.program_id = %s AND t.locale <> %s ORDER BY s.position, t.locale",
+                (program_id, LOCALE))
+    return differences + [f"{slug}, sección {section}: hay un texto en «{locale}»"
+                          for section, locale in cur.fetchall()]
+
+
+def _requirement_differences(cur, program: Program, program_id, slug: str, base_ids: set) -> list[str]:
+    cur.execute("SELECT r.position, r.label, s.slug, r.kind, r.target_program_id, t.description, t.source,"
+                " t.instructions FROM program_requirements r JOIN program_sections s ON s.id = r.section_id"
+                " LEFT JOIN program_requirement_texts t ON t.requirement_id = r.id AND t.locale = %s"
+                " WHERE r.program_id = %s ORDER BY r.position", (LOCALE, program_id))
+    pending = [_StoredRequirement(*row) for row in cur.fetchall()]
+    differences = []
+    for section in program.sections:
+        for requirement in section.requirements:
+            where = f"{slug} {requirement.label}"
+            same_label = [row for row in pending if row.label == requirement.label]
+            if not same_label:
+                differences.append(f"{where}: falta")
+                continue
+            row = next((r for r in same_label if r.position == requirement.position), same_label[0])
+            pending.remove(row)
+            found = []
+            if row.position != requirement.position:
+                found.append(f"está en la posición {row.position} y en la fuente en la {requirement.position}")
+            if row.section != section.slug:
+                found.append("está en otra sección")
+            if requirement.source == BASE_SOURCE:  # ours: it is only itself if it asks for the basic class
+                if row.kind != "PROGRAM" or row.target_program_id not in base_ids:
+                    found.append("no pide la clase básica")
+                if row.source != BASE_SOURCE:
+                    found.append(f"la fuente del texto no es {BASE_SOURCE}")
+            found += _compare("el texto", row.text, requirement.text)
+            if row.instructions is not None:
+                found.append("tiene instrucciones, y la fuente no trae")
+            if found:
+                differences.append(f"{where}: {'; '.join(found)}")
+    differences += [f"{slug} {row.label}: no está en la fuente (posición {row.position})" for row in pending]
+    cur.execute("SELECT r.label, t.locale FROM program_requirements r JOIN program_requirement_texts t"
+                " ON t.requirement_id = r.id WHERE r.program_id = %s AND t.locale <> %s ORDER BY r.position, t.locale",
+                (program_id, LOCALE))
+    return differences + [f"{slug} {label}: hay un texto en «{locale}»" for label, locale in cur.fetchall()]
+
+
+# ----------------------------------------------------------------------------
 # Command line
 # ----------------------------------------------------------------------------
 def main(argv: list[str] | None = None) -> None:
@@ -809,12 +937,16 @@ def main(argv: list[str] | None = None) -> None:
     mode.add_argument("--commit", action="store_true", help="escribe en DATABASE_URL")
     mode.add_argument("--sql-out", type=pathlib.Path, metavar="ARCHIVO",
                       help="no escribe en DATABASE_URL: deja el mismo cambio en un archivo SQL")
+    mode.add_argument("--check", action="store_true",
+                      help="solo lee: compara lo guardado en DATABASE_URL con la fuente")
     parser.add_argument("--publish", action="store_true",
                         help="publica los borradores de la tabla, con las comprobaciones de la ruta")
     parser.add_argument("--operator", default=os.environ.get("USER"), help="quién importa (audit_log)")
     args = parser.parse_args(argv)
+    if args.check and args.publish:
+        parser.error("--check solo lee: no se combina con --publish")
     url = os.environ.get("DATABASE_URL")
-    if (args.commit or args.sql_out) and not url:
+    if (args.commit or args.sql_out or args.check) and not url:
         sys.exit("Set DATABASE_URL")
     try:
         if args.sql_out:
@@ -825,6 +957,9 @@ def main(argv: list[str] | None = None) -> None:
         sys.exit(f"ERROR: {exc}")
     if args.sql_out:
         _main_sql_out(url, programs, args)
+        return
+    if args.check:
+        _main_check(url, programs)
         return
     if url:
         with connect(url) as conn:
@@ -873,6 +1008,23 @@ def _main_sql_out(url: str, programs: list[Program], args: argparse.Namespace) -
     print(f"{args.sql_out}: {len(planned.statements)} sentencias. En la base conectada no se ha escrito nada.")
     print(APPLY_ONCE)
     print("Lleva los textos del currículo: no lo guardes en un repositorio público.")
+
+
+def _main_check(url: str, programs: list[Program]) -> None:
+    try:
+        with connect(url) as conn:
+            conn.read_only = True
+            differences = check(conn, programs)
+            conn.rollback()
+    except ImportError_ as exc:
+        sys.exit(f"ERROR: {exc}")
+    if differences:
+        print("\n".join(differences))
+        sys.exit(1)
+    requirements = [r for p in programs for r in p.requirements]
+    base = sum(r.source == BASE_SOURCE for r in requirements)
+    print(f"Sin diferencias: {len(programs)} programas, {len(requirements) - base} requisitos de la fuente y"
+          f" {base} «{BASE_LABEL}».")
 
 
 def _print_report(report: dict) -> None:
