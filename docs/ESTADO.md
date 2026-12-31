@@ -960,6 +960,91 @@ el freno y desharía la carga: se vuelve a generar, nunca se aplica.**
       cambia.
 - [ ] Si las horas de servicio deben contarse solas (`HOURS`) cuando los clubes usen el registro de horas.
 
+## Carpeta de la clase — en la rama, sin desplegar
+
+Spec: `docs/superpowers/specs/2026-12-30-carpeta-de-la-clase-design.md` (D1–D8 y «Contrato entre el API y la web»).
+Plan: `docs/superpowers/plans/2026-12-30-carpeta-de-la-clase-backend.md`. Rama `feat/carpeta-de-la-clase`.
+
+**Qué ve cada rol en la carpeta de una clase**
+
+| Rol | Lee y descarga el PDF | Dictamina | Inviste | Avisos en vivo |
+|---|---|---|---|---|
+| El miembro | La suya | No | No | Su carpeta |
+| Tutor con consentimiento, hijo menor | La de su hijo | No | No | La de su hijo |
+| Consejero | Las de sus unidades | Sí; reabre solo lo que firmó | No | Sus unidades |
+| Instructor del club, verificado | Las del club | Sí | No | El club |
+| Dirección, según su ministerio | Las de su alcance | Sí | Sí | El club |
+| Secretaría, otro miembro | No | No | No | Solo lo suyo |
+| Asociación y jerarquía | Como antes | Como antes | Como antes | Solo lo suyo |
+
+- **Consejero es quien dirige la unidad, sea cual sea su rol** (`club_units.counselor_id`): una secretaria que dirige una
+  unidad lee y dictamina sus carpetas. La regla es `rbac.can_follow_class`; no abre especialidades ni el portafolio
+  entero. La unidad se mira en cada petición. Con un menor hace falta poder tratar con menores (`may_handle_minors`).
+- El detalle gana `can_reopen` en cada requisito y `permissions.can_view_portfolio`. Si el consejero intenta reabrir lo
+  que no firmó él, o lo que se cumplió solo: 403 `reopen_not_allowed`.
+- La matriz de la clase gana `can_open_folder` por miembro.
+- Cuando un miembro envía un requisito, su consejero recibe un aviso en la campana, sin correo, con enlace a esa carpeta.
+- `GET /portfolio/albums?include=classes` añade las clases (`kind`, `program`). Sin el parámetro, la respuesta de antes.
+
+**El PDF:** `GET /portfolio/enrollments/{id}/folder.pdf` (`locale`, `photos=0`). Se dibuja en cada petición y no se guarda.
+
+- 404 `folder_not_available` si la inscripción es de una especialidad.
+- Se arma **una carpeta a la vez** en el servidor. Quien espera su turno más de 20 segundos, o ya tiene una en curso,
+  recibe 503 `folder_busy` con `Retry-After: 30`.
+- 10 descargas por persona y hora (429). Solo cuentan las que llegan a dibujarse.
+- Hasta 200 fotos por carpeta y 6 por requisito, y 45 segundos para todas las fotos juntas. Las que no entran se cuentan
+  sin imagen.
+- Tope de píxeles por formato, mirado antes de abrir la foto: JPEG 12,2 millones, JPEG en CMYK 9, PNG 6 y WebP 4,2. Una
+  foto que lo pasa, está rota o no se puede leer deja su recuadro y el PDF sale igual.
+- Medido en un ordenador de desarrollo, leyendo del disco y no de R2, con 60 fotos en 10 requisitos: 1,7 s con fotos de
+  2000 × 1500 y 3,1 s con fotos de 4000 × 3000; pico de memoria del proceso de unos 175 MB (unos 110 ya estaban ocupados
+  antes de empezar) y PDF de unos 10,5 MB. Se midió antes de añadir los topes de píxeles y no se repitió.
+
+**El canal en vivo** (`services/live.py`, `routers/live.py`)
+
+- `POST /live/ticket`, con sesión, da un pase firmado de 60 segundos y `stream_url`. `GET /live/stream?ticket=…` es la
+  conexión (SSE): sin cookies y abierta a cualquier origen, solo en esa ruta. El pase no sirve como sesión.
+- Los temas los decide el servidor al abrir: `user:<propio>`; `user:<hijo>` con consentimiento aprobado, mientras sea
+  menor; `unit:<id>` de las unidades que dirige; `club:<id>` si es dirección o instructor en regla. Quien no puede tratar
+  con menores se queda solo con los `user:`.
+- Solo viaja «algo cambió»: `{"kind":"enrollment","id":"…"}`. Se anota en la sesión de la base y se publica al confirmar la
+  transacción; si se deshace, no sale nada. Al `unit:` solo van las clases, no las especialidades.
+- Latido cada 20 segundos y cierre a los 10 minutos (`event: bye`). Un cambio de cargo o de unidad con la conexión abierta
+  se nota al reconectar; los datos siguen pidiéndose por la vía normal, donde se aplican los permisos.
+- 401 `invalid_ticket` con un pase inválido o caducado; 429 `too_many_connections` a la sexta conexión de una persona.
+- Mientras espera no retiene ninguna conexión a la base. `backend/Dockerfile` da 10 segundos a las conexiones abiertas al
+  apagar; sin eso, un despliegue esperaría a que terminaran.
+
+**Cómo se publica.** Sin migración. Primero el API, después la web. **`PUBLIC_BASE_URL` tiene que ser la dirección pública
+`https` del API**, porque de ella sale `stream_url`; `render.yaml` la trae así, el valor puesto en el servidor no se ha
+comprobado. Vuelta atrás: publicar el API anterior; no queda nada que deshacer en la base.
+
+**Límites conocidos**
+
+- **El repartidor del canal vive en la memoria de UN proceso.** Con dos instancias o dos procesos, o mientras un despliegue
+  solapa la versión vieja y la nueva, hay avisos que no llegan. Con más de uno hay que pasarlo a un repartidor compartido
+  (Redis, por ejemplo). El turno del PDF y su límite por hora también viven en esa memoria.
+- La dirección y los instructores reciben los avisos de todos los ministerios del club, no solo del suyo. Es solo un id.
+- El pase viaja en la dirección: puede quedar en los registros del servidor, y sirve durante 60 segundos.
+- Desde la «Vista previa» (031) no se obtiene pase: rechaza cualquier escritura, y pedirlo es un `POST`.
+- **Tipografía en producción.** La imagen que construye `backend/Dockerfile` (contexto `backend`, `COPY app ./app`) no lleva
+  los archivos Noto Sans: `FONTS_DIR` apunta a `fonts/`, fuera de lo que se copia. Los PDF salen entonces con Helvetica.
+  El español y el portugués se imprimen bien. En la carpeta, las flechas, las marcas de verificación, los emojis y los
+  alfabetos no latinos se omiten. **También afecta a la ficha pública de especialidad, ya publicada:** ahí las flechas y las
+  marcas salen, pero los emojis y las letras no latinas salen como un cuadro negro. **No se corrige en esta rama:** incluir
+  las letras cambia el aspecto de esa ficha pública, y eso lo decide el propietario.
+- Dos pruebas fallan a veces y ya lo hacían antes de esta rama:
+  `tests/test_nodo_api.py::test_incremental_then_final_and_idempotent_reuploads` y
+  `tests/test_event_history.py::test_coordination_sees_every_point_newest_first`.
+
+**Sin verificar.** Nada de esto se ha probado contra el R2 real, en producción ni con un navegador. En concreto:
+
+- una sesión real de cada rol y subir una foto desde un teléfono;
+- el PDF leyendo de R2, y su tiempo y su memoria en el servidor;
+- qué letra usa el PDF allí: lo de arriba sale de leer el `Dockerfile` y de dibujar en local con Helvetica;
+- una conexión larga detrás de Cloudflare y Render. En local, con un uvicorn de verdad, el aviso llega y la plaza se libera
+  cuando el cliente se va.
+
 ## Pendiente — backend
 
 - [ ] Firmas criptográficas reales con `issuer_keys` / `certificate_signatures` (hoy solo hash SHA-256; una imagen de firma **no** es una firma).
