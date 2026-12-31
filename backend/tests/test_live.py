@@ -4,6 +4,8 @@ from contextlib import asynccontextmanager
 from datetime import timedelta
 
 import pytest
+from sqlalchemy import event, text
+from sqlalchemy.exc import IntegrityError
 
 from app.config import settings
 from app.db import SessionLocal, engine
@@ -183,6 +185,27 @@ async def test_an_unverified_instructor_has_no_club(client, factory):
 
 
 @requires_db
+async def test_a_blocked_director_has_no_topics_of_the_club(client, factory):
+    w = await class_world(factory, "blocked")
+    director = w["director"]
+    own, club, unit = f"user:{director['id']}", f"club:{w['club']['id']}", f"unit:{w['ua']}"
+    await execute("UPDATE club_units SET counselor_id = :c WHERE id = :u",
+                  c=uuid.UUID(director["id"]), u=uuid.UUID(w["ua"]))
+    assert await _topics(director) == {own, club, unit}
+    await execute("UPDATE users SET club_approval = 'PENDING' WHERE id = :u",
+                  u=uuid.UUID(director["id"]))
+    assert await _topics(director) == {own}
+
+
+@requires_db
+async def test_a_secretary_who_leads_a_unit_hears_of_it(client, factory):
+    w = await class_world(factory, "leads")
+    await execute("UPDATE club_units SET counselor_id = :c WHERE id = :u",
+                  c=uuid.UUID(w["sec_a"]["id"]), u=uuid.UUID(w["ua"]))
+    assert await _topics(w["sec_a"]) == {f"user:{w['sec_a']['id']}", f"unit:{w['ua']}"}
+
+
+@requires_db
 async def test_topics_ask_for_the_church_letter(client, factory, monkeypatch):
     w = await class_world(factory, "letter")
     _enforce_letters(monkeypatch)
@@ -242,6 +265,41 @@ async def test_nothing_is_told_when_the_transaction_rolls_back(client, factory):
         assert subs["a1"].take() == _told(card)
         await db.commit()
         assert subs["a1"].take() == []
+
+
+@requires_db
+async def test_a_commit_that_fails_tells_nothing(client, factory):
+    w = await class_world(factory, "failed")
+    card = await enroll_class(client, w["a1"], w["program"])
+    async with listening(w, "a1") as subs, SessionLocal() as db:
+        await portfolio.touch(db, await db.get(HonorEnrollment, uuid.UUID(card["id"])))
+        # A deferred constraint is checked by the COMMIT itself.
+        await db.execute(text("CREATE TEMP TABLE twice (n int UNIQUE DEFERRABLE INITIALLY DEFERRED)"))
+        await db.execute(text("INSERT INTO twice VALUES (1), (1)"))
+        with pytest.raises(IntegrityError):
+            await db.commit()
+        await db.rollback()
+        await db.commit()
+        assert subs["a1"].take() == []
+
+
+@requires_db
+async def test_a_broken_channel_does_not_break_the_request(client, factory, monkeypatch, caplog):
+    w = await class_world(factory, "broken")
+    card = await enroll_class(client, w["a1"], w["program"])
+
+    def publish(topics, kind, entity_id):
+        raise RuntimeError(f"{topics} {entity_id}")
+
+    monkeypatch.setattr(live.broker, "publish", publish)
+    assert (await _submit(client, w["a1"], card["id"], 1)).status_code == 200
+    [saved] = await fetch_all(
+        "SELECT status FROM requirement_progress WHERE enrollment_id = :e AND requirement_position = 1",
+        e=uuid.UUID(card["id"]))
+    assert saved["status"] == "SUBMITTED"
+    [record] = [r for r in caplog.records if r.name == live.__name__]
+    assert record.getMessage() == "live channel: a change was not published (RuntimeError)"
+    assert record.exc_info is None  # its text could name people
 
 
 @requires_db
@@ -363,12 +421,20 @@ async def test_the_stream_over_http(client, factory, fast):
     assert engine.pool.checkedout() == 0
 
     subs = [live.broker.subscribe(person_id, frozenset()) for _ in range(5)]
+    queries = []
+
+    def count(conn, cursor, statement, *_):
+        queries.append(statement)
+
+    event.listen(engine.sync_engine, "before_cursor_execute", count)
     try:
         refused = await client.get(STREAM_PATH, params=ticket)
         assert refused.status_code == 429
         assert refused.json() == {"detail": "too_many_connections"}
         assert refused.headers["access-control-allow-origin"] == "*"
+        assert queries == []  # a client that keeps retrying costs nothing
     finally:
+        event.remove(engine.sync_engine, "before_cursor_execute", count)
         for sub in subs:
             live.broker.unsubscribe(sub)
 

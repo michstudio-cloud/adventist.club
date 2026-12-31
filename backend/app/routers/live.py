@@ -3,6 +3,8 @@
 The web asks for a pass through its proxy, with the session, and opens the stream straight against
 this API with it: that connection carries neither cookies nor a session header.
 """
+import uuid
+
 from fastapi import APIRouter, Depends, HTTPException, Response, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
@@ -10,7 +12,7 @@ from pydantic import BaseModel
 
 from app.config import settings
 from app.db import SessionLocal
-from app.deps import get_current_user, load_user_by_subject
+from app.deps import get_current_user
 from app.models import User
 from app.security import LIVE_TICKET_SECONDS, TOKEN_LIVE, create_live_ticket, decode_claims
 from app.services import live
@@ -65,6 +67,16 @@ class AppCORS(CORSMiddleware):
             await super().__call__(scope, receive, send)
 
 
+def _invalid_ticket() -> HTTPException:
+    return HTTPException(status.HTTP_401_UNAUTHORIZED, INVALID_TICKET, headers=ANY_ORIGIN)
+
+
+def _too_many() -> HTTPException:
+    return HTTPException(
+        status.HTTP_429_TOO_MANY_REQUESTS, TOO_MANY_CONNECTIONS, headers=ANY_ORIGIN
+    )
+
+
 @router.post("/ticket", response_model=LiveTicket)
 async def live_ticket(response: Response, current_user: User = Depends(get_current_user)):
     response.headers["Cache-Control"] = "no-store"
@@ -79,15 +91,18 @@ async def live_ticket(response: Response, current_user: User = Depends(get_curre
 async def live_stream(ticket: str = ""):
     # No `Depends(get_db)`: it would keep a database connection until the stream ends.
     claims = decode_claims(ticket, TOKEN_LIVE)
+    if claims is None:
+        raise _invalid_ticket()
+    user_id = uuid.UUID(claims["sub"])
+    if live.broker.is_full(user_id):  # a client that keeps retrying costs no query
+        raise _too_many()
     async with SessionLocal() as db:
-        user = await load_user_by_subject(db, claims["sub"]) if claims else None
+        user = await db.get(User, user_id)
         if user is None or user.status != "ACTIVE":
-            raise HTTPException(status.HTTP_401_UNAUTHORIZED, INVALID_TICKET, headers=ANY_ORIGIN)
+            raise _invalid_ticket()
         topics = await live.topics_for(db, user)
     try:
-        sub = live.broker.subscribe(user.id, topics)
+        sub = live.broker.subscribe(user_id, topics)
     except live.TooManyConnections:
-        raise HTTPException(
-            status.HTTP_429_TOO_MANY_REQUESTS, TOO_MANY_CONNECTIONS, headers=ANY_ORIGIN
-        ) from None
+        raise _too_many() from None
     return LiveStream(sub)

@@ -1025,6 +1025,8 @@ comprobado. Vuelta atrás: publicar el API anterior; no queda nada que deshacer 
   solapa la versión vieja y la nueva, hay avisos que no llegan. Con más de uno hay que pasarlo a un repartidor compartido
   (Redis, por ejemplo). El turno del PDF y su límite por hora también viven en esa memoria.
 - La dirección y los instructores reciben los avisos de todos los ministerios del club, no solo del suyo. Es solo un id.
+- Revocar un certificado retira la inscripción sin avisar por el canal: D6 no lo pide y lo cubre el respaldo de 30 segundos
+  de la web.
 - El pase viaja en la dirección: puede quedar en los registros del servidor, y sirve durante 60 segundos.
 - Desde la «Vista previa» (031) no se obtiene pase: rechaza cualquier escritura, y pedirlo es un `POST`.
 - **Tipografía en producción.** La imagen que construye `backend/Dockerfile` (contexto `backend`, `COPY app ./app`) no lleva

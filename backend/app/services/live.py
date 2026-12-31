@@ -8,6 +8,7 @@ only reaches the people connected to the one that made it: it would have to beco
 """
 import asyncio
 import json
+import logging
 import uuid
 from collections.abc import AsyncIterator, Iterable
 
@@ -24,6 +25,8 @@ from app.rbac import (
     may_handle_minors,
     member_club,
 )
+
+logger = logging.getLogger(__name__)
 
 HEARTBEAT_SECONDS = 20.0
 # After this the client asks for another pass, so its topics are worked out again.
@@ -81,7 +84,7 @@ class Broker:
         self._by_topic: dict[str, set[Subscription]] = {}
 
     def subscribe(self, user_id: uuid.UUID, topics: frozenset[str]) -> Subscription:
-        if self.connections(user_id) >= MAX_CONNECTIONS:
+        if self.is_full(user_id):
             raise TooManyConnections
         sub = Subscription(user_id, topics)
         self._by_person.setdefault(user_id, set()).add(sub)
@@ -101,6 +104,9 @@ class Broker:
 
     def connections(self, user_id: uuid.UUID) -> int:
         return len(self._by_person.get(user_id, ()))
+
+    def is_full(self, user_id: uuid.UUID) -> bool:
+        return self.connections(user_id) >= MAX_CONNECTIONS
 
 
 def _discard(index: dict, key, sub: Subscription) -> None:
@@ -179,7 +185,10 @@ def _publish_staged(session: Session) -> None:
     if session.in_nested_transaction():
         return  # the release of a savepoint: the transaction may still roll back
     for enrollment_id, topics in session.info.pop(_STAGED, {}).items():
-        broker.publish(topics, ENROLLMENT, enrollment_id)
+        try:
+            broker.publish(topics, ENROLLMENT, enrollment_id)
+        except Exception as exc:  # already committed: the channel must not turn it into an error
+            logger.error("live channel: a change was not published (%s)", type(exc).__name__)
 
 
 @event.listens_for(Session, "after_transaction_end")
