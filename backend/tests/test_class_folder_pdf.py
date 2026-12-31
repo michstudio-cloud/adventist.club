@@ -154,6 +154,39 @@ def test_each_format_has_its_limit(monkeypatch, build, too_large):
     assert small.size == (1000, 1000) and decoded
 
 
+def _with_scans(scans: int) -> bytes:
+    """A progressive JPEG of Pillow (10 scans) with its last scan repeated up to `scans`."""
+    photo = _saved("JPEG", progressive=True, comment=b"\xff\xda" * 50)(400, 300)
+    last = photo[photo.rindex(b"\xff\xda"):-2]
+    return photo[:-2] + last * (scans - 10) + b"\xff\xd9"
+
+
+def test_a_jpeg_of_many_scans_is_not_decoded(monkeypatch):
+    """Each scan goes over the whole photo again: a small file could take minutes."""
+    decoded = []
+    load = ImageFile.ImageFile.load
+    monkeypatch.setattr(ImageFile.ImageFile, "load", lambda self: decoded.append(1) or load(self))
+    for scans in (class_folder.JPEG_MAX_SCANS + 1, 5000):
+        with pytest.raises(ValueError) as refused:
+            shrink_photo(_with_scans(scans))
+        assert str(refused.value.__cause__) == "the photo has too many scans" and decoded == []
+    # what Pillow writes, whose comment holds the bytes of 50 markers, and the last one allowed
+    for scans in (10, class_folder.JPEG_MAX_SCANS):
+        assert Image.open(BytesIO(shrink_photo(_with_scans(scans)))).size == (400, 300)
+
+
+def test_scans_are_counted_as_the_decoder_finds_them():
+    scan = b"\xff\xda\x00\x02"
+    for body, scans in (
+        (scan + b"\x12\xff\x00\xda\xff\xd0\x34" + scan, 2),      # a stuffed byte, a restart
+        (scan + b"\xff\xff\xff\xda\x00\x02", 2),                 # fill bytes before a marker
+        (b"\xff\xc4\x00\x06" + scan + scan, 1),                   # inside a table
+        (b"stray" + scan + b"\xff\xd9" + scan, 1),                 # after the end
+        (b"\xff\xda", 1), (b"\xff\xc4\x00", 0), (b"\xff", 0),      # cut short
+    ):
+        assert class_folder._jpeg_scans(b"\xff\xd8" + body) == scans, body
+
+
 def test_shrink_photo_turns_and_flattens():
     out, exif = BytesIO(), Image.Exif()
     exif[0x0112] = 6                                     # the phone was held upright
@@ -246,6 +279,39 @@ def test_an_answer_of_emojis_is_not_lost(language, title, line):
     assert title in text.splitlines() and line in text
     text, _ = _read(render_folder_pdf(_data(_requirement(note=" \n "), language=language), _reader()))
     assert title not in text.splitlines()
+
+
+@pytest.mark.parametrize("language, title, line", [
+    ("es", "Observación", "La observación está en la plataforma"),
+    ("en", "Remark", "The remark is on the platform"),
+    ("pt", "Observação", "A observação está na plataforma"),
+])
+def test_a_remark_of_emojis_is_not_lost(language, title, line):
+    r = _requirement(status="INCOMPLETE", signed_by=None, signed_on=None, review_note="👀")
+    text, _ = _read(render_folder_pdf(_data(r, language=language), _reader()))
+    assert title in text.splitlines() and line in text
+
+
+async def test_whoever_leaves_the_queue_frees_everything(monkeypatch):
+    class Session:
+        async def rollback(self):
+            pass
+
+    monkeypatch.setattr(class_folder_pdf, "render_folder_pdf", lambda data, photos: b"%PDF-")
+    monkeypatch.setattr(class_folder, "TURN_WAIT_SECONDS", 5)
+    person, other = uuid.uuid4(), uuid.uuid4()
+    async with class_folder._one_at_a_time:
+        waiting = asyncio.create_task(class_folder.build_folder(Session(), person, _data()))
+        while not class_folder._one_at_a_time._waiters:
+            await asyncio.sleep(0)
+        assert person in class_folder._under_way
+        waiting.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiting
+        assert class_folder._under_way == set()
+    for user_id in (person, other):
+        assert await class_folder.build_folder(Session(), user_id, _data()) == b"%PDF-"
+    assert not class_folder._one_at_a_time.locked()
 
 
 def test_an_answer_keeps_its_lines():
