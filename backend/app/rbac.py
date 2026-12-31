@@ -489,7 +489,9 @@ async def can_issue(
 
 
 async def can_view_portfolio(db: AsyncSession, actor: User, target: User) -> bool:
-    """Read access to someone's enrollments, evidence and certificates."""
+    """Read access to someone's enrollments, evidence and certificates.
+
+    `viewable_enrollments` is the page-wide form of this rule: change both together."""
     if await can_view_user(db, actor, target):
         # the person themself, MASTER_GC and the hierarchy above them. Club staff only while in
         # good standing: a portfolio holds evidence of minors, the user directory does not.
@@ -634,6 +636,8 @@ async def can_view_enrollment(
     the club of a minor, so they see the enrollments of *their* course and nothing else of
     that person's portfolio. The counselor of a unit, likewise, only the classes of its
     members (`can_follow_class`).
+
+    `viewable_enrollments` is the page-wide form of this rule: change both together.
     """
     if await is_course_instructor(db, actor, enrollment):
         return True

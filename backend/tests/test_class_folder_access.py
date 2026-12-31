@@ -9,7 +9,7 @@ from app.config import settings
 from app.db import SessionLocal, engine
 from app.models import HonorEnrollment, Organization, RequirementProgress, User
 from app.people import is_minor_user, minor_condition
-from app.security import utcnow
+from app.security import CLUB_APPROVED_BY_CLUB, utcnow
 from app.services.portfolio import may_reopen
 from tests.conftest import fetch_all, module_factory, requires_db
 from tests.folder_helpers import ENROLLMENTS, class_world, enroll_class
@@ -424,9 +424,26 @@ async def test_whose_folder_opens_from_the_matrix(client, factory):
 @requires_db
 async def test_the_matrix_says_what_the_folder_answers(client, factory, monkeypatch):
     w = await class_world(factory, "same")
+    # A member of the club whose account is attached to another one by now.
+    moved = await staff(factory, "same-moved", w["club"], "STUDENT", "adventurers")
     cards = {}
-    for key in ("a1", "a2", "p1", "n1", "cou_a", "sec_a"):
-        cards[w[key]["id"]] = (await enroll_class(client, w[key], w["program"]))["id"]
+    for person in (*(w[key] for key in ("a1", "a2", "p1", "n1", "cou_a", "sec_a")), moved):
+        cards[person["id"]] = (await enroll_class(client, person, w["program"]))["id"]
+    await execute("UPDATE users SET organization_id = (SELECT organization_id FROM users"
+                  " WHERE id = :x) WHERE id = :u",
+                  x=uuid.UUID(w["x1"]["id"]), u=uuid.UUID(moved["id"]))
+    # A director the club itself named has no grace period: only the letter counts.
+    await execute("UPDATE users SET club_approval_via = :via WHERE id = :u",
+                  via=CLUB_APPROVED_BY_CLUB, u=uuid.UUID(w["dir_a"]["id"]))
+    # The club hangs from a zone, so its coordinator reads the matrix.
+    [club] = await fetch_all("SELECT parent_id FROM organizations WHERE id = :c",
+                             c=uuid.UUID(w["club"]["id"]))
+    zone = await factory.org("same-zone", "zone", {
+        "id": str(club["parent_id"]), "path": w["club"]["path"].rsplit(".", 1)[0]})
+    await execute("UPDATE organizations SET parent_id = :z, path = text2ltree(:path) WHERE id = :c",
+                  z=uuid.UUID(zone["id"]), c=uuid.UUID(w["club"]["id"]),
+                  path=f"{zone['path']}.{uuid.UUID(w['club']['id']).hex}")
+    coordinator = await factory.user("same-coordinator", "COORDINATOR_ZONE", zone["id"])
     leader = await staff(factory, "same-leader", w["club"], "CLUB_SECRETARY")
     newcomer = await staff(factory, "same-newcomer", w["club"], "INSTRUCTOR", "adventurers")
     await execute("UPDATE users SET verification_status = 'PENDING' WHERE id = :u",
@@ -438,10 +455,15 @@ async def test_the_matrix_says_what_the_folder_answers(client, factory, monkeypa
         await execute("INSERT INTO guardianships (guardian_id, child_id, consent_status)"
                       " VALUES (:g, :c, 'APPROVED')",
                       g=uuid.UUID(parent["id"]), c=uuid.UUID(w[child]["id"]))
+    unapproved = await staff(factory, "same-unapproved", w["club"], "CLUB_SECRETARY")
+    await execute("INSERT INTO guardianships (guardian_id, child_id, consent_status)"
+                  " VALUES (:g, :c, 'PENDING')",
+                  g=uuid.UUID(unapproved["id"]), c=uuid.UUID(w["a1"]["id"]))
     await _lead(w["ua"], leader)
     master = await factory.user("same-master", "MASTER_GC")
     viewers = {**{key: w[key] for key in ("director", "dir_a", "ins_a", "cou_a", "cou_p", "sec_a", "admin")},
-               "leader": leader, "newcomer": newcomer, "parent": parent, "master": master}
+               "leader": leader, "newcomer": newcomer, "parent": parent, "unapproved": unapproved,
+               "coordinator": coordinator, "master": master}
 
     async def agreed() -> dict[str, set[str]]:
         opens = {}
@@ -455,10 +477,16 @@ async def test_the_matrix_says_what_the_folder_answers(client, factory, monkeypa
 
     opens = await agreed()
     assert opens["leader"] == opens["parent"] == {w["a1"]["id"]}
-    assert opens["newcomer"] == set()
-    assert opens["master"] == opens["admin"] == opens["director"] == set(cards)
-    _enforce_letters(monkeypatch)                 # the secretary still sees the minor's row
-    assert (await agreed())["leader"] == set()
+    assert opens["newcomer"] == opens["unapproved"] == set()
+    assert opens["master"] == set(cards)
+    assert (opens["coordinator"] == opens["admin"] == opens["director"]
+            == set(cards) - {moved["id"]})
+    adventurers = {w[key]["id"] for key in ("a1", "a2", "cou_a", "sec_a")}
+    assert opens["dir_a"] == adventurers
+    _enforce_letters(monkeypatch)                 # both still see the minor's row
+    opens = await agreed()
+    assert opens["leader"] == set()
+    assert opens["dir_a"] == adventurers - {w["a1"]["id"]}
 
 
 @requires_db
