@@ -1,9 +1,17 @@
 """Shared helpers of the class folder tests."""
 import uuid
+from io import BytesIO
 
+import pytest
+from botocore.exceptions import ClientError
+from PIL import Image
+
+from app.config import settings
+from app.services import private_storage
 from tests.join_helpers import execute
 from tests.reach_helpers import staff, world
 from tests.test_club_classes import _program
+from tests.test_portfolio import FakePrivateR2, _add_evidence
 
 ENROLLMENTS = "/api/v1/portfolio/enrollments"
 
@@ -54,3 +62,44 @@ async def enroll_class(client, user: dict, program: dict) -> dict:
     )
     assert response.status_code == 201, response.text
     return response.json()
+
+
+class FolderR2(FakePrivateR2):
+    """The private bucket with the bytes of its objects, and the keys the server read."""
+
+    def __init__(self):
+        super().__init__()
+        self.bodies: dict[str, bytes] = {}
+        self.reads: list[str] = []
+
+    def get_object(self, Bucket, Key):
+        self.reads.append(Key)
+        if Key not in self.bodies:
+            raise ClientError({"Error": {"Code": "NoSuchKey"}, "ResponseMetadata": {"HTTPStatusCode": 404}}, "GetObject")
+        return {"Body": BytesIO(self.bodies[Key])}
+
+
+@pytest.fixture
+def folder_r2(monkeypatch):
+    fake = FolderR2()
+    monkeypatch.setattr(settings, "R2_ACCOUNT_ID", "acct")
+    monkeypatch.setattr(settings, "R2_ACCESS_KEY_ID", "key-id")
+    monkeypatch.setattr(settings, "R2_SECRET_ACCESS_KEY", "secret")
+    monkeypatch.setattr(settings, "R2_PRIVATE_BUCKET_NAME", "evidence-test")
+    monkeypatch.setattr(private_storage, "get_client", lambda: fake)
+    monkeypatch.setattr(private_storage, "get_reader", lambda: fake)
+    return fake
+
+
+def jpeg(width: int, height: int) -> bytes:
+    out = BytesIO()
+    Image.linear_gradient("L").resize((width, height)).convert("RGB").save(out, "JPEG")
+    return out.getvalue()
+
+
+async def add_photo(client, r2, user, enrollment_id, position, raw, **meta) -> dict:
+    """An ACTIVE photo whose object in the bucket is `raw`: the evidence plus its `key`."""
+    photo = await _add_evidence(client, r2, user, enrollment_id, position, size=len(raw), **meta)
+    [key] = [k for k in r2.objects if photo["id"] in k]
+    r2.bodies[key] = raw
+    return {**photo, "key": key}

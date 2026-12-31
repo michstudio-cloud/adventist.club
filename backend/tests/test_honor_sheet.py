@@ -503,3 +503,11 @@ def test_degenerate_texts_still_render(text_value, mode):
     data = _data(requirements=[SheetRequirement(1, text_value, False, text_value)], description=text_value,
                  name=text_value or "Sin nombre")
     assert render_sheet_pdf(data, mode=mode, fetch_image=False).startswith(b"%PDF")
+
+
+def test_wrap_breaks_a_word_longer_than_the_line():
+    regular, _ = honor_sheet.sheet_fonts()
+    lines = honor_sheet.wrap("antes " + "ja" * 300 + " fin", regular, 10, 200)
+    assert "".join(lines).replace(" ", "") == "antes" + "ja" * 300 + "fin"
+    widths = [honor_sheet._width(line, regular, 10) for line in lines]
+    assert max(widths) <= 200 and min(widths[1:-1]) > 190

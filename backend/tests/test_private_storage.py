@@ -2,13 +2,14 @@
 presigning is a local computation and every object call goes to a fake client."""
 
 import uuid
+from io import BytesIO
 from urllib.parse import parse_qs, unquote, urlsplit
 
 import pytest
 from botocore.exceptions import ClientError
 
 from app.config import settings
-from app.services import private_storage
+from app.services import private_storage, storage
 
 MB = 1024 * 1024
 
@@ -91,3 +92,36 @@ async def test_head_and_delete_use_the_private_bucket(configured, monkeypatch):
     await private_storage.delete("evidence/u/e/x.png")
     assert calls[-1] == ("delete", "evidence-test", "evidence/u/e/x.png")
     assert {bucket for _, bucket, _ in calls} == {"evidence-test"}
+
+
+def test_get_object_reads_the_private_bucket(configured, monkeypatch):
+    calls = []
+
+    class Fake:
+        def get_object(self, Bucket, Key):
+            calls.append((Bucket, Key))
+            if Key.endswith("missing.jpg"):
+                raise ClientError({"Error": {"Code": "NoSuchKey"}}, "GetObject")
+            return {"Body": BytesIO(b"12345")}
+
+    monkeypatch.setattr(private_storage, "get_reader", lambda: Fake())
+    assert private_storage.get_object("evidence/u/e/x.jpg", 5) == b"12345"
+    assert calls == [("evidence-test", "evidence/u/e/x.jpg")]
+    with pytest.raises(private_storage.PrivateStorageError):
+        private_storage.get_object("evidence/u/e/x.jpg", 4)
+    with pytest.raises(private_storage.PrivateStorageError):
+        private_storage.get_object("evidence/u/e/missing.jpg", 5)
+    monkeypatch.setattr(settings, "R2_PRIVATE_BUCKET_NAME", None)
+    with pytest.raises(private_storage.PrivateStorageNotConfigured):
+        private_storage.get_object("evidence/u/e/x.jpg", 5)
+
+
+def test_the_reader_does_not_wait_long(configured):
+    """A real boto3 client, never called: a storage that hangs must not hold the folder."""
+    storage.get_reader_client.cache_clear()
+    try:
+        config = private_storage.get_reader().meta.config
+        assert (config.connect_timeout, config.read_timeout) == (3, 8)
+        assert config.retries["total_max_attempts"] == 1
+    finally:
+        storage.get_reader_client.cache_clear()

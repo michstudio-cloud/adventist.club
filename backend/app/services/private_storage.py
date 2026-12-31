@@ -2,7 +2,9 @@
 
 Nothing here is ever public: the browser uploads straight to the bucket with a
 presigned PUT and reads with a short presigned GET, so the API never receives
-the file and no URL is stored. Same R2 credentials as `storage.py`, other bucket.
+the file and no URL is stored. The one exception is `get_object`: the PDF of a class
+folder is drawn here, from photos read on the spot and never kept. Same R2 credentials
+as `storage.py`, other bucket.
 """
 import logging
 import uuid
@@ -86,6 +88,13 @@ def get_client():
     return storage.get_client()
 
 
+def get_reader():
+    """The client the server itself reads with. Tests replace it like `get_client`."""
+    if not settings.private_storage_configured:
+        raise PrivateStorageNotConfigured(NOT_CONFIGURED_DETAIL)
+    return storage.get_reader_client()
+
+
 def presign_put(key: str, content_type: str, size_bytes: int) -> dict:
     """Upload URL that only accepts the declared type and size: both are signed
     headers, so a different Content-Type or Content-Length fails the signature."""
@@ -131,6 +140,23 @@ def head_object(key: str) -> StoredObject | None:
         raise
     content_type = (found.get("ContentType") or "").split(";")[0].strip().lower()
     return StoredObject(size_bytes=int(found.get("ContentLength") or 0), content_type=content_type)
+
+
+def get_object(key: str, limit: int) -> bytes:
+    """Blocking. PrivateStorageError when the object is missing, does not arrive or weighs more
+    than `limit` (of which no more than one byte extra is read)."""
+    bucket = _bucket()
+    try:
+        body = get_reader().get_object(Bucket=bucket, Key=key)["Body"]
+        try:
+            data = body.read(limit + 1)
+        finally:
+            body.close()
+    except Exception as exc:
+        raise PrivateStorageError("No se pudo leer el archivo") from exc
+    if len(data) > limit:
+        raise PrivateStorageError("El archivo es demasiado grande")
+    return data
 
 
 def delete_object(key: str) -> None:

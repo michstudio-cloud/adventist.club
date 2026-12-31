@@ -1,0 +1,410 @@
+"""Carpeta de la clase — the whole folder as one PDF (D2, D7, D8)."""
+import asyncio
+import re
+import threading
+import time
+import uuid
+from datetime import date
+from io import BytesIO
+
+import pytest
+from PIL import Image
+from pypdf import PdfReader
+
+from app.config import settings
+from app.db import engine
+from app.security import utcnow
+from app.services import class_folder, class_folder_pdf, private_storage
+from app.services.class_folder import (
+    FolderData,
+    FolderPhoto,
+    FolderRequirement,
+    FolderSection,
+    PhotoReader,
+    folder_filename,
+    shrink_photo,
+)
+from app.services.class_folder_pdf import render_folder_pdf
+from tests.conftest import module_factory, requires_db
+from tests.folder_helpers import (  # noqa: F401 (folder_r2: fixture)
+    ENROLLMENTS,
+    add_photo,
+    class_world,
+    enroll_class,
+    folder_r2,
+    jpeg,
+)
+from tests.join_helpers import execute
+from tests.test_club_classes import _program
+from tests.test_portfolio import _add_evidence, _enroll, _honor, _review, _submit
+from tests.test_rate_limit import limits_on  # noqa: F401 (fixture)
+
+factory = module_factory("folderpdf")
+
+
+def _png(width: int, height: int, mode: str = "RGB", color=0) -> bytes:
+    out = BytesIO()
+    Image.new(mode, (width, height), color).save(out, "PNG")
+    return out.getvalue()
+
+
+def _flat(value: str) -> str:
+    return " ".join(value.split())
+
+
+def _read(body: bytes) -> tuple[str, list]:
+    pages = PdfReader(BytesIO(body)).pages
+    return "\n".join(p.extract_text() for p in pages), [i for p in pages for i in p.images]
+
+
+def _pdf(response) -> tuple[str, list]:
+    assert response.status_code == 200, response.text
+    return _read(response.content)
+
+
+async def _folder(client, viewer, enrollment_id, **params):
+    return await client.get(f"{ENROLLMENTS}/{enrollment_id}/folder.pdf", params=params,
+                            headers=viewer["headers"] if viewer else None)
+
+
+# ----------------------------------------------------------------------------
+# Pieces, without a database
+# ----------------------------------------------------------------------------
+def _requirement(**fields) -> FolderRequirement:
+    return FolderRequirement(**{
+        "label": "1.1", "description": "Hacer una fogata", "status": "COMPLETE", "signed_by": "Consejera",
+        "signed_on": date(2026, 3, 2), "note": None, "review_note": None, "hours": None, "satisfied_by": None,
+        "completed_via": "REVIEW", "photos": (), "documents": (), **fields,
+    })
+
+
+def _data(*requirements: FolderRequirement, **fields) -> FolderData:
+    return FolderData(**{
+        "language": "es", "club": "Club Central", "member": "Miembro de Prueba", "class_name": "Amigo",
+        "ministry": "pathfinders", "unit": "Halcones", "started_on": date(2026, 1, 15), "complete": 1,
+        "total": 1, "invested_on": None, "generated_on": date(2026, 12, 30),
+        "sections": (FolderSection("Naturaleza", requirements or (_requirement(),)),), "with_photos": True,
+        **fields,
+    })
+
+
+def _photos(count: int) -> tuple[FolderPhoto, ...]:
+    return tuple(FolderPhoto(str(n), None, None, None) for n in range(count))
+
+
+def _reader() -> PhotoReader:
+    """A different photo for every key: one drawn twice is stored once in a PDF."""
+    return PhotoReader(read=lambda key, limit: jpeg(400 + len(key) + ord(key[0]), 300))
+
+
+def test_shrink_photo():
+    small = Image.open(BytesIO(shrink_photo(jpeg(4000, 3000))))
+    assert (small.format, small.mode, small.size) == ("JPEG", "RGB", (1000, 750))
+    for raw in (b"not an image", _png(6000, 5000)):     # 30 MP, and PNG has no cheap draft
+        with pytest.raises(ValueError):
+            shrink_photo(raw)
+
+
+def test_a_progressive_photo_has_no_cheap_draft():
+    """The decoder keeps every coefficient of a progressive JPEG: its full size counts."""
+    out = BytesIO()
+    Image.new("RGB", (6000, 5000)).save(out, "JPEG", progressive=True)
+    with pytest.raises(ValueError):
+        shrink_photo(out.getvalue())
+
+
+def test_shrink_photo_turns_and_flattens():
+    out, exif = BytesIO(), Image.Exif()
+    exif[0x0112] = 6                                     # the phone was held upright
+    Image.new("RGB", (400, 200)).save(out, "JPEG", exif=exif, comment=b"private")
+    upright = Image.open(BytesIO(shrink_photo(out.getvalue())))
+    assert upright.size == (200, 400)
+    assert not upright.getexif() and "comment" not in upright.info
+    clear = Image.open(BytesIO(shrink_photo(_png(20, 20, "RGBA", (0, 0, 0, 0)))))
+    assert min(clear.getpixel((10, 10))) > 250
+
+
+def test_the_reader_stops_at_its_budget():
+    now = [0.0]
+    reader = PhotoReader(read=lambda key, limit: jpeg(40, 30), clock=lambda: now[0])
+    assert reader("a") and not reader.exhausted
+    now[0] = 45.1
+    assert reader.exhausted
+
+
+def test_the_reader_stops_at_200_and_survives_failures():
+    def broken(key, limit):
+        raise private_storage.PrivateStorageError("down")
+    reader = PhotoReader(read=broken, clock=lambda: 0.0)
+    assert [reader(str(n)) for n in range(200)] == [None] * 200 and reader.exhausted
+
+
+def test_past_the_budget_the_photos_are_counted():
+    now = [0.0]
+
+    def slow(key, limit):
+        now[0] += 30
+        return jpeg(40 + int(key), 30)
+
+    reader = PhotoReader(read=slow, clock=lambda: now[0])
+    body = render_folder_pdf(_data(_requirement(photos=_photos(5)), _requirement(photos=_photos(2))), reader)
+    text, images = _read(body)
+    assert len(images) == 2 and "3 más en la plataforma" in text and "2 fotos en la plataforma" in text
+
+
+def test_only_so_many_photos_per_requirement():
+    shown = class_folder.PHOTOS_PER_REQUIREMENT
+    text, images = _read(render_folder_pdf(_data(_requirement(photos=_photos(shown + 1))), _reader()))
+    assert len(images) == shown and "1 más en la plataforma" in text
+
+
+@pytest.mark.parametrize("fonts", ["bundled", "helvetica"])
+def test_long_answers_and_emojis(monkeypatch, fonts):
+    if fonts == "helvetica":
+        monkeypatch.setattr(class_folder_pdf, "sheet_fonts", lambda: ("Helvetica", "Helvetica-Bold"))
+    note = "Fuimos al río 😀 y volvimos\n" + " ".join(f"p{n}" for n in range(400))
+    body = render_folder_pdf(_data(_requirement(note=note, description="Contar el paseo 👨‍👩‍👧")), _reader())
+    text, _ = _read(body)
+    assert len(PdfReader(BytesIO(body)).pages) > 1
+    words = set(text.split())
+    assert [n for n in range(400) if f"p{n}" not in words] == []
+    assert "Fuimos al río" in text and "y volvimos" in text and "Contar el paseo" in text
+    for wrong in ("■", "\x00", "😀", "\u200d"):
+        assert wrong not in text
+
+
+def test_an_answer_keeps_its_lines():
+    text, _ = _read(render_folder_pdf(_data(_requirement(note="uno\ndos\n\n\n\n\ntres")), _reader()))
+    lines = [line.strip() for line in text.splitlines()]
+    assert {"uno", "dos", "tres"} <= set(lines)
+
+
+def test_a_word_without_end_is_quick():
+    """2 000 letters without a space, in every requirement of a class."""
+    started = time.perf_counter()
+    text, _ = _read(render_folder_pdf(_data(*[_requirement(note="ja" * 1000)] * 24), _reader()))
+    assert text.replace("\n", "").count("ja") >= 24 * 990
+    assert time.perf_counter() - started < 5
+
+
+def test_nothing_leaves_the_page():
+    """No line, title or photo row crosses the margins, and no page ends in a section title."""
+    long = "palabra " * 60
+    sections = tuple(
+        FolderSection(f"Título {n}", tuple(
+            _requirement(note=long * (k + 1), photos=(FolderPhoto("k", long, date(2026, 5, 1), "Cola"),) * 4)
+            for k in range(3)))
+        for n in range(6))
+    pages = PdfReader(BytesIO(render_folder_pdf(_data(sections=sections), _reader()))).pages
+    titles = 0
+    for number, page in enumerate(pages, 1):
+        assert (float(page.mediabox.width), float(page.mediabox.height)) == (612, 792)
+        spots = []
+        page.extract_text(visitor_text=lambda t, cm, tm, f, s: t.strip() and spots.append((tm[5], t.strip())))
+        assert f"{number} / {len(pages)}" in [t for _, t in spots]
+        content = [(y, t) for y, t in spots if y > class_folder_pdf.FOOTER_RULE]
+        assert all(y >= class_folder_pdf.CONTENT_BOTTOM for y, _ in content)
+        assert not min(content)[1].startswith("Título")
+        titles += sum(t.startswith("Título") for _, t in content)
+    assert titles == 6
+
+
+def test_labels_in_three_languages():
+    texts = {}
+    for language, status, progress in (("es", "Completo", "1 de 1"), ("en", "Complete", "1 of 1"),
+                                       ("pt", "Completo", "1 de 1")):
+        texts[language], _ = _read(render_folder_pdf(_data(language=language), _reader()))
+        assert status in texts[language] and progress in texts[language]
+    assert "Conquistadores" in texts["es"] and "Pathfinders" in texts["en"] and "Desbravadores" in texts["pt"]
+    keys = {language: set(labels) for language, labels in class_folder_pdf.LABELS.items()}
+    assert keys["es"] == keys["en"] == keys["pt"]
+
+
+@pytest.mark.parametrize("locale, enrolled, language", [
+    ("fr", "en", "es"), ("en-US", "es", "en"), ("pt-BR", "es", "pt"), (None, "pt", "pt"), (None, "fr", "es"),
+])
+def test_the_language_of_the_labels(locale, enrolled, language):
+    assert class_folder.label_language(locale, enrolled) == language
+
+
+def test_the_file_name():
+    assert folder_filename(_data(class_name="Guía Mayor", member="Ñandú Pérez")) == "carpeta-guia-mayor-nandu-perez.pdf"
+    assert folder_filename(_data(class_name="友", member="😀")) == "carpeta-clase-miembro.pdf"
+
+
+# ----------------------------------------------------------------------------
+# The endpoint
+# ----------------------------------------------------------------------------
+@requires_db
+async def test_the_folder_carries_answer_photo_and_signature(client, factory, folder_r2):  # noqa: F811
+    w = await class_world(factory, "content")
+    card = await enroll_class(client, w["a1"], w["program"])
+    await add_photo(client, folder_r2, w["a1"], card["id"], 1, jpeg(1600, 1200), caption="La fogata", place="Cola")
+    await _add_evidence(client, folder_r2, w["a1"], card["id"], 1, content_type="application/pdf", caption="Permiso")
+    await _submit(client, w["a1"], card["id"], 1, member_note="Aprendí tres nudos")
+    await _review(client, w["cou_a"], card["id"], 1)
+    await _submit(client, w["a1"], card["id"], 2, member_note="Otra")
+    await _review(client, w["cou_a"], card["id"], 2, "INCOMPLETE", "Falta la fecha")
+    response = await _folder(client, w["a1"], card["id"])
+    text, images = _pdf(response)
+    for expected in ("Aprendí tres nudos", "La fogata", "Cola", "Permiso", "Falta la fecha", "1 de 4", "Requisito 1",
+                     "Sección a", "Sección b", "adventist.club"):
+        assert expected in text, expected
+    for name in ("content-a1", "content-clase", "content-ua", "content-cou_a", "content-club"):
+        assert factory.name(name) in _flat(text), name
+    assert [image.image.size for image in images] == [(1000, 750)] and len(folder_r2.reads) == 1
+    assert response.headers["content-type"] == "application/pdf"
+    assert response.headers["cache-control"] == "no-store"
+    assert re.fullmatch(r'attachment; filename="carpeta-[a-z0-9-]+\.pdf"', response.headers["content-disposition"])
+
+
+@requires_db
+async def test_who_downloads_the_folder(client, factory, folder_r2):  # noqa: F811
+    w = await class_world(factory, "who")
+    card = await enroll_class(client, w["a1"], w["program"])
+    await add_photo(client, folder_r2, w["a1"], card["id"], 1, jpeg(40, 30))
+    for key in ("a2", "waiting", "cou_p", "sec_a", "x1"):
+        assert (await _folder(client, w[key], card["id"])).status_code == 403, key
+    assert (await _folder(client, None, card["id"])).status_code == 401
+    assert folder_r2.reads == []
+    for key in ("a1", "guardian", "cou_a", "ins_a", "dir_a", "director", "admin"):
+        assert (await _folder(client, w[key], card["id"])).status_code == 200, key
+
+
+@requires_db
+async def test_an_honor_has_no_folder(client, factory, folder_r2):  # noqa: F811
+    w = await class_world(factory, "honor")
+    honor = await _enroll(client, w["a1"], await _honor(factory, "nudos"))
+    mine = await _folder(client, w["a1"], honor["id"])
+    assert (mine.status_code, mine.json()["detail"]) == (404, "folder_not_available")
+    assert (await _folder(client, w["x1"], honor["id"])).status_code == 403
+    nowhere = await _folder(client, w["a1"], uuid.uuid4())
+    assert (nowhere.status_code, nowhere.json()["detail"]) == (404, "Inscripción no encontrada")
+
+
+@requires_db
+async def test_without_photos(client, factory, folder_r2):  # noqa: F811
+    w = await class_world(factory, "nophotos")
+    card = await enroll_class(client, w["a1"], w["program"])
+    await add_photo(client, folder_r2, w["a1"], card["id"], 1, jpeg(40, 30))
+    text, images = _pdf(await _folder(client, w["a1"], card["id"], photos=0))
+    assert folder_r2.reads == [] and images == [] and "1 foto en la plataforma" in text
+
+
+@requires_db
+async def test_a_removed_photo_is_not_in_the_folder(client, factory, folder_r2):  # noqa: F811
+    w = await class_world(factory, "removed")
+    card = await enroll_class(client, w["a1"], w["program"])
+    photo = await add_photo(client, folder_r2, w["a1"], card["id"], 1, jpeg(40, 30))
+    gone = await client.delete(f"/api/v1/portfolio/evidences/{photo['id']}", headers=w["a1"]["headers"])
+    assert gone.status_code == 204
+    _, images = _pdf(await _folder(client, w["a1"], card["id"]))
+    assert images == [] and folder_r2.reads == []
+
+
+@requires_db
+async def test_a_failed_photo_leaves_a_placeholder(client, factory, folder_r2, monkeypatch):  # noqa: F811
+    w = await class_world(factory, "failed")
+    card = await enroll_class(client, w["a1"], w["program"])
+    await add_photo(client, folder_r2, w["a1"], card["id"], 1, jpeg(400, 300))
+    lost = await add_photo(client, folder_r2, w["a1"], card["id"], 1, jpeg(40, 30))
+    del folder_r2.bodies[lost["key"]]
+    await add_photo(client, folder_r2, w["a1"], card["id"], 1, b"not an image")
+    text, images = _pdf(await _folder(client, w["a1"], card["id"]))
+    assert len(images) == 1 and text.count("No se pudo cargar la foto") == 2
+    monkeypatch.setattr(settings, "R2_PRIVATE_BUCKET_NAME", None)
+    text, images = _pdf(await _folder(client, w["a1"], card["id"]))
+    assert images == [] and text.count("No se pudo cargar la foto") == 3
+
+
+@requires_db
+async def test_hours_and_linked_requirements(client, factory, folder_r2):  # noqa: F811
+    w = await class_world(factory, "hours")
+    program = await _program(factory, "horas", hours_positions=(1,), ministry="adventurers")
+    card = await enroll_class(client, w["a1"], program)
+    await execute(
+        "INSERT INTO activity_logs (user_id, category, quantity, performed_on, description, status,"
+        " decided_by_id, decided_at) VALUES (:u, 'SERVICE', 3, :day, 'Limpieza', 'APPROVED', :d, now())",
+        u=uuid.UUID(w["a1"]["id"]), day=utcnow().date(), d=uuid.UUID(w["dir_a"]["id"]))
+    honor = await _honor(factory, "estrellas")
+    earned = await _enroll(client, w["a1"], honor)
+    await execute("UPDATE honor_enrollments SET status = 'CERTIFIED', certified_at = now() WHERE id = :e",
+                  e=uuid.UUID(earned["id"]))
+    await execute(
+        "UPDATE requirement_progress SET status = 'COMPLETE', completed_via = 'HONOR',"
+        " satisfied_by_enrollment_id = :s WHERE enrollment_id = :e AND requirement_position = 2",
+        s=uuid.UUID(earned["id"]), e=uuid.UUID(card["id"]))
+    text, _ = _pdf(await _folder(client, w["a1"], card["id"]))
+    assert "3 / 5" in text and honor["name"] in _flat(text)
+
+
+@requires_db
+async def test_the_unit_of_another_club_is_not_named(client, factory, folder_r2):  # noqa: F811
+    """A frozen folder keeps its club; the member's unit of today may be elsewhere."""
+    w = await class_world(factory, "moved")
+    card = await enroll_class(client, w["a1"], w["program"])
+    await execute(
+        "UPDATE honor_enrollments SET status = 'CERTIFIED', certified_at = now(),"
+        " club_id = (SELECT club_id FROM club_memberships WHERE id = :m) WHERE id = :e",
+        m=uuid.UUID(w["x1"]["membership_id"]), e=uuid.UUID(card["id"]))
+    text, _ = _pdf(await _folder(client, w["a1"], card["id"]))
+    assert factory.name("moved-other") in _flat(text) and factory.name("moved-ua") not in _flat(text)
+    assert "Investidura" in text
+
+
+@requires_db
+async def test_the_database_is_free_while_the_folder_is_drawn(client, factory, folder_r2, monkeypatch):  # noqa: F811
+    w = await class_world(factory, "free")
+    card = await enroll_class(client, w["a1"], w["program"])
+    held = []
+
+    def draw(data, photos):
+        held.append(engine.pool.checkedout())
+        return b"%PDF-"
+
+    monkeypatch.setattr(class_folder_pdf, "render_folder_pdf", draw)
+    assert (await _folder(client, w["a1"], card["id"])).content == b"%PDF-"
+    assert held == [0]
+
+
+@requires_db
+async def test_one_folder_at_a_time(client, factory, folder_r2, monkeypatch):  # noqa: F811
+    w = await class_world(factory, "one")
+    card = await enroll_class(client, w["a1"], w["program"])
+    lock, inside, most = threading.Lock(), [0], [0]
+
+    def draw(data, photos):
+        with lock:
+            inside[0] += 1
+            most[0] = max(most[0], inside[0])
+        threading.Event().wait(timeout=0.05)
+        with lock:
+            inside[0] -= 1
+        return b"%PDF-"
+
+    monkeypatch.setattr(class_folder_pdf, "render_folder_pdf", draw)
+    answers = await asyncio.gather(*(_folder(client, w[key], card["id"]) for key in ("a1", "guardian")))
+    assert [a.status_code for a in answers] == [200, 200] and most == [1]
+
+
+@requires_db
+async def test_ten_downloads_an_hour_per_person(client, factory, monkeypatch, limits_on):  # noqa: F811
+    w = await class_world(factory, "ten")
+    card = await enroll_class(client, w["a1"], w["program"])
+    honor = await _enroll(client, w["a1"], await _honor(factory, "diez"))
+
+    async def build(db, data):
+        return b"%PDF-"
+
+    monkeypatch.setattr(class_folder, "build_folder", build)
+    assert (await _folder(client, w["a1"], honor["id"])).status_code == 404
+    assert (await _folder(client, w["a2"], card["id"])).status_code == 403
+    for _ in range(10):
+        assert (await _folder(client, w["a1"], card["id"])).status_code == 200
+    limited = await _folder(client, w["a1"], card["id"])
+    assert limited.status_code == 429 and int(limited.headers["Retry-After"]) > 0
+    assert (await _folder(client, w["guardian"], card["id"])).status_code == 200
+    # a refusal is still a refusal, and it never counted
+    assert (await _folder(client, w["a1"], honor["id"])).status_code == 404
+    for _ in range(10):
+        assert (await _folder(client, w["a2"], card["id"])).status_code == 403

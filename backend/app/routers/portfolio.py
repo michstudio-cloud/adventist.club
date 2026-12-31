@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.db import get_db
 from app.deps import get_current_user
 from app.models import User
+from app.rate_limit import FOLDER_PDF_LIMIT
 from app.schemas.portfolio import (
     CertificateIssue,
     CertificateOut,
@@ -35,7 +36,8 @@ from app.schemas.portfolio import (
     ReviewIn,
     SignedUrl,
 )
-from app.services import certificate_revocation, evidence_albums, notifications, portfolio
+from app.services import certificate_revocation, class_folder, evidence_albums, notifications, portfolio
+from app.services.locales import LOCALE_PATTERN
 
 router = APIRouter(prefix="/api/v1/portfolio", tags=["portfolio"])
 
@@ -75,6 +77,30 @@ async def get_enrollment(
     db: AsyncSession = Depends(get_db),
 ):
     return await portfolio.get_detail(db, current_user, enrollment_id)
+
+
+@router.get(
+    "/enrollments/{enrollment_id}/folder.pdf",
+    response_class=Response,
+    responses={200: {"content": {"application/pdf": {}}}},
+)
+async def class_folder_pdf(
+    enrollment_id: uuid.UUID,
+    locale: str | None = Query(None, pattern=LOCALE_PATTERN, max_length=35),
+    photos: bool = True,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> Response:
+    """The whole folder of a class, to print. For whoever may read the enrollment; drawn on every
+    request and stored nowhere. `photos=0`: the photos are counted, not included."""
+    folder = await class_folder.load_folder(db, current_user, enrollment_id, locale=locale, photos=photos)
+    # After the refusals: a 403 or a 404 costs nobody a download.
+    FOLDER_PDF_LIMIT.hit(current_user.id)
+    body = await class_folder.build_folder(db, folder)
+    return Response(body, media_type="application/pdf", headers={
+        "Cache-Control": "no-store",
+        "Content-Disposition": f'attachment; filename="{class_folder.folder_filename(folder)}"',
+    })
 
 
 @router.delete("/enrollments/{enrollment_id}", status_code=status.HTTP_204_NO_CONTENT)

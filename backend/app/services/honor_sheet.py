@@ -671,9 +671,13 @@ def wrap(text: str, font: str, size: float, width: float, first_width: float | N
             lines.append(current)
             current = ""
         while _width(word, font, size) > limit() and len(word) > 1:
-            cut = len(word) - 1
-            while cut > 1 and _width(word[:cut], font, size) > limit():
-                cut -= 1
+            cut, high = 1, len(word) - 1  # longest prefix that fits, at least one character
+            while cut < high:
+                mid = (cut + high + 1) // 2
+                if _width(word[:mid], font, size) <= limit():
+                    cut = mid
+                else:
+                    high = mid - 1
             lines.append(word[:cut])
             word = word[cut:]
         current = word
