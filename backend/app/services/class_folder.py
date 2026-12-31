@@ -13,6 +13,7 @@ import uuid
 from dataclasses import dataclass
 from datetime import date, datetime
 from io import BytesIO
+from pathlib import PurePosixPath
 from typing import Callable
 
 from fastapi import HTTPException, status
@@ -21,6 +22,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import ClubMembership, ClubUnit, Evidence, RequirementProgress, User
+from app.rate_limit import FOLDER_PDF_LIMIT
 from app.schemas.portfolio import EnrollmentDetail, RequirementOut
 from app.security import utcnow
 from app.services import evidence_albums, memberships, portfolio, private_storage
@@ -31,7 +33,13 @@ logger = logging.getLogger(__name__)
 
 PHOTO_MAX_PX = 1000
 PHOTO_JPEG_QUALITY = 72
-PHOTO_MAX_PIXELS = 24_000_000
+# By the size in the header, before decoding: what adds at most about 100 MB to the process.
+# A JPEG counts whole, although most are decoded at a fraction: the decoder of a progressive one,
+# or of one with a scan per colour, holds every coefficient. The web sends 2000 px at most.
+JPEG_MAX_PIXELS = 12_200_000
+CMYK_MAX_PIXELS = 9_000_000
+PNG_MAX_PIXELS = 6_000_000
+WEBP_MAX_PIXELS = 4_200_000
 MAX_PHOTOS = 200
 PHOTOS_PER_REQUIREMENT = 6
 # For all the photos of a folder together, from the first one.
@@ -42,7 +50,14 @@ FOLDER_NOT_AVAILABLE = "folder_not_available"
 
 LANGUAGES = ("es", "en", "pt")
 
+# 503: another folder is being drawn.
+FOLDER_BUSY = "folder_busy"
+TURN_WAIT_SECONDS = 20.0
+BUSY_RETRY_SECONDS = 30
+
 _one_at_a_time = asyncio.Semaphore(1)
+# Who is waiting for a folder, or having it drawn.
+_under_way: set[uuid.UUID] = set()
 
 
 # ----------------------------------------------------------------------------
@@ -219,18 +234,22 @@ def _sections(
 # ----------------------------------------------------------------------------
 # Photos
 # ----------------------------------------------------------------------------
+def _max_pixels(image: Image.Image) -> int:
+    if image.mode == "CMYK":
+        return CMYK_MAX_PIXELS
+    # Some phones write their JPEG as an MPO, which is what is left.
+    return {"PNG": PNG_MAX_PIXELS, "WEBP": WEBP_MAX_PIXELS}.get(image.format, JPEG_MAX_PIXELS)
+
+
 def shrink_photo(raw: bytes) -> bytes:
     """`raw` upright, on white, at most PHOTO_MAX_PX on its longest side, as a JPEG without any
     metadata. ValueError when it is not an image or is too large to decode here."""
     try:
         with Image.open(BytesIO(raw), formats=("JPEG", "PNG", "WEBP")) as image:
-            full = image.width * image.height
-            # A JPEG can be decoded at a fraction of its size; the others leave this as it was.
-            image.draft("RGB", (PHOTO_MAX_PX, PHOTO_MAX_PX))
-            # Not a progressive one: the decoder holds every coefficient of the full size.
-            pixels = full if image.info.get("progressive") else image.width * image.height
-            if pixels > PHOTO_MAX_PIXELS:
+            if image.width * image.height > _max_pixels(image):
                 raise ValueError("the photo is too large")
+            # Faster for a JPEG; the others ignore it.
+            image.draft("RGB", (PHOTO_MAX_PX, PHOTO_MAX_PX))
             mode = "RGBA" if image.has_transparency_data else "RGB"
             photo = image if image.mode == mode else image.convert(mode)
             photo.thumbnail((PHOTO_MAX_PX, PHOTO_MAX_PX))
@@ -250,7 +269,7 @@ class PhotoReader:
 
     def __init__(
         self,
-        read: Callable[[str, int], bytes] = private_storage.get_object,
+        read: Callable[[str, int, float], bytes] = private_storage.get_object,
         clock: Callable[[], float] = time.monotonic,
     ):
         self._read = read
@@ -259,11 +278,14 @@ class PhotoReader:
         self._started: float | None = None
 
     @property
+    def _seconds_left(self) -> float:
+        spent = self._clock() - self._started if self._started is not None else 0.0
+        return PHOTO_BUDGET_SECONDS - spent
+
+    @property
     def exhausted(self) -> bool:
         """No more photos for this folder: too many, or too long."""
-        if self._asked >= MAX_PHOTOS:
-            return True
-        return self._started is not None and self._clock() - self._started >= PHOTO_BUDGET_SECONDS
+        return self._asked >= MAX_PHOTOS or self._seconds_left <= 0
 
     def __call__(self, key: str) -> bytes | None:
         """Blocking. None when the photo could not be read."""
@@ -271,22 +293,48 @@ class PhotoReader:
             self._started = self._clock()
         self._asked += 1
         try:
-            return shrink_photo(self._read(key, private_storage.MAX_IMAGE_SIZE_BYTES))
+            raw = self._read(key, private_storage.MAX_IMAGE_SIZE_BYTES, self._seconds_left)
+            return shrink_photo(raw)
         except (private_storage.PrivateStorageError, private_storage.PrivateStorageNotConfigured, ValueError) as exc:
-            logger.warning("class folder: photo %s left out: %s", key, exc)
+            # The evidence alone: the rest of the key names the member's account.
+            logger.warning("class folder: evidence %s left out: %s", PurePosixPath(key).stem, exc)
             return None
 
 
 # ----------------------------------------------------------------------------
 # The PDF
 # ----------------------------------------------------------------------------
-async def build_folder(db: AsyncSession, data: FolderData) -> bytes:
-    """The PDF. Ends the transaction of `db`: its connection goes back before the wait."""
+def _busy() -> HTTPException:
+    return HTTPException(
+        status.HTTP_503_SERVICE_UNAVAILABLE, FOLDER_BUSY, headers={"Retry-After": str(BUSY_RETRY_SECONDS)}
+    )
+
+
+async def build_folder(db: AsyncSession, user_id: uuid.UUID, data: FolderData) -> bytes:
+    """The PDF, for `user_id`. Ends the transaction of `db`: its connection goes back before the
+    wait. 503 when the turn does not come, or this person already has a folder under way; 429
+    past their hourly limit, which counts only the folders that are drawn."""
     from app.services import class_folder_pdf  # it draws the dataclasses of this module
 
     await db.rollback()
-    async with _one_at_a_time:
-        return await asyncio.to_thread(class_folder_pdf.render_folder_pdf, data, PhotoReader())
+    if user_id in _under_way:
+        raise _busy()
+    _under_way.add(user_id)
+    try:
+        # Nobody waits for a turn they may not use. One folder at a time per person: what is
+        # free now is still free when the turn comes.
+        FOLDER_PDF_LIMIT.check(user_id)
+        try:
+            await asyncio.wait_for(_one_at_a_time.acquire(), TURN_WAIT_SECONDS)
+        except TimeoutError:
+            raise _busy() from None
+        try:
+            FOLDER_PDF_LIMIT.hit(user_id)
+            return await asyncio.to_thread(class_folder_pdf.render_folder_pdf, data, PhotoReader())
+        finally:
+            _one_at_a_time.release()
+    finally:
+        _under_way.discard(user_id)
 
 
 def folder_filename(data: FolderData) -> str:

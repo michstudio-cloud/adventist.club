@@ -7,8 +7,10 @@ folder is drawn here, from photos read on the spot and never kept. Same R2 crede
 as `storage.py`, other bucket.
 """
 import logging
+import time
 import uuid
 from dataclasses import dataclass
+from typing import Callable
 
 import anyio
 
@@ -26,6 +28,7 @@ GET_EXPIRES_SECONDS = 5 * 60
 # The evidence album shows up to four photos per honor: a page the member browses for a
 # while, so its links live longer than the single "open this file" link above.
 ALBUM_GET_EXPIRES_SECONDS = 15 * 60
+READ_PIECE_BYTES = 64 * 1024
 
 # content type -> (evidence kind, stored extension). The extension comes from the
 # validated MIME type, never from a client-supplied file name.
@@ -142,21 +145,30 @@ def head_object(key: str) -> StoredObject | None:
     return StoredObject(size_bytes=int(found.get("ContentLength") or 0), content_type=content_type)
 
 
-def get_object(key: str, limit: int) -> bytes:
-    """Blocking. PrivateStorageError when the object is missing, does not arrive or weighs more
-    than `limit` (of which no more than one byte extra is read)."""
+def get_object(
+    key: str, limit: int, seconds: float, clock: Callable[[], float] = time.monotonic
+) -> bytes:
+    """Blocking. PrivateStorageError when the object is missing, takes longer than `seconds` or
+    weighs more than `limit` (of which no more than one byte extra is read)."""
     bucket = _bucket()
+    ends = clock() + seconds
+    data = bytearray()
     try:
-        body = get_reader().get_object(Bucket=bucket, Key=key)["Body"]
-        try:
-            data = body.read(limit + 1)
-        finally:
-            body.close()
+        # `read1` returns after each read of the socket; `read` would wait for every byte asked
+        # for, and an object that trickles in would restart the client's timeout for ever.
+        with get_reader().get_object(Bucket=bucket, Key=key)["Body"] as body:
+            while len(data) <= limit:
+                if clock() >= ends:
+                    raise TimeoutError("the object did not arrive in time")
+                piece = body.read1(min(READ_PIECE_BYTES, limit + 1 - len(data)))
+                if not piece:
+                    break
+                data += piece
     except Exception as exc:
         raise PrivateStorageError("No se pudo leer el archivo") from exc
     if len(data) > limit:
         raise PrivateStorageError("El archivo es demasiado grande")
-    return data
+    return bytes(data)
 
 
 def delete_object(key: str) -> None:

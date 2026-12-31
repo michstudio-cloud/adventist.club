@@ -1,6 +1,8 @@
 """Carpeta de la clase — the whole folder as one PDF (D2, D7, D8)."""
 import asyncio
+import logging
 import re
+import struct
 import threading
 import time
 import uuid
@@ -8,7 +10,7 @@ from datetime import date
 from io import BytesIO
 
 import pytest
-from PIL import Image
+from PIL import Image, ImageFile
 from pypdf import PdfReader
 
 from app.config import settings
@@ -67,6 +69,11 @@ async def _folder(client, viewer, enrollment_id, **params):
                             headers=viewer["headers"] if viewer else None)
 
 
+def _assert_busy(response) -> None:
+    assert (response.status_code, response.json()["detail"]) == (503, "folder_busy")
+    assert int(response.headers["Retry-After"]) > 0
+
+
 # ----------------------------------------------------------------------------
 # Pieces, without a database
 # ----------------------------------------------------------------------------
@@ -94,7 +101,7 @@ def _photos(count: int) -> tuple[FolderPhoto, ...]:
 
 def _reader() -> PhotoReader:
     """A different photo for every key: one drawn twice is stored once in a PDF."""
-    return PhotoReader(read=lambda key, limit: jpeg(400 + len(key) + ord(key[0]), 300))
+    return PhotoReader(read=lambda key, limit, seconds: jpeg(400 + len(key) + ord(key[0]), 300))
 
 
 def test_shrink_photo():
@@ -105,12 +112,46 @@ def test_shrink_photo():
             shrink_photo(raw)
 
 
-def test_a_progressive_photo_has_no_cheap_draft():
-    """The decoder keeps every coefficient of a progressive JPEG: its full size counts."""
-    out = BytesIO()
-    Image.new("RGB", (6000, 5000)).save(out, "JPEG", progressive=True)
-    with pytest.raises(ValueError):
-        shrink_photo(out.getvalue())
+def _scans(width: int, height: int) -> bytes:
+    """A baseline JPEG of one grey with a scan per colour, as no `progressive` flag tells."""
+    def segment(marker: int, body: bytes) -> bytes:
+        return b"\xff" + bytes([marker]) + struct.pack(">H", len(body) + 2) + body
+
+    frame = struct.pack(">BHHB", 8, height, width, 3) + b"".join(bytes([c, 0x11, 0]) for c in (1, 2, 3))
+    out = b"\xff\xd8" + segment(0xDB, b"\0" + b"\1" * 64) + segment(0xC0, frame)
+    for table in (0x00, 0x10):                           # one code, the bit 0: nothing but zeros
+        out += segment(0xC4, bytes([table, 1, *[0] * 15, 0]))
+    blocks = -(-width // 8) * -(-height // 8)
+    for colour in (1, 2, 3):
+        out += segment(0xDA, bytes([1, colour, 0, 0, 63, 0])) + bytes(-(-blocks * 2 // 8))
+    return out + b"\xff\xd9"
+
+
+def _saved(kind: str, mode: str = "RGB", **options):
+    def build(width: int, height: int) -> bytes:
+        out = BytesIO()
+        Image.new(mode, (width, height)).save(out, kind, **options)
+        return out.getvalue()
+    return build
+
+
+@pytest.mark.parametrize("build, too_large", [
+    pytest.param(_saved("WEBP", "RGBA"), (2100, 2001), id="webp"),
+    pytest.param(_saved("PNG", "RGBA"), (3000, 2001), id="png-alpha"),
+    pytest.param(_saved("JPEG", progressive=True), (4100, 3000), id="jpeg-progressive"),
+    pytest.param(_saved("JPEG"), (4100, 3000), id="jpeg-baseline"),
+    pytest.param(_scans, (4100, 3000), id="jpeg-baseline-scans"),
+    pytest.param(_saved("JPEG", "CMYK"), (3100, 3000), id="jpeg-cmyk"),
+])
+def test_each_format_has_its_limit(monkeypatch, build, too_large):
+    decoded = []
+    load = ImageFile.ImageFile.load
+    monkeypatch.setattr(ImageFile.ImageFile, "load", lambda self: decoded.append(1) or load(self))
+    with pytest.raises(ValueError) as refused:
+        shrink_photo(build(*too_large))
+    assert str(refused.value.__cause__) == "the photo is too large" and decoded == []
+    small = Image.open(BytesIO(shrink_photo(build(2000, 2000))))
+    assert small.size == (1000, 1000) and decoded
 
 
 def test_shrink_photo_turns_and_flattens():
@@ -126,23 +167,45 @@ def test_shrink_photo_turns_and_flattens():
 
 def test_the_reader_stops_at_its_budget():
     now = [0.0]
-    reader = PhotoReader(read=lambda key, limit: jpeg(40, 30), clock=lambda: now[0])
+    reader = PhotoReader(read=lambda key, limit, seconds: jpeg(40, 30), clock=lambda: now[0])
     assert reader("a") and not reader.exhausted
     now[0] = 45.1
     assert reader.exhausted
 
 
 def test_the_reader_stops_at_200_and_survives_failures():
-    def broken(key, limit):
+    def broken(key, limit, seconds):
         raise private_storage.PrivateStorageError("down")
     reader = PhotoReader(read=broken, clock=lambda: 0.0)
     assert [reader(str(n)) for n in range(200)] == [None] * 200 and reader.exhausted
 
 
+def test_the_reader_gives_what_is_left_of_its_budget():
+    now, given = [100.0], []
+
+    def slow(key, limit, seconds):
+        given.append(seconds)
+        now[0] += 30
+        return jpeg(40, 30)
+
+    reader = PhotoReader(read=slow, clock=lambda: now[0])
+    assert reader("a") and reader("b") and reader.exhausted
+    assert given == [45.0, 15.0]
+
+
+def test_a_failure_does_not_log_whose_photo_it_is(caplog):
+    user, enrollment, evidence = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+    reader = PhotoReader(read=lambda key, limit, seconds: b"not an image")
+    with caplog.at_level(logging.WARNING):
+        assert reader(private_storage.build_key(user, enrollment, evidence, "image/jpeg")) is None
+    assert str(evidence) in caplog.text
+    assert str(user) not in caplog.text and str(enrollment) not in caplog.text
+
+
 def test_past_the_budget_the_photos_are_counted():
     now = [0.0]
 
-    def slow(key, limit):
+    def slow(key, limit, seconds):
         now[0] += 30
         return jpeg(40 + int(key), 30)
 
@@ -171,6 +234,18 @@ def test_long_answers_and_emojis(monkeypatch, fonts):
     assert "Fuimos al río" in text and "y volvimos" in text and "Contar el paseo" in text
     for wrong in ("■", "\x00", "😀", "\u200d"):
         assert wrong not in text
+
+
+@pytest.mark.parametrize("language, title, line", [
+    ("es", "Respuesta", "La respuesta está en la plataforma"),
+    ("en", "Answer", "The answer is on the platform"),
+    ("pt", "Resposta", "A resposta está na plataforma"),
+])
+def test_an_answer_of_emojis_is_not_lost(language, title, line):
+    text, _ = _read(render_folder_pdf(_data(_requirement(note="😀🎉"), language=language), _reader()))
+    assert title in text.splitlines() and line in text
+    text, _ = _read(render_folder_pdf(_data(_requirement(note=" \n "), language=language), _reader()))
+    assert title not in text.splitlines()
 
 
 def test_an_answer_keeps_its_lines():
@@ -388,15 +463,67 @@ async def test_one_folder_at_a_time(client, factory, folder_r2, monkeypatch):  #
 
 
 @requires_db
+async def test_the_wait_for_a_turn_ends(client, factory, folder_r2, monkeypatch, limits_on):  # noqa: F811
+    w = await class_world(factory, "turn")
+    card = await enroll_class(client, w["a1"], w["program"])
+    monkeypatch.setattr(class_folder_pdf, "render_folder_pdf", lambda data, photos: b"%PDF-")
+    monkeypatch.setattr(class_folder, "TURN_WAIT_SECONDS", 0.01)
+    async with class_folder._one_at_a_time:
+        for _ in range(11):
+            _assert_busy(await _folder(client, w["a1"], card["id"]))
+    # nothing was counted, and both the turn and the person are free again
+    for _ in range(10):
+        assert (await _folder(client, w["a1"], card["id"])).status_code == 200
+    assert (await _folder(client, w["a1"], card["id"])).status_code == 429
+
+
+@requires_db
+async def test_one_folder_under_way_per_person(client, factory, folder_r2, monkeypatch, limits_on):  # noqa: F811
+    w = await class_world(factory, "person")
+    card = await enroll_class(client, w["a1"], w["program"])
+    drawing, finish = threading.Event(), threading.Event()
+
+    def draw(data, photos):
+        drawing.set()
+        finish.wait(timeout=10)
+        return b"%PDF-"
+
+    monkeypatch.setattr(class_folder_pdf, "render_folder_pdf", draw)
+    first = asyncio.create_task(_folder(client, w["a1"], card["id"]))
+    try:
+        assert await asyncio.to_thread(drawing.wait, 10)
+        for _ in range(11):
+            _assert_busy(await _folder(client, w["a1"], card["id"]))
+    finally:
+        finish.set()
+    assert (await first).status_code == 200
+    for _ in range(9):                                   # the first one counted, the refusals did not
+        assert (await _folder(client, w["a1"], card["id"])).status_code == 200
+    assert (await _folder(client, w["a1"], card["id"])).status_code == 429
+
+
+@requires_db
+async def test_a_failed_drawing_frees_the_turn(client, factory, folder_r2, monkeypatch):  # noqa: F811
+    w = await class_world(factory, "crash")
+    card = await enroll_class(client, w["a1"], w["program"])
+
+    def draw(data, photos):
+        raise RuntimeError("boom")
+
+    with monkeypatch.context() as broken:
+        broken.setattr(class_folder_pdf, "render_folder_pdf", draw)
+        with pytest.raises(RuntimeError):
+            await _folder(client, w["a1"], card["id"])
+    assert (await _folder(client, w["a1"], card["id"])).status_code == 200
+
+
+@requires_db
 async def test_ten_downloads_an_hour_per_person(client, factory, monkeypatch, limits_on):  # noqa: F811
     w = await class_world(factory, "ten")
     card = await enroll_class(client, w["a1"], w["program"])
     honor = await _enroll(client, w["a1"], await _honor(factory, "diez"))
 
-    async def build(db, data):
-        return b"%PDF-"
-
-    monkeypatch.setattr(class_folder, "build_folder", build)
+    monkeypatch.setattr(class_folder_pdf, "render_folder_pdf", lambda data, photos: b"%PDF-")
     assert (await _folder(client, w["a1"], honor["id"])).status_code == 404
     assert (await _folder(client, w["a2"], card["id"])).status_code == 403
     for _ in range(10):

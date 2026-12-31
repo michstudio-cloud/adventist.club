@@ -76,6 +76,8 @@ LABELS = {
                 "HOURS": "Cumplido con horas aprobadas", "EXAM": "Cumplido con un examen"},
         "hours": "Horas aprobadas: {hours}",
         "answer": "Respuesta", "remark": "Observación", "photos": "Fotos", "documents": "Adjuntos",
+        "answer_hidden": "La respuesta está en la plataforma",
+        "remark_hidden": "La observación está en la plataforma",
         "document": "Documento PDF",
         "failed": "No se pudo cargar la foto",
         "more": "{n} más en la plataforma",
@@ -98,6 +100,8 @@ LABELS = {
                 "HOURS": "Met with approved hours", "EXAM": "Met with an exam"},
         "hours": "Approved hours: {hours}",
         "answer": "Answer", "remark": "Remark", "photos": "Photos", "documents": "Attachments",
+        "answer_hidden": "The answer is on the platform",
+        "remark_hidden": "The remark is on the platform",
         "document": "PDF document",
         "failed": "The photo could not be loaded",
         "more": "{n} more on the platform",
@@ -120,6 +124,8 @@ LABELS = {
                 "HOURS": "Cumprido com horas aprovadas", "EXAM": "Cumprido com uma prova"},
         "hours": "Horas aprovadas: {hours}",
         "answer": "Resposta", "remark": "Observação", "photos": "Fotos", "documents": "Anexos",
+        "answer_hidden": "A resposta está na plataforma",
+        "remark_hidden": "A observação está na plataforma",
         "document": "Documento PDF",
         "failed": "Não foi possível carregar a foto",
         "more": "mais {n} na plataforma",
@@ -212,10 +218,12 @@ class _FolderRenderer(_SheetRenderer):
             self.text(x, self.y - leading / 2 - size * 0.36, line, font, size, color)
             self.y -= leading
 
-    def titled(self, title: str, value: str) -> None:
-        """A small title and its text, never the title alone at the end of a page."""
-        if not value:
+    def titled(self, title: str, raw: str | None, hidden: str) -> None:
+        """A small title and its text, never the title alone at the end of a page. `hidden`: what
+        to say when there is a text and the font has none of it."""
+        if not (raw and raw.strip()):
             return
+        value = self.printable(raw) or hidden
         self.ensure(5 + SMALL_LEADING + LEADING)
         self.y -= 5
         self.eyebrow(title)
@@ -296,12 +304,13 @@ class _FolderRenderer(_SheetRenderer):
 
         for line, color in self.outcome(r):
             self.write(MARGIN_X + INDENT, line, size=8.5, leading=12.5, color=color)
-        self.titled(labels["answer"], self.printable(r.note))
-        self.titled(labels["remark"], self.printable(r.review_note))
+        self.titled(labels["answer"], r.note, labels["answer_hidden"])
+        self.titled(labels["remark"], r.review_note, labels["remark_hidden"])
         if r.photos:
             self.draw_photos(r.photos)
         self.titled(labels["documents"], "\n".join(
-            " ".join(self.printable(name).split()) or labels["document"] for name in r.documents))
+            " ".join(self.printable(name).split()) or labels["document"] for name in r.documents),
+            labels["document"])
         self.y -= 11
 
     def outcome(self, r: FolderRequirement) -> list[tuple[str, Color]]:

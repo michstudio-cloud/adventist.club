@@ -105,15 +105,15 @@ def test_get_object_reads_the_private_bucket(configured, monkeypatch):
             return {"Body": BytesIO(b"12345")}
 
     monkeypatch.setattr(private_storage, "get_reader", lambda: Fake())
-    assert private_storage.get_object("evidence/u/e/x.jpg", 5) == b"12345"
+    assert private_storage.get_object("evidence/u/e/x.jpg", 5, 45) == b"12345"
     assert calls == [("evidence-test", "evidence/u/e/x.jpg")]
     with pytest.raises(private_storage.PrivateStorageError):
-        private_storage.get_object("evidence/u/e/x.jpg", 4)
+        private_storage.get_object("evidence/u/e/x.jpg", 4, 45)
     with pytest.raises(private_storage.PrivateStorageError):
-        private_storage.get_object("evidence/u/e/missing.jpg", 5)
+        private_storage.get_object("evidence/u/e/missing.jpg", 5, 45)
     monkeypatch.setattr(settings, "R2_PRIVATE_BUCKET_NAME", None)
     with pytest.raises(private_storage.PrivateStorageNotConfigured):
-        private_storage.get_object("evidence/u/e/x.jpg", 5)
+        private_storage.get_object("evidence/u/e/x.jpg", 5, 45)
 
 
 def test_the_reader_does_not_wait_long(configured):
@@ -125,3 +125,27 @@ def test_the_reader_does_not_wait_long(configured):
         assert config.retries["total_max_attempts"] == 1
     finally:
         storage.get_reader_client.cache_clear()
+
+
+def test_get_object_does_not_wait_for_a_trickle(configured, monkeypatch):
+    """One byte every four seconds never trips the client's own timeout."""
+    now, closed = [0.0], []
+
+    class Trickle(BytesIO):
+        def read1(self, size=-1):
+            now[0] += 4
+            return super().read1(1)
+
+        def close(self):
+            closed.append(now[0])
+            super().close()
+
+    class Fake:
+        def get_object(self, Bucket, Key):
+            return {"Body": Trickle(b"x" * 100)}
+
+    monkeypatch.setattr(private_storage, "get_reader", lambda: Fake())
+    with pytest.raises(private_storage.PrivateStorageError):
+        private_storage.get_object("evidence/u/e/x.jpg", 1000, 10, clock=lambda: now[0])
+    assert closed[0] == 12                               # the piece that crossed the deadline
+    assert private_storage.get_object("evidence/u/e/x.jpg", 1000, 1000, clock=lambda: now[0]) == b"x" * 100

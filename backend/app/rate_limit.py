@@ -170,7 +170,12 @@ class AddressLimit(KeyedLimit):
 
 
 class PersonLimit(KeyedLimit):
-    """One limit per signed-in person, whatever their address, counted by the route itself."""
+    """One limit per signed-in person, whatever their address, counted by the code it protects."""
+
+    def check(self, user_id: uuid.UUID) -> None:
+        """429 (with Retry-After) once the window is used up. Counts nothing."""
+        if not self._available(str(user_id)):
+            raise too_many_requests(self._retry_after(str(user_id)))
 
     def hit(self, user_id: uuid.UUID) -> None:
         """Count one request; 429 (with Retry-After) once the window is used up."""

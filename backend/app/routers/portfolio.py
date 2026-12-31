@@ -13,7 +13,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.db import get_db
 from app.deps import get_current_user
 from app.models import User
-from app.rate_limit import FOLDER_PDF_LIMIT
 from app.schemas.portfolio import (
     CertificateIssue,
     CertificateOut,
@@ -94,9 +93,7 @@ async def class_folder_pdf(
     """The whole folder of a class, to print. For whoever may read the enrollment; drawn on every
     request and stored nowhere. `photos=0`: the photos are counted, not included."""
     folder = await class_folder.load_folder(db, current_user, enrollment_id, locale=locale, photos=photos)
-    # After the refusals: a 403 or a 404 costs nobody a download.
-    FOLDER_PDF_LIMIT.hit(current_user.id)
-    body = await class_folder.build_folder(db, folder)
+    body = await class_folder.build_folder(db, current_user.id, folder)
     return Response(body, media_type="application/pdf", headers={
         "Cache-Control": "no-store",
         "Content-Disposition": f'attachment; filename="{class_folder.folder_filename(folder)}"',
