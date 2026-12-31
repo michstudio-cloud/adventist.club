@@ -378,6 +378,25 @@ class EvidenceAlbum(BaseModel):
     updated_at: datetime
 
 
+class AlbumProgram(BaseModel):
+    """The class of a folder: `ProgramRef` without its `kind`, which is not the folder's."""
+
+    id: str
+    slug: str
+    name: str
+    # The slug of its ministry.
+    ministry: str | None
+    image_url: str | None
+
+
+class EvidenceFolder(EvidenceAlbum):
+    """An album when the classes were asked for too: `honor` or `program`, as `kind` says."""
+
+    kind: Literal["honor", "class"]
+    honor: AlbumHonor | None
+    program: AlbumProgram | None
+
+
 class EvidenceItem(EvidencePreview):
     requirement_description: str | None
     # The requirement's status: PENDING | SUBMITTED | COMPLETE | INCOMPLETE.

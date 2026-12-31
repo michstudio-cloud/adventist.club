@@ -5,6 +5,7 @@ Thin on purpose: validate, call app/services/portfolio.py, serialise. Rules, sta
 transitions, permissions and audit rows all live in the service.
 """
 import uuid
+from typing import Literal
 
 from fastapi import APIRouter, BackgroundTasks, Depends, Query, Request, Response, status
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -22,6 +23,7 @@ from app.schemas.portfolio import (
     EnrollmentSummary,
     EvidenceAlbum,
     EvidenceCreate,
+    EvidenceFolder,
     EvidenceItem,
     EvidenceOut,
     EvidenceUpload,
@@ -160,17 +162,22 @@ async def enrollment_evidence(
     return await evidence_albums.enrollment_evidence(db, current_user, enrollment_id)
 
 
-@router.get("/albums", response_model=list[EvidenceAlbum])
+# In this order: without `kind` only the second model fits, and the answer is the one of always.
+@router.get("/albums", response_model=list[EvidenceFolder] | list[EvidenceAlbum])
 async def evidence_album_list(
     response: Response,
     user_id: uuid.UUID | None = Query(None),
+    include: Literal["classes"] | None = Query(None),
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
     """Álbum de evidencias: one folder per honor in progress or earned, newest activity
-    first. Another person's only under the portfolio's rule, and 404 (never 403) otherwise."""
+    first; with `include=classes`, one per class too. Another person's only under the
+    portfolio's rule, and 404 (never 403) otherwise."""
     response.headers["Cache-Control"] = "no-store"
-    return await evidence_albums.albums_of(db, current_user, user_id)
+    return await evidence_albums.albums_of(
+        db, current_user, user_id, classes=include == "classes"
+    )
 
 
 @router.delete("/evidences/{evidence_id}", status_code=status.HTTP_204_NO_CONTENT)
