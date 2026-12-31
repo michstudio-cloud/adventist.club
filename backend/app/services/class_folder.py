@@ -44,10 +44,19 @@ WEBP_MAX_PIXELS = 4_200_000
 # has 10, or 18 in CMYK; the rest is room for what the count takes for a scan (`shrink_photo`),
 # such as those of the thumbnail a camera leaves inside.
 JPEG_MAX_SCANS = 40
+# Pillow keeps an object per metadata segment (APP0 to APP15, and comments) while it opens the
+# file: ten megabytes of empty ones took 290 MB. A camera writes a few dozen at most, but the
+# count is blind (`shrink_photo`), and the bytes of a profile, a thumbnail or a clip hold one of
+# these 17 pairs by chance every 4 KB: 2 000 leaves room for some 7 MB of them.
+JPEG_SEGMENTS = tuple(bytes((0xFF, marker)) for marker in (*range(0xE0, 0xF0), 0xFE))
+JPEG_MAX_SEGMENTS = 2000
 MAX_PHOTOS = 200
 PHOTOS_PER_REQUIREMENT = 6
 # For all the photos of a folder together, from the first one.
 PHOTO_BUDGET_SECONDS = 45.0
+# For the photos embedded in a folder together, already shrunk; the last one may cross it.
+# ReportLab holds about four copies of them while it saves: 24 MB of photos add about 100 MB.
+PHOTO_BUDGET_BYTES = 24_000_000
 
 # 404: the enrollment is in an honor.
 FOLDER_NOT_AVAILABLE = "folder_not_available"
@@ -249,11 +258,15 @@ def shrink_photo(raw: bytes) -> bytes:
     """`raw` upright, on white, at most PHOTO_MAX_PX on its longest side, as a JPEG without any
     metadata. ValueError when it is not an image or is too large to decode here."""
     try:
-        # Counted blindly, on purpose: no scan starts without these two bytes, so this may count
-        # too many and never too few, and there is no structure to read otherwise than the decoder.
-        # Only in a JPEG (what Pillow takes for one): elsewhere the pair means nothing.
-        if raw.startswith(b"\xff\xd8\xff") and raw.count(b"\xff\xda") > JPEG_MAX_SCANS:
-            raise ValueError("the photo has too many scans")
+        # Counted blindly, on purpose: no scan or segment starts without its two bytes, so this
+        # may count too many and never too few, and there is no structure to read otherwise than
+        # the decoder. The data of a scan never holds them: there a 0xFF is followed by a zero or
+        # a restart. Only in a JPEG (what Pillow takes for one): elsewhere the pairs mean nothing.
+        if raw.startswith(b"\xff\xd8\xff"):
+            if raw.count(b"\xff\xda") > JPEG_MAX_SCANS:
+                raise ValueError("the photo has too many scans")
+            if sum(raw.count(pair) for pair in JPEG_SEGMENTS) > JPEG_MAX_SEGMENTS:
+                raise ValueError("the photo has too many segments")
         with Image.open(BytesIO(raw), formats=("JPEG", "PNG", "WEBP")) as image:
             if image.width * image.height > _max_pixels(image):
                 raise ValueError("the photo is too large")
@@ -284,6 +297,7 @@ class PhotoReader:
         self._read = read
         self._clock = clock
         self._asked = 0
+        self._given = 0
         self._started: float | None = None
 
     @property
@@ -293,8 +307,12 @@ class PhotoReader:
 
     @property
     def exhausted(self) -> bool:
-        """No more photos for this folder: too many, or too long."""
-        return self._asked >= MAX_PHOTOS or self._seconds_left <= 0
+        """No more photos for this folder: too many, too heavy together, or too long."""
+        return (
+            self._asked >= MAX_PHOTOS
+            or self._given >= PHOTO_BUDGET_BYTES
+            or self._seconds_left <= 0
+        )
 
     def __call__(self, key: str) -> bytes | None:
         """Blocking. None when the photo could not be read."""
@@ -303,11 +321,13 @@ class PhotoReader:
         self._asked += 1
         try:
             raw = self._read(key, private_storage.MAX_IMAGE_SIZE_BYTES, self._seconds_left)
-            return shrink_photo(raw)
+            photo = shrink_photo(raw)
         except (private_storage.PrivateStorageError, private_storage.PrivateStorageNotConfigured, ValueError) as exc:
             # The evidence alone: the rest of the key names the member's account.
             logger.warning("class folder: evidence %s left out: %s", PurePosixPath(key).stem, exc)
             return None
+        self._given += len(photo)
+        return photo
 
 
 # ----------------------------------------------------------------------------

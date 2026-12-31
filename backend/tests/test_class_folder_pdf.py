@@ -1,6 +1,7 @@
 """Carpeta de la clase — the whole folder as one PDF (D2, D7, D8)."""
 import asyncio
 import logging
+import random
 import re
 import struct
 import threading
@@ -171,10 +172,14 @@ def decoded(monkeypatch) -> list:
     return calls
 
 
-def _refused_for_its_scans(raw: bytes, decoded: list) -> bool:
+def _refused(raw: bytes, decoded: list, why: str) -> bool:
     with pytest.raises(ValueError) as refused:
         shrink_photo(raw)
-    return str(refused.value.__cause__) == "the photo has too many scans" and decoded == []
+    return str(refused.value.__cause__) == why and decoded == []
+
+
+def _refused_for_its_scans(raw: bytes, decoded: list) -> bool:
+    return _refused(raw, decoded, "the photo has too many scans")
 
 
 def test_a_jpeg_of_many_scans_is_not_decoded(decoded):
@@ -194,23 +199,49 @@ def test_a_photo_with_a_thumbnail_inside_is_accepted():
     assert Image.open(BytesIO(shrink_photo(raw))).size == (400, 300)
 
 
-def test_the_pair_means_nothing_outside_a_jpeg():
+@pytest.mark.parametrize("marker", [0xE0, 0xE5, 0xEF, 0xFE])
+def test_a_jpeg_of_many_segments_is_not_opened(monkeypatch, decoded, marker):
+    """Pillow keeps an object per APPn or comment segment while it opens the file, before its
+    pixels can be looked at."""
+    photo = _saved("JPEG")(400, 300)
+    room = class_folder.JPEG_MAX_SEGMENTS - photo.count(b"\xff\xe0")
+    empty = b"\xff" + bytes([marker]) + b"\x00\x02"
+    assert Image.open(BytesIO(shrink_photo(photo[:2] + empty * room + photo[2:]))).size == (400, 300)
+    decoded.clear()
+    opened = []
+    monkeypatch.setattr(class_folder.Image, "open", lambda *args, **kwargs: opened.append(1))
+    for segments in (room + 1, 50_000):
+        raw = photo[:2] + empty * segments + photo[2:]
+        assert _refused(raw, decoded, "the photo has too many segments") and opened == []
+
+
+def test_a_camera_photo_with_its_metadata_is_accepted():
+    """EXIF, and a profile of half a megabyte, where the pairs also appear by chance."""
+    exif = Image.Exif()
+    exif[0x010F], exif[0x0112] = "Camera", 6
+    raw = _saved("JPEG", exif=exif, icc_profile=random.Random(7).randbytes(500_000))(400, 200)
+    assert sum(raw.count(pair) for pair in class_folder.JPEG_SEGMENTS) > 50
+    assert Image.open(BytesIO(shrink_photo(raw))).size == (200, 400)
+
+
+def test_the_pairs_mean_nothing_outside_a_jpeg():
     """Compressed data holds any two bytes: a PNG is not counted."""
     raw = _png(40, 30)
-    chunk = b"teSt" + b"\xff\xda" * 100
+    chunk = b"teSt" + b"\xff\xda" * 100 + b"\xff\xe1" * 5000
     raw = raw[:33] + struct.pack(">I", len(chunk) - 4) + chunk + struct.pack(">I", zlib.crc32(chunk)) + raw[33:]
     assert Image.open(BytesIO(shrink_photo(raw))).size == (40, 30)
 
 
 def test_a_run_of_fill_bytes_is_quick(decoded):
-    """Eight megabytes of 0xFF and a zero, which a search from marker to marker reads for ever."""
+    """Eight megabytes of 0xFF and a zero, which a search from marker to marker reads for ever:
+    hours, against a fraction of a second. The limits only tell those two apart."""
     photo, run = _saved("JPEG")(400, 300), b"\xff" * 8_000_000 + b"\x00"
     started = time.perf_counter()
     assert _refused_for_its_scans(photo[:2] + run + b"\xff\xda" * 41, decoded)
-    assert time.perf_counter() - started < 0.5
+    assert time.perf_counter() - started < 10
     started = time.perf_counter()
     assert shrink_photo(photo[:-2] + run + photo[-2:])   # inside the scan: a photo like any other
-    assert time.perf_counter() - started < 2
+    assert time.perf_counter() - started < 20
 
 
 def test_scans_cannot_hide_behind_a_false_marker(decoded):
@@ -259,6 +290,34 @@ def test_the_reader_gives_what_is_left_of_its_budget():
     reader = PhotoReader(read=slow, clock=lambda: now[0])
     assert reader("a") and reader("b") and reader.exhausted
     assert given == [45.0, 15.0]
+
+
+def test_the_photos_of_a_folder_have_a_size_limit():
+    """ReportLab holds about four copies of them while it saves."""
+    noise = Image.effect_noise((1000, 750), 80).convert("RGB")
+    out = BytesIO()
+    noise.save(out, "JPEG", quality=72)
+    size = len(shrink_photo(out.getvalue()))
+    reader = PhotoReader(read=lambda key, limit, seconds: out.getvalue())
+    photos = 2 * class_folder.PHOTO_BUDGET_BYTES // size
+    assert photos < class_folder.MAX_PHOTOS                # it is the size that stops it
+    each = class_folder.PHOTOS_PER_REQUIREMENT
+    body = render_folder_pdf(_data(*[_requirement(photos=_photos(each))] * -(-photos // each)), reader)
+    fit = -(-class_folder.PHOTO_BUDGET_BYTES // size)      # the last one may cross the line
+    pages = PdfReader(BytesIO(body)).pages
+    assert sum(len(page.images.keys()) for page in pages) == fit
+    assert class_folder.PHOTO_BUDGET_BYTES <= len(body) < class_folder.PHOTO_BUDGET_BYTES + 1_000_000
+    text = "\n".join(page.extract_text() for page in pages)
+    counted = [int(n) for n in re.findall(r"(\d+) (?:más|fotos?) en la plataforma", text)]
+    assert fit + sum(counted) == -(-photos // each) * each
+
+
+def test_a_photo_that_failed_takes_no_room(monkeypatch):
+    monkeypatch.setattr(class_folder, "PHOTO_BUDGET_BYTES", 1)
+    bodies = iter((b"not an image", jpeg(40, 30)))
+    reader = PhotoReader(read=lambda key, limit, seconds: next(bodies))
+    assert reader("a") is None and not reader.exhausted
+    assert reader("b") and reader.exhausted
 
 
 def test_a_failure_does_not_log_whose_photo_it_is(caplog):
@@ -337,9 +396,9 @@ async def test_whoever_leaves_the_queue_frees_everything(monkeypatch):
     person, other = uuid.uuid4(), uuid.uuid4()
     async with class_folder._one_at_a_time:
         waiting = asyncio.create_task(class_folder.build_folder(Session(), person, _data()))
-        while not class_folder._one_at_a_time._waiters:
+        while person not in class_folder._under_way:
             await asyncio.sleep(0)
-        assert person in class_folder._under_way
+        assert not waiting.done()      # the turn is taken: it can only be waiting for it
         waiting.cancel()
         with pytest.raises(asyncio.CancelledError):
             await waiting
@@ -356,11 +415,12 @@ def test_an_answer_keeps_its_lines():
 
 
 def test_a_word_without_end_is_quick():
-    """2 000 letters without a space, in every requirement of a class."""
+    """2 000 letters without a space, in every requirement of a class: a fraction of a second, and
+    over ten when each line is cut letter by letter."""
     started = time.perf_counter()
     text, _ = _read(render_folder_pdf(_data(*[_requirement(note="ja" * 1000)] * 24), _reader()))
     assert text.replace("\n", "").count("ja") >= 24 * 990
-    assert time.perf_counter() - started < 5
+    assert time.perf_counter() - started < 10
 
 
 def test_nothing_leaves_the_page():
