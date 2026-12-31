@@ -2,17 +2,17 @@
 import uuid
 from datetime import date, timedelta
 
-from sqlalchemy import select
+from sqlalchemy import event, select
 
 from app import rbac
 from app.config import settings
-from app.db import SessionLocal
+from app.db import SessionLocal, engine
 from app.models import HonorEnrollment, Organization, RequirementProgress, User
 from app.people import is_minor_user, minor_condition
 from app.security import utcnow
 from app.services.portfolio import may_reopen
 from tests.conftest import fetch_all, module_factory, requires_db
-from tests.folder_helpers import class_world, enroll_class
+from tests.folder_helpers import ENROLLMENTS, class_world, enroll_class
 from tests.join_helpers import execute
 from tests.reach_helpers import into_unit, staff
 from tests.test_notifications import _inbox, mails  # noqa: F401 (mails: fixture)
@@ -27,7 +27,7 @@ from tests.test_portfolio import (  # noqa: F401 (r2: fixture)
 
 factory = module_factory("folderaccess")
 
-ENROLLMENTS, QUEUE = "/api/v1/portfolio/enrollments", "/api/v1/portfolio/review/queue"
+QUEUE = "/api/v1/portfolio/review/queue"
 PORTFOLIO_OF = "/api/v1/portfolio/users"
 
 
@@ -343,6 +343,13 @@ async def test_the_condition_and_the_function_agree(client, factory, monkeypatch
         assert await followed(key) == ids, key
 
 
+async def test_a_course_is_not_the_counselors():
+    actor = User(id=uuid.uuid4(), organization_id=uuid.uuid4())
+    enrollment = HonorEnrollment(user_id=uuid.uuid4(), program_id=uuid.uuid4(), mode="COURSE")
+    # `mode` alone answers: no session to ask anything else
+    assert await rbac.can_follow_class(None, actor, enrollment) is False
+
+
 @requires_db
 async def test_minor_condition_is_is_minor_user(factory):
     leap = date(2028, 2, 29)
@@ -373,6 +380,116 @@ async def test_minor_condition_is_is_minor_user(factory):
                                         (~minor_condition(today), set(ids) - minors)):
                 stmt = select(User.id).where(User.id.in_(ids), condition)
                 assert set((await db.execute(stmt)).scalars()) == expected, today
+
+
+# ----------------------------------------------------------------------------
+# The matrix: whose folder the viewer may open
+# ----------------------------------------------------------------------------
+async def _openable(client, viewer, w) -> dict[str, bool]:
+    """`can_open_folder` by user id, as `viewer` reads the matrix of the class."""
+    response = await client.get(
+        f"/api/v1/clubs/{w['club']['id']}/classes/{w['program']['id']}/matrix",
+        headers=viewer["headers"])
+    assert response.status_code == 200, response.text
+    return {m["user"]["id"]: m["can_open_folder"] for m in response.json()["members"]}
+
+
+@requires_db
+async def test_whose_folder_opens_from_the_matrix(client, factory):
+    w = await class_world(factory, "matrix")
+    leader = await staff(factory, "matrix-leader", w["club"], "CLUB_SECRETARY")
+    await _lead(w["up"], leader)
+    await into_unit(w["cou_a"], w["ua"])
+    for key in ("a1", "a2", "p1", "n1", "cou_a", "sec_a"):
+        await enroll_class(client, w[key], w["program"])
+
+    async def rows(viewer) -> dict[str, bool]:
+        seen = await _openable(client, viewer, w)
+        return {key: seen[w[key]["id"]] for key in ("a1", "a2", "p1", "n1", "cou_a", "sec_a")
+                if w[key]["id"] in seen}
+
+    adventurers = {"a1": True, "a2": True, "cou_a": True, "sec_a": True}
+    assert await rows(w["director"]) == {**adventurers, "p1": True, "n1": True}
+    assert await rows(w["dir_a"]) == adventurers
+    assert await rows(w["ins_a"]) == adventurers
+    # A counselor reads their units only; their own card is theirs to read.
+    assert await rows(w["cou_a"]) == {"a1": True, "cou_a": True}
+    # The whole club in the matrix, one unit in the folders.
+    assert await rows(leader) == {"a1": False, "a2": False, "p1": True, "n1": False,
+                                  "cou_a": False, "sec_a": False}
+    # No unit: nobody's folder but their own.
+    assert await rows(w["sec_a"]) == {"a1": False, "a2": False, "cou_a": False, "sec_a": True}
+
+
+@requires_db
+async def test_the_matrix_says_what_the_folder_answers(client, factory, monkeypatch):
+    w = await class_world(factory, "same")
+    cards = {}
+    for key in ("a1", "a2", "p1", "n1", "cou_a", "sec_a"):
+        cards[w[key]["id"]] = (await enroll_class(client, w[key], w["program"]))["id"]
+    leader = await staff(factory, "same-leader", w["club"], "CLUB_SECRETARY")
+    newcomer = await staff(factory, "same-newcomer", w["club"], "INSTRUCTOR", "adventurers")
+    await execute("UPDATE users SET verification_status = 'PENDING' WHERE id = :u",
+                  u=uuid.UUID(newcomer["id"]))
+    parent = await staff(factory, "same-parent", w["club"], "CLUB_SECRETARY")
+    for child in ("a1", "a2"):                    # `a2` is of age: it opens nothing
+        await execute("UPDATE users SET birth_date = :b WHERE id = :u", u=uuid.UUID(w[child]["id"]),
+                      b=date(1990, 1, 1) if child == "a2" else None)
+        await execute("INSERT INTO guardianships (guardian_id, child_id, consent_status)"
+                      " VALUES (:g, :c, 'APPROVED')",
+                      g=uuid.UUID(parent["id"]), c=uuid.UUID(w[child]["id"]))
+    await _lead(w["ua"], leader)
+    master = await factory.user("same-master", "MASTER_GC")
+    viewers = {**{key: w[key] for key in ("director", "dir_a", "ins_a", "cou_a", "cou_p", "sec_a", "admin")},
+               "leader": leader, "newcomer": newcomer, "parent": parent, "master": master}
+
+    async def agreed() -> dict[str, set[str]]:
+        opens = {}
+        for key, viewer in viewers.items():
+            seen = await _openable(client, viewer, w)
+            for user_id, expected in seen.items():
+                answer = await client.get(f"{ENROLLMENTS}/{cards[user_id]}", headers=viewer["headers"])
+                assert answer.status_code == (200 if expected else 403), (key, user_id)
+            opens[key] = {user_id for user_id, opened in seen.items() if opened}
+        return opens
+
+    opens = await agreed()
+    assert opens["leader"] == opens["parent"] == {w["a1"]["id"]}
+    assert opens["newcomer"] == set()
+    assert opens["master"] == opens["admin"] == opens["director"] == set(cards)
+    _enforce_letters(monkeypatch)                 # the secretary still sees the minor's row
+    assert (await agreed())["leader"] == set()
+
+
+@requires_db
+async def test_the_matrix_asks_the_same_for_any_number_of_members(client, factory):
+    w = await class_world(factory, "cost")
+    leader = await staff(factory, "cost-leader", w["club"], "CLUB_SECRETARY", "adventurers")
+    await _lead(w["ua"], leader)
+
+    async def statements(viewer, members: int) -> int:
+        seen = []
+
+        def count(conn, cursor, statement, *args):
+            seen.append(statement)
+
+        event.listen(engine.sync_engine, "before_cursor_execute", count)
+        try:
+            assert len(await _openable(client, viewer, w)) == members
+        finally:
+            event.remove(engine.sync_engine, "before_cursor_execute", count)
+        return len(seen)
+
+    for key in ("a1", "a2"):
+        await enroll_class(client, w[key], w["program"])
+    viewers = (w["dir_a"], leader, w["admin"])
+    few = [await statements(viewer, 2) for viewer in viewers]
+    for index in range(6):
+        person = await staff(factory, f"cost-{index}", w["club"], "STUDENT", "adventurers")
+        if index % 2:
+            await into_unit(person, w["ua"])
+        await enroll_class(client, person, w["program"])
+    assert [await statements(viewer, 8) for viewer in viewers] == few
 
 
 # ----------------------------------------------------------------------------
@@ -408,3 +525,17 @@ async def test_the_counselor_hears_in_the_bell_only(client, factory, mails):  # 
     await _sent(client, w["a1"], card, 4)
     [only] = await _inbox(client, w["ins_a"])
     assert (only["count"], only["link"]) == (4, "/panel")
+
+
+@requires_db
+async def test_no_notice_about_a_minor_without_the_letter(client, factory, mails, monkeypatch):  # noqa: F811
+    w = await class_world(factory, "hush")
+    await into_unit(w["a2"], w["ua"])
+    minor = await enroll_class(client, w["a1"], w["program"])
+    adult = await enroll_class(client, w["a2"], w["program"])
+    _enforce_letters(monkeypatch)
+    await _sent(client, w["a2"], adult)
+    before = await _inbox(client, w["cou_a"])
+    assert [(n["count"], n["link"]) for n in before] == [(1, f"/portfolio/enrollments/{adult['id']}")]
+    await _sent(client, w["a1"], minor)
+    assert await _inbox(client, w["cou_a"]) == before

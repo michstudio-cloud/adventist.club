@@ -1044,6 +1044,74 @@ async def followed_classes(
     return and_(*conditions)
 
 
+async def viewable_enrollments(
+    db: AsyncSession,
+    actor: User,
+    rows: list[tuple[HonorEnrollment, User]],
+    *,
+    reach: "Reach",
+) -> set[uuid.UUID]:
+    """`can_view_enrollment` for a page of live enrollments, each with its owner: the ids `actor`
+    may read, in a fixed number of queries. `reach`: the reach of `actor` in the club of the
+    page, already knowing the ministry of its people (`Reach.people`)."""
+    if is_master(actor):
+        return {enrollment.id for enrollment, _ in rows}
+    opened: set[uuid.UUID] = {e.id for e, owner in rows if owner.id == actor.id}
+
+    # `can_view_portfolio`: the hierarchy above the owner, or the staff of their club.
+    if is_admin_role(actor):
+        in_scope = {
+            organization_id: await org_in_user_scope(db, actor, organization_id)
+            for organization_id in {owner.organization_id for _, owner in rows}
+        }
+        opened |= {e.id for e, owner in rows if in_scope[owner.organization_id]}
+    elif club_staff_in_good_standing(actor):
+        handles_minors = may_handle_minors(actor)
+        for enrollment, owner in rows:
+            club = await member_club(db, owner)  # one row for the page: the session holds it
+            if (
+                club is not None
+                and club.id == actor.organization_id
+                and (handles_minors or not is_minor_user(owner))
+                and await _covers_member(db, actor, owner, reach)
+            ):
+                opened.add(enrollment.id)
+
+    # ...or a guardian with consent, while the child is a minor.
+    children = {
+        owner.id
+        for e, owner in rows
+        if e.id not in opened and (is_minor_user(owner) or owner.birth_date is None)
+    }
+    if children:
+        stmt = select(Guardianship.child_id).where(
+            Guardianship.guardian_id == actor.id,
+            Guardianship.child_id.in_(children),
+            Guardianship.consent_status == CONSENT_GRANTED,
+        )
+        wards = set((await db.execute(stmt)).scalars())
+        opened |= {e.id for e, owner in rows if owner.id in wards}
+
+    # `can_follow_class`: the counselor of the owner's unit.
+    closed = [e.id for e, _ in rows if e.id not in opened]
+    if closed and actor.organization_id is not None:
+        club = await db.get(Organization, actor.organization_id)
+        followed = await followed_classes(db, actor, club) if club is not None else None
+        if followed is not None:
+            stmt = (
+                select(HonorEnrollment.id)
+                .join(User, User.id == HonorEnrollment.user_id)
+                .where(HonorEnrollment.id.in_(closed), followed)
+            )
+            opened |= set((await db.execute(stmt)).scalars())
+
+    # The instructor of the course: a class has none today, so this asks nothing.
+    for enrollment, _ in rows:
+        if enrollment.id not in opened and await is_course_instructor(db, actor, enrollment):
+            opened.add(enrollment.id)
+    return opened
+
+
 def can_invest_in_club(actor: User, club: Organization) -> bool:
     """The investiture of a class is the director's act (spec A, D3): the director of THIS
     club in good standing, or MASTER_GC. `can_issue` still decides every enrollment."""

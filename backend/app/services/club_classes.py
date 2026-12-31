@@ -20,6 +20,7 @@ the classes of EVERY one of its ministries; a club that declares none is offered
 every ministry, and the screen warns about it.
 """
 import uuid
+from dataclasses import replace
 from datetime import date
 
 from fastapi import HTTPException, Request, status
@@ -54,6 +55,7 @@ from app.rbac import (
     led_unit_ids,
     may_sign_in_club,
     profile_is_minor,
+    viewable_enrollments,
     visible_avatar,
 )
 from app.reach import reach_of, with_people
@@ -343,7 +345,8 @@ async def matrix(
     unit_id: uuid.UUID | None,
 ) -> ClassMatrix:
     """Members (within the reader's reach) × requirements. A fixed number of queries,
-    whatever the members: reach, program with its requirements, members, progress."""
+    whatever the members: reach, program with its requirements, members, progress, and whose
+    folder the reader may open."""
     reading = await attendance.reading_scope(db, actor, club)
     if unit_id is not None:
         if reading.units is not None and unit_id not in reading.units:
@@ -416,6 +419,16 @@ async def matrix(
                 cells[enrollment_id][key] = progress_status
 
     hours = await _approved_hours(db, [row[2].id for row in members], requirement_rows)
+    openable = await viewable_enrollments(
+        db,
+        actor,
+        [(enrollment, member) for _, member, enrollment, *_ in members],
+        # The ministry of each member is in the row already: no lookup.
+        reach=replace(
+            reading.reach,
+            people={member.id: membership.ministry_id for membership, member, *_ in members},
+        ),
+    )
 
     out = []
     for membership, member, enrollment, unit_name, has_guardian in members:
@@ -436,6 +449,7 @@ async def matrix(
                 progress_pct=round(complete * 100 / len(row)) if row else 0,
                 cells=row,
                 hours=hours.get(enrollment.id, {}),
+                can_open_folder=enrollment.id in openable,
             )
         )
     return ClassMatrix(

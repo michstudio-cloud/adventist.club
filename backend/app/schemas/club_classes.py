@@ -133,6 +133,8 @@ class MatrixMember(BaseModel):
     cells: dict[str, ProgressStatus]
     # Only the `HOURS` requirements, by requirement id: «3 / 5 h» in the cell.
     hours: dict[str, MatrixQuantity] = Field(default_factory=dict)
+    # Whether the reader of the matrix may open THIS member's enrollment.
+    can_open_folder: bool
 
 
 class ClassMatrix(BaseModel):
