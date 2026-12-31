@@ -6,6 +6,7 @@ import struct
 import threading
 import time
 import uuid
+import zlib
 from datetime import date
 from io import BytesIO
 
@@ -156,35 +157,69 @@ def test_each_format_has_its_limit(monkeypatch, build, too_large):
 
 def _with_scans(scans: int) -> bytes:
     """A progressive JPEG of Pillow (10 scans) with its last scan repeated up to `scans`."""
-    photo = _saved("JPEG", progressive=True, comment=b"\xff\xda" * 50)(400, 300)
+    photo = _saved("JPEG", progressive=True)(400, 300)
     last = photo[photo.rindex(b"\xff\xda"):-2]
     return photo[:-2] + last * (scans - 10) + b"\xff\xd9"
 
 
-def test_a_jpeg_of_many_scans_is_not_decoded(monkeypatch):
-    """Each scan goes over the whole photo again: a small file could take minutes."""
-    decoded = []
+@pytest.fixture
+def decoded(monkeypatch) -> list:
+    """One entry per image that Pillow decodes."""
+    calls = []
     load = ImageFile.ImageFile.load
-    monkeypatch.setattr(ImageFile.ImageFile, "load", lambda self: decoded.append(1) or load(self))
+    monkeypatch.setattr(ImageFile.ImageFile, "load", lambda self: calls.append(1) or load(self))
+    return calls
+
+
+def _refused_for_its_scans(raw: bytes, decoded: list) -> bool:
+    with pytest.raises(ValueError) as refused:
+        shrink_photo(raw)
+    return str(refused.value.__cause__) == "the photo has too many scans" and decoded == []
+
+
+def test_a_jpeg_of_many_scans_is_not_decoded(decoded):
+    """Each scan goes over the whole photo again: a small file could take minutes."""
     for scans in (class_folder.JPEG_MAX_SCANS + 1, 5000):
-        with pytest.raises(ValueError) as refused:
-            shrink_photo(_with_scans(scans))
-        assert str(refused.value.__cause__) == "the photo has too many scans" and decoded == []
-    # what Pillow writes, whose comment holds the bytes of 50 markers, and the last one allowed
+        assert _refused_for_its_scans(_with_scans(scans), decoded)
     for scans in (10, class_folder.JPEG_MAX_SCANS):
         assert Image.open(BytesIO(shrink_photo(_with_scans(scans)))).size == (400, 300)
 
 
-def test_scans_are_counted_as_the_decoder_finds_them():
-    scan = b"\xff\xda\x00\x02"
-    for body, scans in (
-        (scan + b"\x12\xff\x00\xda\xff\xd0\x34" + scan, 2),      # a stuffed byte, a restart
-        (scan + b"\xff\xff\xff\xda\x00\x02", 2),                 # fill bytes before a marker
-        (b"\xff\xc4\x00\x06" + scan + scan, 1),                   # inside a table
-        (b"stray" + scan + b"\xff\xd9" + scan, 1),                 # after the end
-        (b"\xff\xda", 1), (b"\xff\xc4\x00", 0), (b"\xff", 0),      # cut short
-    ):
-        assert class_folder._jpeg_scans(b"\xff\xd8" + body) == scans, body
+def test_a_photo_with_a_thumbnail_inside_is_accepted():
+    thumbnail = _saved("JPEG", progressive=True)(160, 120)
+    exif = b"Exif\x00\x00II*\x00\x08\x00\x00\x00" + struct.pack(
+        "<HHHIIHHIIHHIII", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0) + thumbnail
+    raw = _saved("JPEG", progressive=True, exif=exif)(400, 300)
+    assert raw.count(b"\xff\xda") == 20
+    assert Image.open(BytesIO(shrink_photo(raw))).size == (400, 300)
+
+
+def test_the_pair_means_nothing_outside_a_jpeg():
+    """Compressed data holds any two bytes: a PNG is not counted."""
+    raw = _png(40, 30)
+    chunk = b"teSt" + b"\xff\xda" * 100
+    raw = raw[:33] + struct.pack(">I", len(chunk) - 4) + chunk + struct.pack(">I", zlib.crc32(chunk)) + raw[33:]
+    assert Image.open(BytesIO(shrink_photo(raw))).size == (40, 30)
+
+
+def test_a_run_of_fill_bytes_is_quick(decoded):
+    """Eight megabytes of 0xFF and a zero, which a search from marker to marker reads for ever."""
+    photo, run = _saved("JPEG")(400, 300), b"\xff" * 8_000_000 + b"\x00"
+    started = time.perf_counter()
+    assert _refused_for_its_scans(photo[:2] + run + b"\xff\xda" * 41, decoded)
+    assert time.perf_counter() - started < 0.5
+    started = time.perf_counter()
+    assert shrink_photo(photo[:-2] + run + photo[-2:])   # inside the scan: a photo like any other
+    assert time.perf_counter() - started < 2
+
+
+def test_scans_cannot_hide_behind_a_false_marker(decoded):
+    """A restart interval, and in the data of a scan a reserved marker with a length of 65535."""
+    photo = _with_scans(class_folder.JPEG_MAX_SCANS + 1)
+    first = photo.index(b"\xff\xda")
+    data = first + 2 + int.from_bytes(photo[first + 2:first + 4], "big")
+    hidden = photo[:first] + b"\xff\xdd\x00\x04\x00\x01" + photo[first:data] + b"\xff\x02\xff\xff" + photo[data:]
+    assert _refused_for_its_scans(hidden, decoded)
 
 
 def test_shrink_photo_turns_and_flattens():

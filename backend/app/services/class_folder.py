@@ -8,7 +8,6 @@ held meanwhile, and each photo is read, shrunk and embedded before the next one 
 """
 import asyncio
 import logging
-import re
 import time
 import uuid
 from dataclasses import dataclass
@@ -41,9 +40,10 @@ JPEG_MAX_PIXELS = 12_200_000
 CMYK_MAX_PIXELS = 9_000_000
 PNG_MAX_PIXELS = 6_000_000
 WEBP_MAX_PIXELS = 4_200_000
-# The decoder goes over the whole photo once per scan, however small the file. An ordinary
-# progressive JPEG has 10.
-JPEG_MAX_SCANS = 20
+# The decoder goes over the whole photo once per scan, however small the file. A progressive JPEG
+# has 10, or 18 in CMYK; the rest is room for what the count takes for a scan (`shrink_photo`),
+# such as those of the thumbnail a camera leaves inside.
+JPEG_MAX_SCANS = 40
 MAX_PHOTOS = 200
 PHOTOS_PER_REQUIREMENT = 6
 # For all the photos of a folder together, from the first one.
@@ -245,33 +245,18 @@ def _max_pixels(image: Image.Image) -> int:
     return {"PNG": PNG_MAX_PIXELS, "WEBP": WEBP_MAX_PIXELS}.get(image.format, JPEG_MAX_PIXELS)
 
 
-# Any run of 0xFF and a code. In the data of a scan a 0xFF is followed by a zero, so it is no marker.
-_JPEG_MARKER = re.compile(rb"\xff+([^\x00\xff])")
-_SOS, _EOI = 0xDA, 0xD9
-_WITHOUT_LENGTH = {0x01, *range(0xD0, 0xD9)}            # TEM, the restarts and the start
-
-
-def _jpeg_scans(raw: bytes) -> int:
-    """How many scans the decoder would find: from marker to marker, over the inside of every
-    segment (a table or a comment may hold the same bytes), up to the end of the image."""
-    scans = position = 0
-    while (marker := _JPEG_MARKER.search(raw, position)) and marker[1][0] != _EOI:
-        position = marker.end()
-        scans += marker[1][0] == _SOS
-        if marker[1][0] not in _WITHOUT_LENGTH:
-            position += int.from_bytes(raw[position:position + 2], "big")
-    return scans
-
-
 def shrink_photo(raw: bytes) -> bytes:
     """`raw` upright, on white, at most PHOTO_MAX_PX on its longest side, as a JPEG without any
     metadata. ValueError when it is not an image or is too large to decode here."""
     try:
+        # Counted blindly, on purpose: no scan starts without these two bytes, so this may count
+        # too many and never too few, and there is no structure to read otherwise than the decoder.
+        # Only in a JPEG (what Pillow takes for one): elsewhere the pair means nothing.
+        if raw.startswith(b"\xff\xd8\xff") and raw.count(b"\xff\xda") > JPEG_MAX_SCANS:
+            raise ValueError("the photo has too many scans")
         with Image.open(BytesIO(raw), formats=("JPEG", "PNG", "WEBP")) as image:
             if image.width * image.height > _max_pixels(image):
                 raise ValueError("the photo is too large")
-            if image.format not in ("PNG", "WEBP") and _jpeg_scans(raw) > JPEG_MAX_SCANS:
-                raise ValueError("the photo has too many scans")
             # Faster for a JPEG; the others ignore it.
             image.draft("RGB", (PHOTO_MAX_PX, PHOTO_MAX_PX))
             mode = "RGBA" if image.has_transparency_data else "RGB"
