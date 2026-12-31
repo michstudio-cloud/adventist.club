@@ -167,6 +167,20 @@ def test_an_answer_too_long_is_not_read(started, monkeypatch):
     assert _gone(started[0])
 
 
+@pytest.mark.parametrize("reply", [
+    pytest.param(b"not a photo", id="nothing"),
+    pytest.param(b"", id="empty"),
+    pytest.param(_saved(Image.new("RGB", (30, 20)), "PNG"), id="png"),
+    pytest.param(jpeg(40, 30)[:100], id="cut"),
+])
+def test_an_answer_that_is_not_a_jpeg_costs_one_photo(started, reply):
+    bodies = [reply, jpeg(40, 30)]
+    reader = PhotoReader(read=lambda key, limit, seconds: bodies[int(key)], worker=_fake())
+    text, images = _read(render_folder_pdf(_data(_requirement(photos=_photos(2))), reader))
+    assert len(images) == 1 and text.count(FAILED) == 1
+    assert all(map(_gone, started))
+
+
 def test_a_process_that_cannot_start_costs_the_photo():
     reader = PhotoReader(read=lambda key, limit, seconds: b"", worker=PhotoWorker(("/nonexistent/python",)))
     assert reader("a") is None

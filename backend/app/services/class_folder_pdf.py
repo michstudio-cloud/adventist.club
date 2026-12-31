@@ -4,10 +4,12 @@ Letter, upright: a cover, then every section with its requirements (status and s
 member's answer, the reviewer's remark, photos three in a row, attached PDFs by name). Built on
 the pieces of the honor sheet (app/services/honor_sheet.py).
 """
+import logging
 import unicodedata
 from datetime import date
 from functools import lru_cache
 from io import BytesIO
+from pathlib import PurePosixPath
 
 from PIL import Image
 from reportlab.lib.colors import Color, HexColor
@@ -153,6 +155,9 @@ def _has(font: str, char: str) -> bool:
     return True
 
 
+logger = logging.getLogger(__name__)
+
+
 def _number(value: float) -> str:
     return f"{value:.2f}".rstrip("0").rstrip(".")
 
@@ -163,7 +168,7 @@ class _Jpeg(PDFImageXObject):
 
     def __init__(self, name: str, body: bytes):
         super().__init__(name)
-        with Image.open(BytesIO(body)) as image:
+        with Image.open(BytesIO(body), formats=("JPEG",)) as image:
             self.width, self.height = image.size
         self.colorSpace, self.bitsPerComponent = "DeviceRGB", 8
         self._filters = ("DCTDecode",)
@@ -384,17 +389,27 @@ class _FolderRenderer(_SheetRenderer):
             for line in wrap(value, self.regular, 7.5, width)
         ]
 
+    def jpeg(self, key: str) -> _Jpeg | None:
+        body = self.photos(key)
+        if body is None:
+            return None
+        try:
+            return _Jpeg(f"photo{self.embedded}", body)
+        except Exception as exc:    # what the photo's process gave is not to be trusted either
+            logger.warning("class folder: evidence %s is not a JPEG: %s", PurePosixPath(key).stem,
+                           type(exc).__name__)
+            return None
+
     def photo(self, photo: FolderPhoto, x: float, y: float, width: float) -> None:
         self.c.setFillColor(CARD)
         self.c.setStrokeColor(LINE)
         self.c.setLineWidth(0.6)
         self.c.rect(x, y, width, PHOTO_H, stroke=1, fill=1)
-        body = self.photos(photo.storage_key)
-        if body is None:
+        image = self.jpeg(photo.storage_key)
+        if image is None:
             self.text(x + width / 2, y + PHOTO_H / 2 - 3, self.labels["failed"], self.regular, 8, MUTED,
                       align="center")
             return
-        image = _Jpeg(f"photo{self.embedded}", body)
         self.embedded += 1
         self.c._doc.addForm(image.name, image)
         scale = min(width / image.width, PHOTO_H / image.height)

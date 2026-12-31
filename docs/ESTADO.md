@@ -999,7 +999,8 @@ Plan: `docs/superpowers/plans/2026-12-30-carpeta-de-la-clase-backend.md`. Rama `
   arranca con la primera foto, atiende las siguientes y se cierra antes de guardar el PDF, o al fallar o cancelarse la
   petición.
   - Límites del proceso: 160 MB de memoria propia (`RLIMIT_DATA`, solo en Linux), 15 segundos de procesador por foto y 60 en
-    total, y ningún archivo ni conexión que abrir. No recibe las variables del servidor. Si a la máquina entera le falta
+    total, y ningún archivo ni conexión que abrir. Arranca sin las variables del servidor. **Limita recursos; no es un
+    aislamiento completo** (ver «Límites conocidos»). Si a la máquina entera le falta
     memoria, el sistema lo cierra a él antes que al API.
   - Espera por foto: lo que quede de los 45 segundos, 15 como mucho; una foto ya leída tiene al menos 3.
   - Si muere, se pasa de un límite, tarda de más o no puede leer la foto, se cierra, esa foto deja su recuadro, el PDF sale
@@ -1062,6 +1063,13 @@ comprobado. Vuelta atrás: publicar el API anterior; no queda nada que deshacer 
 - **El repartidor del canal vive en la memoria de UN proceso.** Con dos instancias o dos procesos, o mientras un despliegue
   solapa la versión vieja y la nueva, hay avisos que no llegan. Con más de uno hay que pasarlo a un repartidor compartido
   (Redis, por ejemplo). El turno del PDF y su límite por hora también viven en esa memoria.
+- **El proceso de las fotos limita recursos, no encierra a un atacante.** Pone tope a la memoria, el procesador, el tiempo y
+  el tamaño de los archivos, pero corre con el mismo usuario que el servidor: root en la imagen de producción, cuyo
+  `backend/Dockerfile` no tiene `USER`. Si una foto lograra ejecutar código dentro de la librería de imágenes, podría leer
+  del sistema las variables del servidor, mandarle señales o, donde el entorno lo permita, subirse sus propios límites.
+  También podría dejar un proceso hijo con la salida abierta, y el turno de las carpetas seguiría ocupado hasta que ese hijo
+  terminara. Una barrera más fuerte pide un usuario aparte sin privilegios o un filtro de llamadas al sistema; no está
+  hecha.
 - La dirección y los instructores reciben los avisos de todos los ministerios del club, no solo del suyo. Es solo un id.
 - Un consejero limitado a un ministerio recibe los avisos de los miembros de su unidad que son de otro ministerio, cuya
   carpeta no puede abrir. Es solo un id: al volver a pedir los datos, el API se lo niega.
