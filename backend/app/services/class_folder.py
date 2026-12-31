@@ -5,19 +5,22 @@
 
 The server is one small process, so one folder is drawn at a time, no database connection is
 held meanwhile, and each photo is read, shrunk and embedded before the next one is asked for.
+The bytes of a photo are never opened here: that is done by a process apart, with limits of its
+own (`PhotoWorker`, app/services/photo_worker.py).
 """
 import asyncio
 import logging
+import subprocess
+import sys
+import threading
 import time
 import uuid
 from dataclasses import dataclass
 from datetime import date, datetime
-from io import BytesIO
-from pathlib import PurePosixPath
-from typing import Callable
+from pathlib import Path, PurePosixPath
+from typing import Callable, Sequence
 
 from fastapi import HTTPException, status
-from PIL import Image, ImageOps
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -25,35 +28,23 @@ from app.models import ClubMembership, ClubUnit, Evidence, RequirementProgress, 
 from app.rate_limit import FOLDER_PDF_LIMIT
 from app.schemas.portfolio import EnrollmentDetail, RequirementOut
 from app.security import utcnow
-from app.services import evidence_albums, memberships, portfolio, private_storage
+from app.services import evidence_albums, memberships, photo_worker, portfolio, private_storage
 from app.services.locales import SOURCE_LOCALE
 from app.text import slugify
 
 logger = logging.getLogger(__name__)
 
-PHOTO_MAX_PX = 1000
-PHOTO_JPEG_QUALITY = 72
-# By the size in the header, before decoding: what adds at most about 100 MB to the process.
-# A JPEG counts whole, although most are decoded at a fraction: the decoder of a progressive one,
-# or of one with a scan per colour, holds every coefficient. The web sends 2000 px at most.
-JPEG_MAX_PIXELS = 12_200_000
-CMYK_MAX_PIXELS = 9_000_000
-PNG_MAX_PIXELS = 6_000_000
-WEBP_MAX_PIXELS = 4_200_000
-# The decoder goes over the whole photo once per scan, however small the file. A progressive JPEG
-# has 10, or 18 in CMYK; the rest is room for what the count takes for a scan (`shrink_photo`),
-# such as those of the thumbnail a camera leaves inside.
-JPEG_MAX_SCANS = 40
-# Pillow keeps an object per metadata segment (APP0 to APP15, and comments) while it opens the
-# file: ten megabytes of empty ones took 290 MB. A camera writes a few dozen at most, but the
-# count is blind (`shrink_photo`), and the bytes of a profile, a thumbnail or a clip hold one of
-# these 17 pairs by chance every 4 KB: 2 000 leaves room for some 7 MB of them.
-JPEG_SEGMENTS = tuple(bytes((0xFF, marker)) for marker in (*range(0xE0, 0xF0), 0xFE))
-JPEG_MAX_SEGMENTS = 2000
 MAX_PHOTOS = 200
 PHOTOS_PER_REQUIREMENT = 6
 # For all the photos of a folder together, from the first one.
 PHOTO_BUDGET_SECONDS = 45.0
+# For one photo inside its process, start included: what is left of the folder's seconds, up to
+# PHOTO_SECONDS (a third of them: the slowest photo that fits takes half a second), and never
+# less than PHOTO_LAST_SECONDS for one that has already been read.
+PHOTO_SECONDS = 15.0
+PHOTO_LAST_SECONDS = 3.0
+# A photo of 1000 x 1000 as a JPEG weighs a few hundred KB.
+PHOTO_MAX_BYTES = 3_000_000
 # For the photos embedded in a folder together, already shrunk; the last one may cross it.
 # ReportLab holds about four copies of them while it saves: 24 MB of photos add about 100 MB.
 PHOTO_BUDGET_BYTES = 24_000_000
@@ -247,55 +238,124 @@ def _sections(
 # ----------------------------------------------------------------------------
 # Photos
 # ----------------------------------------------------------------------------
-def _max_pixels(image: Image.Image) -> int:
-    if image.mode == "CMYK":
-        return CMYK_MAX_PIXELS
-    # Some phones write their JPEG as an MPO, which is what is left.
-    return {"PNG": PNG_MAX_PIXELS, "WEBP": WEBP_MAX_PIXELS}.get(image.format, JPEG_MAX_PIXELS)
+# `-s`, `-B`: no packages of the user, nothing written to the disk.
+WORKER_COMMAND = (sys.executable, "-s", "-B", "-m", photo_worker.__name__)
+# The folder that holds the package `app`.
+WORKER_FOLDER = Path(photo_worker.__file__).resolve().parents[2]
+# Everything it is given: the server's own variables hold its secrets.
+WORKER_ENV = {"LC_ALL": "C.UTF-8"}
 
 
-def shrink_photo(raw: bytes) -> bytes:
-    """`raw` upright, on white, at most PHOTO_MAX_PX on its longest side, as a JPEG without any
-    metadata. ValueError when it is not an image or is too large to decode here."""
-    try:
-        # Counted blindly, on purpose: no scan or segment starts without its two bytes, so this
-        # may count too many and never too few, and there is no structure to read otherwise than
-        # the decoder. The data of a scan never holds them: there a 0xFF is followed by a zero or
-        # a restart. Only in a JPEG (what Pillow takes for one): elsewhere the pairs mean nothing.
-        if raw.startswith(b"\xff\xd8\xff"):
-            if raw.count(b"\xff\xda") > JPEG_MAX_SCANS:
-                raise ValueError("the photo has too many scans")
-            if sum(raw.count(pair) for pair in JPEG_SEGMENTS) > JPEG_MAX_SEGMENTS:
-                raise ValueError("the photo has too many segments")
-        with Image.open(BytesIO(raw), formats=("JPEG", "PNG", "WEBP")) as image:
-            if image.width * image.height > _max_pixels(image):
-                raise ValueError("the photo is too large")
-            # Faster for a JPEG; the others ignore it.
-            image.draft("RGB", (PHOTO_MAX_PX, PHOTO_MAX_PX))
-            mode = "RGBA" if image.has_transparency_data else "RGB"
-            photo = image if image.mode == mode else image.convert(mode)
-            photo.thumbnail((PHOTO_MAX_PX, PHOTO_MAX_PX))
-            photo = ImageOps.exif_transpose(photo)
-        # A new image, so nothing of the original's metadata reaches the PDF.
-        flat = Image.new("RGB", photo.size, "white")
-        flat.paste(photo, mask=photo if photo.mode == "RGBA" else None)
-        out = BytesIO()
-        flat.save(out, "JPEG", quality=PHOTO_JPEG_QUALITY)
-        return out.getvalue()
-    except Exception as exc:  # Pillow raises almost anything on a broken file
-        raise ValueError("the photo cannot be read") from exc
+class PhotoWorker:
+    """`photo_worker.shrink_photo` in a process of its own: one at most, started when a photo
+    needs it and replaced after any failure. Used from one thread; `cancel` from any."""
+
+    def __init__(self, command: Sequence[str] = WORKER_COMMAND):
+        self._command = command
+        self._process: subprocess.Popen | None = None
+        self._cancelled = False
+
+    @property
+    def cancelled(self) -> bool:
+        return self._cancelled
+
+    def shrink(self, raw: bytes, seconds: float) -> bytes:
+        """Blocking, for `seconds` at most. ValueError when there is no photo to show."""
+        late = threading.Event()
+        timer = None
+        try:
+            process = self._running()
+
+            def stop() -> None:
+                late.set()
+                process.kill()
+
+            # Whatever this thread is waiting for in the pipes ends with the process.
+            timer = threading.Timer(seconds, stop)
+            timer.daemon = True
+            timer.start()
+            photo = self._ask(process, raw)
+        except (OSError, ValueError) as exc:
+            self.close()
+            if self._cancelled:
+                raise ValueError("the folder was cancelled") from exc
+            if late.is_set():
+                raise ValueError("the photo took too long") from exc
+            raise ValueError(str(exc)) from exc
+        except BaseException:
+            self.close()
+            raise
+        finally:
+            if timer is not None:
+                timer.cancel()
+        # The time ran out just after the answer: the next photo needs another process.
+        timer.join()
+        if late.is_set():
+            self.close()
+        return photo
+
+    def _running(self) -> subprocess.Popen:
+        if self._process is None:
+            self._process = subprocess.Popen(
+                self._command, cwd=WORKER_FOLDER, env=WORKER_ENV,
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            )
+        if self._cancelled:         # looked at once it is where `cancel` finds it
+            raise ValueError("the folder was cancelled")
+        return self._process
+
+    def _ask(self, process: subprocess.Popen, raw: bytes) -> bytes:
+        try:
+            process.stdin.write(photo_worker.LENGTH.pack(len(raw)))
+            process.stdin.write(raw)
+            process.stdin.flush()
+        except BrokenPipeError:
+            pass                    # it ended: there is no answer to read either
+        head = process.stdout.read(photo_worker.REPLY.size)
+        if len(head) == photo_worker.REPLY.size:
+            status, size = photo_worker.REPLY.unpack(head)
+            if size > PHOTO_MAX_BYTES:
+                raise ValueError("the photo's process gave a wrong answer")
+            body = process.stdout.read(size)
+            if len(body) == size:
+                if status == photo_worker.OK:
+                    return body
+                raise ValueError(f"the photo cannot be read ({body[:40].decode('ascii', 'replace')})")
+        raise ValueError(f"the photo's process ended ({process.wait()})")
+
+    def cancel(self) -> None:
+        """Ends the process without waiting for it, and there is no other after it. Whoever is in
+        `shrink` gets its ValueError; `close` is still theirs to call."""
+        self._cancelled = True
+        if (process := self._process) is not None:
+            process.kill()
+
+    def close(self) -> None:
+        """Ends the process, if there is one, and collects it."""
+        process, self._process = self._process, None
+        if process is None:
+            return
+        process.kill()
+        for pipe in (process.stdin, process.stdout):
+            try:
+                pipe.close()
+            except OSError:         # what was left to write has nobody to read it
+                pass
+        process.wait()
 
 
 class PhotoReader:
-    """The photos of ONE folder, one at a time, ready to embed."""
+    """The photos of ONE folder, one at a time, ready to embed. `close` it when it is done."""
 
     def __init__(
         self,
         read: Callable[[str, int, float], bytes] = private_storage.get_object,
         clock: Callable[[], float] = time.monotonic,
+        worker: PhotoWorker | None = None,
     ):
         self._read = read
         self._clock = clock
+        self._worker = worker or PhotoWorker()
         self._asked = 0
         self._given = 0
         self._started: float | None = None
@@ -307,9 +367,11 @@ class PhotoReader:
 
     @property
     def exhausted(self) -> bool:
-        """No more photos for this folder: too many, too heavy together, or too long."""
+        """No more photos for this folder: too many, too heavy together, too long, or nobody
+        waits for it."""
         return (
-            self._asked >= MAX_PHOTOS
+            self._worker.cancelled
+            or self._asked >= MAX_PHOTOS
             or self._given >= PHOTO_BUDGET_BYTES
             or self._seconds_left <= 0
         )
@@ -321,13 +383,21 @@ class PhotoReader:
         self._asked += 1
         try:
             raw = self._read(key, private_storage.MAX_IMAGE_SIZE_BYTES, self._seconds_left)
-            photo = shrink_photo(raw)
+            seconds = min(PHOTO_SECONDS, max(PHOTO_LAST_SECONDS, self._seconds_left))
+            photo = self._worker.shrink(raw, seconds)
         except (private_storage.PrivateStorageError, private_storage.PrivateStorageNotConfigured, ValueError) as exc:
             # The evidence alone: the rest of the key names the member's account.
             logger.warning("class folder: evidence %s left out: %s", PurePosixPath(key).stem, exc)
             return None
         self._given += len(photo)
         return photo
+
+    def cancel(self) -> None:
+        """From any thread: no more photos."""
+        self._worker.cancel()
+
+    def close(self) -> None:
+        self._worker.close()
 
 
 # ----------------------------------------------------------------------------
@@ -359,11 +429,29 @@ async def build_folder(db: AsyncSession, user_id: uuid.UUID, data: FolderData) -
             raise _busy() from None
         try:
             FOLDER_PDF_LIMIT.hit(user_id)
-            return await asyncio.to_thread(class_folder_pdf.render_folder_pdf, data, PhotoReader())
-        finally:
+            photos = PhotoReader()
+            drawing = asyncio.ensure_future(
+                asyncio.to_thread(class_folder_pdf.render_folder_pdf, data, photos)
+            )
+        except BaseException:
             _one_at_a_time.release()
-    finally:
+            raise
+    except BaseException:
         _under_way.discard(user_id)
+        raise
+
+    # The turn is the thread's: it goes on for a moment when the request is cancelled, and until
+    # then its photos may have a process.
+    def free(_: asyncio.Future) -> None:
+        _one_at_a_time.release()
+        _under_way.discard(user_id)
+
+    drawing.add_done_callback(free)
+    try:
+        return await asyncio.shield(drawing)
+    except asyncio.CancelledError:
+        photos.cancel()
+        raise
 
 
 def folder_filename(data: FolderData) -> str:

@@ -18,7 +18,7 @@ from pypdf import PdfReader
 from app.config import settings
 from app.db import engine
 from app.security import utcnow
-from app.services import class_folder, class_folder_pdf, private_storage
+from app.services import class_folder, class_folder_pdf, photo_worker, private_storage
 from app.services.class_folder import (
     FolderData,
     FolderPhoto,
@@ -26,9 +26,9 @@ from app.services.class_folder import (
     FolderSection,
     PhotoReader,
     folder_filename,
-    shrink_photo,
 )
 from app.services.class_folder_pdf import render_folder_pdf
+from app.services.photo_worker import shrink_photo
 from tests.conftest import module_factory, requires_db
 from tests.folder_helpers import (  # noqa: F401 (folder_r2: fixture)
     ENROLLMENTS,
@@ -184,9 +184,9 @@ def _refused_for_its_scans(raw: bytes, decoded: list) -> bool:
 
 def test_a_jpeg_of_many_scans_is_not_decoded(decoded):
     """Each scan goes over the whole photo again: a small file could take minutes."""
-    for scans in (class_folder.JPEG_MAX_SCANS + 1, 5000):
+    for scans in (photo_worker.JPEG_MAX_SCANS + 1, 5000):
         assert _refused_for_its_scans(_with_scans(scans), decoded)
-    for scans in (10, class_folder.JPEG_MAX_SCANS):
+    for scans in (10, photo_worker.JPEG_MAX_SCANS):
         assert Image.open(BytesIO(shrink_photo(_with_scans(scans)))).size == (400, 300)
 
 
@@ -204,12 +204,12 @@ def test_a_jpeg_of_many_segments_is_not_opened(monkeypatch, decoded, marker):
     """Pillow keeps an object per APPn or comment segment while it opens the file, before its
     pixels can be looked at."""
     photo = _saved("JPEG")(400, 300)
-    room = class_folder.JPEG_MAX_SEGMENTS - photo.count(b"\xff\xe0")
+    room = photo_worker.JPEG_MAX_SEGMENTS - photo.count(b"\xff\xe0")
     empty = b"\xff" + bytes([marker]) + b"\x00\x02"
     assert Image.open(BytesIO(shrink_photo(photo[:2] + empty * room + photo[2:]))).size == (400, 300)
     decoded.clear()
     opened = []
-    monkeypatch.setattr(class_folder.Image, "open", lambda *args, **kwargs: opened.append(1))
+    monkeypatch.setattr(photo_worker.Image, "open", lambda *args, **kwargs: opened.append(1))
     for segments in (room + 1, 50_000):
         raw = photo[:2] + empty * segments + photo[2:]
         assert _refused(raw, decoded, "the photo has too many segments") and opened == []
@@ -220,7 +220,7 @@ def test_a_camera_photo_with_its_metadata_is_accepted():
     exif = Image.Exif()
     exif[0x010F], exif[0x0112] = "Camera", 6
     raw = _saved("JPEG", exif=exif, icc_profile=random.Random(7).randbytes(500_000))(400, 200)
-    assert sum(raw.count(pair) for pair in class_folder.JPEG_SEGMENTS) > 50
+    assert sum(raw.count(pair) for pair in photo_worker.JPEG_SEGMENTS) > 50
     assert Image.open(BytesIO(shrink_photo(raw))).size == (200, 400)
 
 
@@ -246,7 +246,7 @@ def test_a_run_of_fill_bytes_is_quick(decoded):
 
 def test_scans_cannot_hide_behind_a_false_marker(decoded):
     """A restart interval, and in the data of a scan a reserved marker with a length of 65535."""
-    photo = _with_scans(class_folder.JPEG_MAX_SCANS + 1)
+    photo = _with_scans(photo_worker.JPEG_MAX_SCANS + 1)
     first = photo.index(b"\xff\xda")
     data = first + 2 + int.from_bytes(photo[first + 2:first + 4], "big")
     hidden = photo[:first] + b"\xff\xdd\x00\x04\x00\x01" + photo[first:data] + b"\xff\x02\xff\xff" + photo[data:]

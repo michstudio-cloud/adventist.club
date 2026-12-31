@@ -421,11 +421,15 @@ class _FolderRenderer(_SheetRenderer):
             self.new_page()
         for section in self.data.sections:
             self.section(section.name, section.requirements)
+        self.photos.close()         # its memory is free before `save` asks for more
         self.c.showPage()
         self.c.save()
         return self.out.getvalue()
 
 
 def render_folder_pdf(data: FolderData, photos: PhotoReader) -> bytes:
-    """Blocking: it reads the photos while it draws. Call it off the event loop."""
-    return _FolderRenderer(data, photos).render()
+    """Blocking: it reads the photos while it draws, and closes them. Call it off the event loop."""
+    try:
+        return _FolderRenderer(data, photos).render()
+    finally:
+        photos.close()

@@ -994,18 +994,35 @@ Plan: `docs/superpowers/plans/2026-12-30-carpeta-de-la-clase-backend.md`. Rama `
 - 10 descargas por persona y hora (429). Solo cuentan las que llegan a dibujarse.
 - Hasta 200 fotos por carpeta y 6 por requisito, y 45 segundos para todas las fotos juntas. Las que no entran se cuentan
   sin imagen.
-- Tope de píxeles por formato, mirado antes de abrir la foto: JPEG 12,2 millones, JPEG en CMYK 9, PNG 6 y WebP 4,2. Una
-  foto que lo pasa, está rota o no se puede leer deja su recuadro y el PDF sale igual.
-- Un JPEG con más de 2 000 segmentos de metadatos (APPn y comentarios) tampoco se abre, porque cada uno ocupa memoria antes
-  de poder mirar los píxeles. La cuenta es a ciegas y de más: en los bytes de un perfil o de una miniatura sale una pareja
-  por azar cada 4 KB, y el tope deja sitio para unos 7 MB de ellos.
+- **Cada foto se abre en un proceso aparte** (`services/photo_worker.py`; lo arranca `PhotoWorker`, en `class_folder.py`), no
+  en el del servidor: un archivo preparado de 1,4 MB podía pedir más de 400 MB y tirar el API entero. Es uno por carpeta;
+  arranca con la primera foto, atiende las siguientes y se cierra antes de guardar el PDF, o al fallar o cancelarse la
+  petición.
+  - Límites del proceso: 160 MB de memoria propia (`RLIMIT_DATA`, solo en Linux), 15 segundos de procesador por foto y 60 en
+    total, y ningún archivo ni conexión que abrir. No recibe las variables del servidor. Si a la máquina entera le falta
+    memoria, el sistema lo cierra a él antes que al API.
+  - Espera por foto: lo que quede de los 45 segundos, 15 como mucho; una foto ya leída tiene al menos 3.
+  - Si muere, se pasa de un límite, tarda de más o no puede leer la foto, se cierra, esa foto deja su recuadro, el PDF sale
+    igual y la siguiente foto estrena proceso.
+  - Al arrancar comprueba que el sistema aplica de verdad el límite de memoria. Si no, no abre ninguna foto: la carpeta sale
+    con todos los recuadros y el registro dice `the photo's process ended (3)`.
+- Se rechazan pronto, para no gastar los segundos de las demás: las fotos con más píxeles de la cuenta (JPEG 12,2 millones,
+  JPEG en CMYK 9, PNG 6 y WebP 4,2) y los JPEG con más de 40 barridos o 2 000 segmentos de metadatos. Las cuentas de los JPEG
+  son a ciegas y pueden contar de más.
 - **Tope de peso: 24 MB de fotos ya reducidas por carpeta.** Las que no entran se cuentan sin imagen, como las que pasan de
-  200 o de los 45 segundos. Medido en un ordenador de desarrollo (macOS), una carpeta llena suma unos 100 MB al proceso
-  mientras se guarda y sale en un PDF de unos 24 MB: 76 fotos de 319 KB, 60 de 402 KB o 56 de 435 KB. Sin el tope, 200
-  fotos de 319 KB sumaban 263 MB y 200 de 402 KB, 329 MB.
-- Medido en un ordenador de desarrollo, leyendo del disco y no de R2, con 60 fotos en 10 requisitos: 1,7 s con fotos de
-  2000 × 1500 y 3,1 s con fotos de 4000 × 3000; pico de memoria del proceso de unos 175 MB (unos 110 ya estaban ocupados
-  antes de empezar) y PDF de unos 10,5 MB. Se midió antes de añadir los topes de píxeles y no se repitió.
+  200 o de los 45 segundos. Sin él, 200 fotos de 402 KB sumaban 329 MB al proceso mientras se guardaba el PDF (medido en
+  macOS).
+- **Medido en Linux** (la imagen de `backend/Dockerfile` en un contenedor de 512 MB sin intercambio, arm64, 2 procesadores),
+  con la aplicación cargada, que ocupa unos 150 MB:
+  - Siete archivos preparados (tablas EXIF solapadas en JPEG, PNG y WebP, SOF repetidos, trozos de PNG vacíos y relleno en un
+    barrido): el servidor crece 1 MB como mucho. Cinco topan con el límite y dejan recuadro, con el proceso aparte en 161 a
+    164 MB; los otros dos caben y salen como fotos normales (119 y 51 MB). Antes, cuatro de los siete mataban al servidor.
+  - Una carpeta de 198 fotos que alterna grandes, pesadas y preparadas: PDF de 24 MB, servidor en 247 MB y contenedor en
+    428 MB como mucho. Antes, el servidor moría.
+  - 60 fotos: 2,7 s las de 2000 × 1500, 6,1 s las de 4000 × 3000 y 15,4 s esas mismas en progresivo, unos 0,5 s más que sin
+    el proceso aparte. Con medio procesador, 5,4, 12,1 y 30,9 s: unos 0,8 más.
+- **Sin comprobar:** la instancia real de producción (su procesador es de otra familia, y su memoria base con tráfico no se
+  ha medido) y la lectura de fotos del almacenamiento real. Tras publicar, descargar una carpeta con fotos y ver que salen.
 
 **El canal en vivo** (`services/live.py`, `routers/live.py`)
 
@@ -1035,8 +1052,8 @@ comprobado. Vuelta atrás: publicar el API anterior; no queda nada que deshacer 
 
 **Antes de publicar la web**
 
-- La respuesta más lenta del PDF ronda los 70 segundos: 20 esperando turno, 45 de fotos y el dibujo. La ruta de la web que
-  hace de proxy y la plataforma que está delante del API tienen que admitir una respuesta así de larga.
+- La respuesta más lenta del PDF ronda los 70 segundos: 20 esperando turno, hasta 48 de fotos y el dibujo. La ruta de la
+  web que hace de proxy y la plataforma que está delante del API tienen que admitir una respuesta así de larga.
 - Probar a través del proxy un PDF de más de 10 MB.
 - Probar una lectura real de R2 y una conexión en vivo de diez minutos.
 
