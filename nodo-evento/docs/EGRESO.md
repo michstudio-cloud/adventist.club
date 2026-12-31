@@ -92,6 +92,8 @@ usuario y su nombre completo (→ `MAC-NODO`). Modo `--procesos` (`ps`): sólo e
 - `nodo/tls/actual/privkey.pem` y `nodo/tls/ca-local/ca.key`: archivos `0600` (Caddy los monta; no pueden ir
   al Llavero). No salen de la Mac salvo en la preparación (la nube entrega el certificado sellado).
 - Caddy: `Authorization` y `Cookie` aparecen `REDACTED` en el registro; no se usa `log_credentials`.
-  La API (uvicorn) registra método, ruta y código; ninguna ruta lleva tokens salvo la del pase (`/p/evp_…`,
-  depurada al mostrarse).
+  La API (uvicorn) registra método, ruta y código; sólo dos direcciones llevan un
+  token: la del pase (`/p/evp_…`, depurada al mostrarse) y la del canal en vivo
+  (`/api/v1/live/stream?ticket=…`), que queda entera en el registro. Ese pase dura 60 segundos y sólo abre
+  el canal: no sirve como sesión.
 - `--prueba` no lee del Llavero real los secretos del dueño; `--secreto-prueba` compara sin mostrar.

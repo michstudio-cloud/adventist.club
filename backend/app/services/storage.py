@@ -136,10 +136,9 @@ def public_url(key: str) -> str:
     return f"{settings.R2_PUBLIC_URL.rstrip('/')}/{key}"
 
 
-@lru_cache(maxsize=1)
-def get_client():
-    """boto3 client for R2, created once. boto3 is imported lazily so the API
-    boots even where the storage integration is not used."""
+def _new_client(**config):
+    """boto3 is imported lazily so the API boots even where the storage integration is
+    not used."""
     if not settings.storage_configured:
         raise StorageNotConfigured("R2 credentials are not configured")
     import boto3
@@ -152,8 +151,21 @@ def get_client():
         aws_secret_access_key=settings.R2_SECRET_ACCESS_KEY,
         region_name="auto",
         # R2 only speaks SigV4; explicit so presigned URLs (private_storage.py) never fall back to V2.
-        config=Config(signature_version="s3v4"),
+        config=Config(signature_version="s3v4", **config),
     )
+
+
+@lru_cache(maxsize=1)
+def get_client():
+    """boto3 client for R2, created once."""
+    return _new_client()
+
+
+@lru_cache(maxsize=1)
+def get_reader_client():
+    """The same for whoever reads many objects inside one request: it gives up soon, instead of
+    waiting a minute and trying again."""
+    return _new_client(connect_timeout=3, read_timeout=8, retries={"total_max_attempts": 1})
 
 
 def _put_object(key: str, data: bytes, content_type: str) -> None:

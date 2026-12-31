@@ -14,6 +14,8 @@ Two rules it never breaks:
   * it never touches an honor enrollment, nor a frozen one (CERTIFIED / WITHDRAWN).
 """
 import uuid
+from collections.abc import Collection
+from datetime import date
 
 from fastapi import HTTPException, Request, status
 from sqlalchemy import select
@@ -21,8 +23,8 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db import violated_constraint
-from app.models import Honor, HonorEnrollment, RequirementProgress, User
-from app.services import curriculum
+from app.models import Honor, HonorEnrollment, ProgramRequirement, RequirementProgress, User
+from app.services import curriculum, live
 from app.services.audit import record_audit
 
 CERTIFIED, WITHDRAWN = "CERTIFIED", "WITHDRAWN"
@@ -103,6 +105,31 @@ async def sync(
         if changed:
             await portfolio.recompute_ready(db, enrollment)
     return changed
+
+
+async def stage_hours(
+    db: AsyncSession, user_ids: Collection[uuid.UUID], category: str, day: date
+) -> None:
+    """Approved activity of `category` done on `day` entered or left the sum of `user_ids`: the
+    live channel tells of the open enrollments that show it («3 / 5 h»), although no requirement
+    flips. One query for all of them, and nothing more for whoever has no such requirement."""
+    from app.services import activity
+
+    if not user_ids:
+        return
+    stmt = select(HonorEnrollment).where(
+        HonorEnrollment.user_id.in_(user_ids),
+        HonorEnrollment.status.in_(OPEN_STATUSES),
+        HonorEnrollment.program_id.in_(
+            select(ProgramRequirement.program_id).where(
+                ProgramRequirement.kind == curriculum.HOURS,
+                ProgramRequirement.activity_category == category,
+            )
+        ),
+    )
+    for enrollment in (await db.execute(stmt)).scalars().all():
+        if day >= activity.counts_from(enrollment):
+            await live.stage_enrollment(db, enrollment)
 
 
 async def _matching_achievement(

@@ -230,7 +230,8 @@ async def test_enroll_is_idempotent_and_pinned_to_version_and_locale(client, fac
     assert detail["status"] == "IN_PROGRESS" and detail["mode"] == "CLUB" and detail["locale"] == "en"
     assert detail["honor"] == {**detail["honor"], "id": honor["id"], "name": f"{honor['name']} (EN)"}
     assert detail["club"]["id"] == world["club_a"]["id"]
-    assert detail["permissions"] == {"is_owner": True, "can_review": False, "can_issue": False}
+    assert detail["permissions"] == {"is_owner": True, "can_review": False, "can_issue": False,
+                                     "can_view_portfolio": True}
     assert detail["counters"] == {"total": 3, "complete": 0, "submitted": 0, "incomplete": 0}
     assert [(r["position"], r["description"], r["is_practical"], r["status"]) for r in detail["requirements"]] == [
         (1, "EN requisito 1", False, "PENDING"), (2, "EN requisito 2", True, "PENDING"),
@@ -422,7 +423,8 @@ async def test_nobody_reviews_or_certifies_their_own_enrollment(client, factory,
     honor = await _honor(factory, "propia", theoretical=(True,))
 
     own = await _enroll(client, director, honor)                 # the director is a member of their own club
-    assert own["permissions"] == {"is_owner": True, "can_review": False, "can_issue": False}
+    assert own["permissions"] == {"is_owner": True, "can_review": False, "can_issue": False,
+                                  "can_view_portfolio": True}
     await _submit(client, director, own["id"], 1)
     assert (await _review(client, director, own["id"], 1)).status_code == 403
     assert (await _review(client, instructor, own["id"], 1)).status_code == 200              # someone else does

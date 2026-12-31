@@ -5,4 +5,5 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 COPY app ./app
 EXPOSE 8000
-CMD ["sh","-c","uvicorn app.main:app --host 0.0.0.0 --port $PORT"]
+# The live streams last 10 minutes: without a limit, a deploy would wait for them to end.
+CMD ["sh","-c","uvicorn app.main:app --host 0.0.0.0 --port $PORT --timeout-graceful-shutdown 10"]

@@ -42,12 +42,14 @@ from app.models import (
     User,
 )
 from app.rbac import (
+    can_follow_class,
     can_issue,
     can_review,
     can_view_enrollment,
     can_view_portfolio,
     club_staff_in_good_standing,
     course_author_in_good_standing,
+    followed_classes,
     is_course_instructor,
     is_master,
     member_club,
@@ -79,7 +81,7 @@ from app.schemas.portfolio import (
     UploadTarget,
 )
 from app.security import CLUB_DIRECTOR, utcnow
-from app.services import private_storage
+from app.services import live, private_storage
 # Bloque F: the requirement adapter (§1.1) and everything a program adds on top of block A.
 # Neither module imports this one at import time, so there is no cycle.
 from app.services import certificate_signatures, curriculum, memberships, programs
@@ -107,6 +109,9 @@ ACTIVE_ENROLLMENT_CONSTRAINTS = (
     ACTIVE_ENROLLMENT_CONSTRAINT,
     "honor_enrollments_user_program_active_key",
 )
+
+# 403: a counselor reopens only what they signed.
+REOPEN_NOT_ALLOWED = "reopen_not_allowed"
 
 ENROLLMENT, PROGRESS, EVIDENCE, CERTIFICATE = "ENROLLMENT", "REQUIREMENT_PROGRESS", "EVIDENCE", "CERTIFICATE"
 
@@ -181,11 +186,14 @@ async def _require_viewer(db: AsyncSession, actor: User, enrollment: HonorEnroll
         raise HTTPException(status.HTTP_403_FORBIDDEN, "No tienes permiso para ver este portafolio")
 
 
-async def _touch(db: AsyncSession, enrollment: HonorEnrollment) -> None:
-    """Every write re-reads the member's current club, so `club_id` is right when it freezes."""
+async def _touch(db: AsyncSession, enrollment: HonorEnrollment, *, announce: bool = True) -> None:
+    """Every write re-reads the member's current club, so `club_id` is right when it freezes,
+    and (`announce`) is told on the live channel once it commits."""
     club = await member_club(db, await db.get(User, enrollment.user_id))
     enrollment.club_id = club.id if club else None
     enrollment.updated_at = utcnow()
+    if announce:
+        await live.stage_enrollment(db, enrollment)
 
 
 # Bloque F · F3: the club's bulk acts refresh the enrollments they change with the same rule.
@@ -518,6 +526,7 @@ async def _detail(db: AsyncSession, actor: User, enrollment: HonorEnrollment) ->
     # Bloque F: label, kind, target, what satisfied it and the approved hours. Empty dict
     # on an honor enrollment, so block A's payload is byte for byte the one it was.
     extras = await programs.requirement_extras(db, enrollment, progress_rows, specs)
+    reviews, follows, course_reviewer = await _verdict_powers(db, actor, enrollment)
     requirements = []
     for p in progress_rows:
         source = text_by_id.get(p.program_requirement_id or p.requirement_id) or text_by_position.get(
@@ -540,12 +549,19 @@ async def _detail(db: AsyncSession, actor: User, enrollment: HonorEnrollment) ->
                 reviewed_at=p.reviewed_at,
                 review_note=p.review_note,
                 evidences=evidences.get(p.id, []),
+                can_reopen=may_reopen(
+                    actor, enrollment, p,
+                    reviews=reviews, follows=follows, course_reviewer=course_reviewer,
+                ),
             )
         )
     permissions = Permissions(
         is_owner=enrollment.user_id == actor.id,
-        can_review=await can_review(db, actor, enrollment),
+        can_review=reviews or follows,
         can_issue=await can_issue(db, actor, enrollment),
+        can_view_portfolio=await can_view_portfolio(
+            db, actor, await db.get(User, enrollment.user_id)
+        ),
     )
     return EnrollmentDetail(
         **summary.model_dump(),
@@ -667,6 +683,7 @@ async def stage_enrollment(
         for spec in requirements
     )
     await db.flush()
+    await live.stage_enrollment(db, enrollment)
     return enrollment
 
 
@@ -837,7 +854,7 @@ async def add_evidence(
     except private_storage.PrivateStorageNotConfigured:
         raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, private_storage.NOT_CONFIGURED_DETAIL)
     db.add(evidence)
-    await _touch(db, enrollment)
+    await _touch(db, enrollment, announce=False)  # nothing to see until the file is there
     await db.commit()
     return EvidenceUpload(evidence=_evidence_out(evidence), upload=UploadTarget(**upload))
 
@@ -938,7 +955,8 @@ async def _reviewer_scope(
 
     Two ways in, and a verified instructor attached to a club has both: the members of the
     club they staff (Bloque A), those of their ministry when they have one, and the
-    enrollments of the courses they teach (Bloque B).
+    enrollments of the courses they teach (Bloque B). Whoever staffs none but leads a unit
+    has the classes of its members (`followed_classes`).
     """
     if is_master(actor):
         return [], None
@@ -946,6 +964,10 @@ async def _reviewer_scope(
     if club is not None:
         reach = await reach_of(db, actor, club)
         arms.append(and_(User.organization_id == club.id, reach.where_person(User.id)))
+    elif (own_club := await member_club(db, actor)) is not None:
+        followed = await followed_classes(db, actor, own_club)
+        if followed is not None:
+            arms.append(followed)
     course_ids = await _taught_course_ids(db, actor)
     if course_ids:
         arms.append(HonorEnrollment.course_id.in_(course_ids))
@@ -1041,6 +1063,44 @@ async def review_queue(
     ]
 
 
+async def _verdict_powers(
+    db: AsyncSession, actor: User, enrollment: HonorEnrollment
+) -> tuple[bool, bool, bool]:
+    """-> (`reviews`, `follows`, `course_reviewer`) of `may_reopen`. `follows` is only asked
+    of whoever does not review: it adds nothing to the rest."""
+    reviews = await can_review(db, actor, enrollment)
+    follows = not reviews and await can_follow_class(db, actor, enrollment)
+    course_reviewer = is_master(actor) or await is_course_instructor(db, actor, enrollment)
+    return reviews, follows, course_reviewer
+
+
+def may_reopen(
+    actor: User,
+    enrollment: HonorEnrollment,
+    progress: RequirementProgress,
+    *,
+    reviews: bool,
+    follows: bool,
+    course_reviewer: bool,
+) -> bool:
+    """May `actor` send a COMPLETE requirement back? The one answer behind both `can_reopen`
+    and the verdict, so the button never promises what the verdict refuses.
+
+    `reviews`: `can_review`; `follows`: `can_follow_class`; `course_reviewer`: MASTER_GC or
+    the instructor of the course. The caller asks them once per request.
+    """
+    if progress.status != COMPLETE or enrollment.status in FROZEN:
+        return False
+    signed = progress.reviewed_by_id == actor.id
+    if reviews:
+        # D4a: in COURSE a COMPLETE is reopened only by whoever gave it, the instructor of
+        # the course (they sign the certificate) or MASTER_GC. A director who disagrees
+        # escalates instead of undoing. In CLUB, rule 4 of A applies unchanged.
+        return enrollment.mode != "COURSE" or signed or course_reviewer
+    # A counselor undoes their own signature only; what completed itself has no signer.
+    return follows and signed
+
+
 async def review_requirement(
     db: AsyncSession,
     actor: User,
@@ -1050,7 +1110,8 @@ async def review_requirement(
     request: Request | None,
 ) -> EnrollmentDetail:
     enrollment = await _get_enrollment(db, enrollment_id, lock=True)
-    if not await can_review(db, actor, enrollment):
+    reviews, follows, course_reviewer = await _verdict_powers(db, actor, enrollment)
+    if not (reviews or follows):
         own = enrollment.user_id == actor.id
         raise HTTPException(
             status.HTTP_403_FORBIDDEN,
@@ -1065,21 +1126,17 @@ async def review_requirement(
     reopening = progress.status == COMPLETE and payload.verdict == INCOMPLETE
     if progress.status != SUBMITTED and not reopening:
         raise HTTPException(status.HTTP_409_CONFLICT, "El requisito no está enviado a revisión")
-    if reopening and enrollment.mode == "COURSE":
-        # D4a: in COURSE a COMPLETE is reopened only by whoever gave it, the instructor of
-        # the course (they sign the certificate) or MASTER_GC. A director who disagrees
-        # escalates instead of undoing. In CLUB, rule 4 of A applies unchanged.
-        allowed = (
-            progress.reviewed_by_id == actor.id
-            or is_master(actor)
-            or await is_course_instructor(db, actor, enrollment)
+    if reopening and not may_reopen(
+        actor, enrollment, progress,
+        reviews=reviews, follows=follows, course_reviewer=course_reviewer,
+    ):
+        if not reviews:
+            raise HTTPException(status.HTTP_403_FORBIDDEN, REOPEN_NOT_ALLOWED)
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            "Este requisito lo completó otra persona; solo quien lo dictaminó o el"
+            " instructor del curso pueden reabrirlo",
         )
-        if not allowed:
-            raise HTTPException(
-                status.HTTP_409_CONFLICT,
-                "Este requisito lo completó otra persona; solo quien lo dictaminó o el"
-                " instructor del curso pueden reabrirlo",
-            )
     if payload.verdict == COMPLETE:
         await _require_not_exam(db, enrollment, position)
     if payload.verdict == COMPLETE and progress.is_practical:
@@ -1411,3 +1468,4 @@ async def recompute_ready(db: AsyncSession, enrollment: HonorEnrollment) -> None
     elif not all_complete and enrollment.status == READY:
         enrollment.status, enrollment.ready_at = IN_PROGRESS, None
     enrollment.updated_at = now
+    await live.stage_enrollment(db, enrollment)

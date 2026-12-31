@@ -12,6 +12,7 @@ import ipaddress
 import logging
 import math
 import time
+import uuid
 from collections import OrderedDict
 from datetime import datetime, timezone
 
@@ -168,6 +169,19 @@ class AddressLimit(KeyedLimit):
         self._hit(ip)
 
 
+class PersonLimit(KeyedLimit):
+    """One limit per signed-in person, whatever their address, counted by the code it protects."""
+
+    def check(self, user_id: uuid.UUID) -> None:
+        """429 (with Retry-After) once the window is used up. Counts nothing."""
+        if not self._available(str(user_id)):
+            raise too_many_requests(self._retry_after(str(user_id)))
+
+    def hit(self, user_id: uuid.UUID) -> None:
+        """Count one request; 429 (with Retry-After) once the window is used up."""
+        self._hit(str(user_id))
+
+
 class AccountLimit(KeyedLimit):
     """One per-account limit, e.g. `AccountLimit("login", settings.RATE_LIMIT_LOGIN_ACCOUNT)`."""
 
@@ -219,6 +233,9 @@ class DeviceLimit(KeyedLimit):
 
 # `GET /sites/resolve`, for callers that are not the web app's server.
 SITE_RESOLVE_LIMIT = AddressLimit("site-resolve", "30/minute")
+
+# `GET /portfolio/enrollments/{id}/folder.pdf`: each one reads and draws up to 200 photos.
+FOLDER_PDF_LIMIT = PersonLimit("folder-pdf", "10/hour")
 
 LOGIN_ACCOUNT_LIMIT = AccountLimit("login", settings.RATE_LIMIT_LOGIN_ACCOUNT)
 LOGIN_ACCOUNT_DEVICE_LIMIT = AccountDeviceLimit("login-device", settings.RATE_LIMIT_LOGIN_ACCOUNT_DEVICE)

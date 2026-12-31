@@ -225,12 +225,16 @@ class RequirementOut(BaseModel):
     evidences: list[EvidenceOut]
     # Bloque B · I3: how the course evaluates it (EXAM | REVIEW | EVIDENCE); None in CLUB.
     assessment: str | None = None
+    # May whoever asks send this COMPLETE requirement back?
+    can_reopen: bool = False
 
 
 class Permissions(BaseModel):
     is_owner: bool
     can_review: bool
     can_issue: bool
+    # May whoever asks open this person's whole portfolio, not only this enrollment?
+    can_view_portfolio: bool
 
 
 class EnrollmentSummary(BaseModel):
@@ -372,6 +376,25 @@ class EvidenceAlbum(BaseModel):
     latest: list[EvidencePreview]
     certificate: AlbumCertificate | None
     updated_at: datetime
+
+
+class AlbumProgram(BaseModel):
+    """The class of a folder: `ProgramRef` without its `kind`, which is not the folder's."""
+
+    id: str
+    slug: str
+    name: str
+    # The slug of its ministry.
+    ministry: str | None
+    image_url: str | None
+
+
+class EvidenceFolder(EvidenceAlbum):
+    """An album when the classes were asked for too: `honor` or `program`, as `kind` says."""
+
+    kind: Literal["honor", "class"]
+    honor: AlbumHonor | None
+    program: AlbumProgram | None
 
 
 class EvidenceItem(EvidencePreview):

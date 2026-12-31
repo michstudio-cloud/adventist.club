@@ -36,19 +36,20 @@ ACTIVITY = "ACTIVITY_LOG"
 # ----------------------------------------------------------------------------
 # What a `HOURS` requirement counts
 # ----------------------------------------------------------------------------
-async def approved_totals(db: AsyncSession, enrollment: HonorEnrollment) -> dict[str, float]:
-    """Approved quantity by category that counts for THIS enrollment.
+def counts_from(enrollment: HonorEnrollment) -> date:
+    """§1.3: only what was done from the day the member started the program. Hours earned
+    before do not count — the card is the work of this class, not a lifetime total."""
+    return enrollment.started_at.date() if enrollment.started_at else date.min
 
-    §1.3: only what was done from the day the member started the program. Hours earned
-    before do not count — the card is the work of this class, not a lifetime total.
-    """
-    started = enrollment.started_at.date() if enrollment.started_at else date.min
+
+async def approved_totals(db: AsyncSession, enrollment: HonorEnrollment) -> dict[str, float]:
+    """Approved quantity by category that counts for THIS enrollment."""
     stmt = (
         select(ActivityLog.category, func.sum(ActivityLog.quantity))
         .where(
             ActivityLog.user_id == enrollment.user_id,
             ActivityLog.status == APPROVED,
-            ActivityLog.performed_on >= started,
+            ActivityLog.performed_on >= counts_from(enrollment),
         )
         .group_by(ActivityLog.category)
     )
@@ -183,6 +184,7 @@ async def create_logs(
         created.append(log)
     await db.flush()
     await _sync_members(db, actor, [member.id for member in targets], request)
+    await _tell_approved(db, [log for log in created if log.status == APPROVED])
     await db.commit()
     return await _out(db, created, actor)
 
@@ -192,6 +194,16 @@ async def _sync_members(db, actor, user_ids, request) -> None:
 
     for user_id in dict.fromkeys(user_ids):
         await portfolio_links.sync(db, actor, user_id=user_id, request=request)
+
+
+async def _tell_approved(db: AsyncSession, logs: list[ActivityLog]) -> None:
+    """`logs`, all of one category and day, entered the approved sum or left it."""
+    from app.services import portfolio_links
+
+    if logs:
+        await portfolio_links.stage_hours(
+            db, [log.user_id for log in logs], logs[0].category, logs[0].performed_on
+        )
 
 
 # ----------------------------------------------------------------------------
@@ -328,6 +340,8 @@ async def decide(
     await db.flush()
     # The sum changed in both directions: a requirement may complete, or come back.
     await _sync_members(db, actor, [log.user_id], request)
+    if (previous == APPROVED) != (log.status == APPROVED):
+        await _tell_approved(db, [log])
     await db.commit()
     return (await _out(db, [log], actor))[0]
 

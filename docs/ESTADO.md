@@ -960,6 +960,143 @@ el freno y desharía la carga: se vuelve a generar, nunca se aplica.**
       cambia.
 - [ ] Si las horas de servicio deben contarse solas (`HOURS`) cuando los clubes usen el registro de horas.
 
+## Carpeta de la clase — en la rama, sin desplegar
+
+Spec: `docs/superpowers/specs/2026-12-30-carpeta-de-la-clase-design.md` (D1–D8 y «Contrato entre el API y la web»).
+Plan: `docs/superpowers/plans/2026-12-30-carpeta-de-la-clase-backend.md`. Rama `feat/carpeta-de-la-clase`.
+
+**Qué ve cada rol en la carpeta de una clase**
+
+| Rol | Lee y descarga el PDF | Dictamina | Inviste | Avisos en vivo |
+|---|---|---|---|---|
+| El miembro | La suya | No | No | Su carpeta |
+| Tutor con consentimiento, hijo menor | La de su hijo | No | No | La de su hijo |
+| Consejero | Las de sus unidades | Sí; reabre solo lo que firmó | No | Sus unidades |
+| Instructor del club, verificado | Las del club | Sí | No | El club |
+| Dirección, según su ministerio | Las de su alcance | Sí | Sí | El club |
+| Secretaría, otro miembro | No | No | No | Solo lo suyo |
+| Asociación y jerarquía | Como antes | Como antes | Como antes | Solo lo suyo |
+
+- **Consejero es quien dirige la unidad, sea cual sea su rol** (`club_units.counselor_id`): una secretaria que dirige una
+  unidad lee y dictamina sus carpetas. La regla es `rbac.can_follow_class`; no abre especialidades ni el portafolio
+  entero. La unidad se mira en cada petición. Con un menor hace falta poder tratar con menores (`may_handle_minors`).
+- El detalle gana `can_reopen` en cada requisito y `permissions.can_view_portfolio`. Si el consejero intenta reabrir lo
+  que no firmó él, o lo que se cumplió solo: 403 `reopen_not_allowed`.
+- La matriz de la clase gana `can_open_folder` por miembro.
+- Cuando un miembro envía un requisito, su consejero recibe un aviso en la campana, sin correo, con enlace a esa carpeta.
+- `GET /portfolio/albums?include=classes` añade las clases (`kind`, `program`). Sin el parámetro, la respuesta de antes.
+
+**El PDF:** `GET /portfolio/enrollments/{id}/folder.pdf` (`locale`, `photos=0`). Se dibuja en cada petición y no se guarda.
+
+- 404 `folder_not_available` si la inscripción es de una especialidad.
+- Se arma **una carpeta a la vez** en el servidor. Quien espera su turno más de 20 segundos, o ya tiene una en curso,
+  recibe 503 `folder_busy` con `Retry-After: 30`.
+- 10 descargas por persona y hora (429). Solo cuentan las que llegan a dibujarse.
+- Hasta 200 fotos por carpeta y 6 por requisito, y 45 segundos para todas las fotos juntas. Las que no entran se cuentan
+  sin imagen.
+- **Cada foto se abre en un proceso aparte** (`services/photo_worker.py`; lo arranca `PhotoWorker`, en `class_folder.py`), no
+  en el del servidor: un archivo preparado de 1,4 MB podía pedir más de 400 MB y tirar el API entero. Es uno por carpeta;
+  arranca con la primera foto, atiende las siguientes y se cierra antes de guardar el PDF, o al fallar o cancelarse la
+  petición.
+  - Límites del proceso: 160 MB de memoria propia (`RLIMIT_DATA`, solo en Linux), 15 segundos de procesador por foto y 60 en
+    total, y ningún archivo ni conexión que abrir. Arranca sin las variables del servidor. **Limita recursos; no es un
+    aislamiento completo** (ver «Límites conocidos»). Si a la máquina entera le falta
+    memoria, el sistema lo cierra a él antes que al API.
+  - Espera por foto: lo que quede de los 45 segundos, 15 como mucho; una foto ya leída tiene al menos 3.
+  - Si muere, se pasa de un límite, tarda de más o no puede leer la foto, se cierra, esa foto deja su recuadro, el PDF sale
+    igual y la siguiente foto estrena proceso.
+  - Al arrancar comprueba que el sistema aplica de verdad el límite de memoria. Si no, no abre ninguna foto: la carpeta sale
+    con todos los recuadros y el registro dice `the photo's process ended (3)`.
+- Se rechazan pronto, para no gastar los segundos de las demás: las fotos con más píxeles de la cuenta (JPEG 12,2 millones,
+  JPEG en CMYK 9, PNG 6 y WebP 4,2) y los JPEG con más de 40 barridos o 2 000 segmentos de metadatos. Las cuentas de los JPEG
+  son a ciegas y pueden contar de más.
+- **Tope de peso: 24 MB de fotos ya reducidas por carpeta.** Las que no entran se cuentan sin imagen, como las que pasan de
+  200 o de los 45 segundos. Sin él, 200 fotos de 402 KB sumaban 329 MB al proceso mientras se guardaba el PDF (medido en
+  macOS).
+- **Medido en Linux** (la imagen de `backend/Dockerfile` en un contenedor de 512 MB sin intercambio, arm64, 2 procesadores),
+  con la aplicación cargada, que ocupa unos 150 MB:
+  - Siete archivos preparados (tablas EXIF solapadas en JPEG, PNG y WebP, SOF repetidos, trozos de PNG vacíos y relleno en un
+    barrido): el servidor crece 1 MB como mucho. Cinco topan con el límite y dejan recuadro, con el proceso aparte en 161 a
+    164 MB; los otros dos caben y salen como fotos normales (119 y 51 MB). Antes, cuatro de los siete mataban al servidor.
+  - Una carpeta de 198 fotos que alterna grandes, pesadas y preparadas: PDF de 24 MB, servidor en 247 MB y contenedor en
+    428 MB como mucho. Antes, el servidor moría.
+  - 60 fotos: 2,7 s las de 2000 × 1500, 6,1 s las de 4000 × 3000 y 15,4 s esas mismas en progresivo, unos 0,5 s más que sin
+    el proceso aparte. Con medio procesador, 5,4, 12,1 y 30,9 s: unos 0,8 más.
+- **Sin comprobar:** la instancia real de producción (su procesador es de otra familia, y su memoria base con tráfico no se
+  ha medido) y la lectura de fotos del almacenamiento real. Tras publicar, descargar una carpeta con fotos y ver que salen.
+
+**El canal en vivo** (`services/live.py`, `routers/live.py`)
+
+- `POST /live/ticket`, con sesión, da un pase firmado de 60 segundos y `stream_url`. `GET /live/stream?ticket=…` es la
+  conexión (SSE): sin cookies y abierta a cualquier origen, solo en esa ruta. El pase no sirve como sesión y abre una
+  sola conexión: lleva un número (`jti`) que el API recuerda hasta que caduca.
+- Los temas los decide el servidor al abrir: `user:<propio>`; `user:<hijo>` con consentimiento aprobado, mientras sea
+  menor; `unit:<id>` de las unidades que dirige; `club:<id>` si es dirección o instructor en regla. Quien no puede tratar
+  con menores se queda solo con los `user:`.
+- Solo viaja «algo cambió»: `{"kind":"enrollment","id":"…"}`. Se anota en la sesión de la base y se publica al confirmar la
+  transacción; si se deshace, no sale nada. Al `unit:` solo van las clases, no las especialidades.
+- **Qué lo dispara:** abrir una inscripción (el miembro o el club en bloque); guardar o enviar una respuesta; subir o quitar
+  una evidencia; un dictamen y la firma en bloque; un requisito que se cumple solo, o deja de estarlo; las horas aprobadas
+  o la asistencia que mueven el «3 / 5 h» de una clase abierta, aunque no la completen; la investidura; y revocar un
+  certificado, que retira la inscripción.
+- Horas y asistencia: solo se avisa de las clases abiertas que piden esa categoría, y solo si lo hecho cuenta para ellas.
+  Pasar lista cuesta una consulta más, y otra por cada inscripción avisada: 13 más en una unidad de 12 (de 163 a 176).
+  Cambiar «presente» por «tarde» no cuesta ni avisa nada.
+- Latido cada 20 segundos y cierre a los 10 minutos (`event: bye`). Un cambio de cargo o de unidad con la conexión abierta
+  se nota al reconectar; los datos siguen pidiéndose por la vía normal, donde se aplican los permisos.
+- 401 `invalid_ticket` con un pase inválido, caducado o ya usado; 429 `too_many_connections` a la sexta conexión de una persona.
+- Mientras espera no retiene ninguna conexión a la base. `backend/Dockerfile` da 10 segundos a las conexiones abiertas al
+  apagar; sin eso, un despliegue esperaría a que terminaran.
+
+**Cómo se publica.** Sin migración. Primero el API, después la web. **`PUBLIC_BASE_URL` tiene que ser la dirección pública
+`https` del API**, porque de ella sale `stream_url`; `render.yaml` la trae así, el valor puesto en el servidor no se ha
+comprobado. Vuelta atrás: publicar el API anterior; no queda nada que deshacer en la base.
+
+**Antes de publicar la web**
+
+- La respuesta más lenta del PDF ronda los 70 segundos: 20 esperando turno, hasta 48 de fotos y el dibujo. La ruta de la
+  web que hace de proxy y la plataforma que está delante del API tienen que admitir una respuesta así de larga.
+- Probar a través del proxy un PDF de más de 10 MB.
+- Probar una lectura real de R2 y una conexión en vivo de diez minutos.
+
+**Límites conocidos**
+
+- **El repartidor del canal vive en la memoria de UN proceso.** Con dos instancias o dos procesos, o mientras un despliegue
+  solapa la versión vieja y la nueva, hay avisos que no llegan. Con más de uno hay que pasarlo a un repartidor compartido
+  (Redis, por ejemplo). El turno del PDF y su límite por hora también viven en esa memoria.
+- **El proceso de las fotos limita recursos, no encierra a un atacante.** Pone tope a la memoria, el procesador, el tiempo y
+  el tamaño de los archivos, pero corre con el mismo usuario que el servidor: root en la imagen de producción, cuyo
+  `backend/Dockerfile` no tiene `USER`. Si una foto lograra ejecutar código dentro de la librería de imágenes, podría leer
+  del sistema las variables del servidor, mandarle señales o, donde el entorno lo permita, subirse sus propios límites.
+  También podría dejar un proceso hijo con la salida abierta, y el turno de las carpetas seguiría ocupado hasta que ese hijo
+  terminara. Una barrera más fuerte pide un usuario aparte sin privilegios o un filtro de llamadas al sistema; no está
+  hecha.
+- La dirección y los instructores reciben los avisos de todos los ministerios del club, no solo del suyo. Es solo un id.
+- Un consejero limitado a un ministerio recibe los avisos de los miembros de su unidad que son de otro ministerio, cuya
+  carpeta no puede abrir. Es solo un id: al volver a pedir los datos, el API se lo niega.
+- El pase viaja en la dirección. Abre una sola conexión, así que leído después en un registro no abre nada, y el API
+  lo quita de su registro de accesos (uvicorn) y de lo que manda a Sentry. Lo que queda: los registros de lo que haya
+  delante del API (el proveedor, un proxy) pueden guardar la dirección entera, y los pases usados se recuerdan en la
+  memoria de un solo proceso, como el canal: con más de una instancia, uno serviría una vez en cada una.
+- Desde la «Vista previa» (031) no se obtiene pase: rechaza cualquier escritura, y pedirlo es un `POST`.
+- **Tipografía en producción.** La imagen que construye `backend/Dockerfile` (contexto `backend`, `COPY app ./app`) no lleva
+  los archivos Noto Sans: `FONTS_DIR` apunta a `fonts/`, fuera de lo que se copia. Los PDF salen entonces con Helvetica.
+  El español y el portugués se imprimen bien. En la carpeta, las flechas, las marcas de verificación, los emojis y los
+  alfabetos no latinos se omiten. **También afecta a la ficha pública de especialidad, ya publicada:** ahí las flechas y las
+  marcas salen, pero los emojis y las letras no latinas salen como un cuadro negro. **No se corrige en esta rama:** incluir
+  las letras cambia el aspecto de esa ficha pública, y eso lo decide el propietario.
+- Dos pruebas fallan a veces y ya lo hacían antes de esta rama:
+  `tests/test_nodo_api.py::test_incremental_then_final_and_idempotent_reuploads` y
+  `tests/test_event_history.py::test_coordination_sees_every_point_newest_first`.
+
+**Sin verificar.** Nada de esto se ha probado contra el R2 real, en producción ni con un navegador. En concreto:
+
+- una sesión real de cada rol y subir una foto desde un teléfono;
+- el PDF leyendo de R2, y su tiempo y su memoria en el servidor;
+- qué letra usa el PDF allí: lo de arriba sale de leer el `Dockerfile` y de dibujar en local con Helvetica;
+- una conexión larga detrás de Cloudflare y Render. En local, con un uvicorn de verdad, el aviso llega y la plaza se libera
+  cuando el cliente se va.
+
 ## Pendiente — backend
 
 - [ ] Firmas criptográficas reales con `issuer_keys` / `certificate_signatures` (hoy solo hash SHA-256; una imagen de firma **no** es una firma).

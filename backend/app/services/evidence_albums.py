@@ -1,8 +1,8 @@
 """Álbum de evidencias: a read-only view of block A's evidence.
 
-One album per honor the member is working on or has earned (never a withdrawn one, never
-a program: an album is the folder of a specialty, with its patch as the sticker), with
-its counters and the four newest photos; and, for one enrollment, every evidence it has.
+One album per honor the member is working on or has earned (never a withdrawn one), with its
+patch as the sticker, its counters and the four newest photos; their classes too, but only for
+whoever asks for them (`classes`); and, for one enrollment, every evidence it has.
 
 Nothing here writes: no state changes, no audit row. The files stay in the PRIVATE bucket
 and are reached through presigned GETs signed on every call (local HMAC, no network).
@@ -11,6 +11,8 @@ Query budget for the albums of a person (spec: at most 4, whatever the number of
   1. enrollments + honor + category + certificate + the three counters (correlated counts)
   2. honor translations, only when an enrollment is not in the source language
   3. the four newest evidences per enrollment (row_number() window)
+With `classes`, two more: the programs and their ministries (and, as everywhere a program is
+named, its translations for each class that is not in the source language).
 """
 import uuid
 
@@ -34,11 +36,13 @@ from app.schemas.portfolio import (
     AlbumCategory,
     AlbumCertificate,
     AlbumHonor,
+    AlbumProgram,
     EvidenceAlbum,
+    EvidenceFolder,
     EvidenceItem,
     EvidencePreview,
 )
-from app.services import curriculum, private_storage
+from app.services import curriculum, private_storage, programs
 from app.services.locales import SOURCE_LOCALE
 from app.services.portfolio import ACTIVE, COMPLETE, WITHDRAWN, honor_name_in
 
@@ -81,7 +85,11 @@ async def _target(db: AsyncSession, actor: User, user_id: uuid.UUID | None) -> U
     return target
 
 
-async def albums_of(db: AsyncSession, actor: User, user_id: uuid.UUID | None) -> list[EvidenceAlbum]:
+async def albums_of(
+    db: AsyncSession, actor: User, user_id: uuid.UUID | None, *, classes: bool = False
+) -> list[EvidenceAlbum]:
+    """The albums of a person. With `classes`, their class enrollments too, and every one an
+    `EvidenceFolder` that says its `kind`."""
     target = await _target(db, actor, user_id)
 
     per_enrollment = RequirementProgress.enrollment_id == HonorEnrollment.id
@@ -102,7 +110,8 @@ async def albums_of(db: AsyncSession, actor: User, user_id: uuid.UUID | None) ->
     )
     stmt = (
         select(HonorEnrollment, Honor, HonorCategory, Certificate, total, done, evidence_count)
-        .join(Honor, Honor.id == HonorEnrollment.honor_id)       # programs have no honor: no album
+        # A class has no honor: the inner join leaves it out.
+        .join(Honor, Honor.id == HonorEnrollment.honor_id, isouter=classes)
         .outerjoin(HonorCategory, HonorCategory.id == Honor.category_id)
         .outerjoin(Certificate, Certificate.id == HonorEnrollment.certificate_id)
         .where(HonorEnrollment.user_id == target.id, HonorEnrollment.status != WITHDRAWN)
@@ -116,7 +125,7 @@ async def albums_of(db: AsyncSession, actor: User, user_id: uuid.UUID | None) ->
     translated = {
         enrollment.honor_id
         for enrollment, *_ in rows
-        if enrollment.locale.lower().split("-")[0] != SOURCE_LOCALE
+        if enrollment.honor_id and enrollment.locale.lower().split("-")[0] != SOURCE_LOCALE
     }
     names: dict[uuid.UUID, dict[str, str]] = {}
     if translated:
@@ -127,35 +136,47 @@ async def albums_of(db: AsyncSession, actor: User, user_id: uuid.UUID | None) ->
             names.setdefault(honor_id, {})[locale] = name
 
     latest = await _latest(db, [enrollment.id for enrollment, *_ in rows])
+    refs = await programs.program_refs(db, [enrollment for enrollment, *_ in rows]) if classes else {}
 
     albums = []
     for enrollment, honor, category, certificate, total_count, done_count, evidences in rows:
-        albums.append(
-            EvidenceAlbum(
-                enrollment_id=str(enrollment.id),
-                honor=AlbumHonor(
-                    id=str(honor.id),
-                    name=honor_name_in(honor.name, names.get(honor.id, {}), enrollment.locale),
-                    slug=honor.slug,
-                    image_url=honor.image_url,
-                    category=AlbumCategory(id=str(category.id), name=category.name, slug=category.slug)
-                    if category
-                    else None,
-                ),
-                status=enrollment.status,
-                requirements_total=total_count,
-                requirements_done=done_count,
-                evidence_count=evidences,
-                latest=latest.get(enrollment.id, []),
-                certificate=AlbumCertificate(
-                    certificate_no=certificate.certificate_no,
-                    issued_date=certificate.issued_date,
-                    verify_url=_verify_url(certificate.certificate_no),
-                    status=certificate.status,
-                )
-                if certificate
+        album = {
+            "enrollment_id": str(enrollment.id),
+            "honor": AlbumHonor(
+                id=str(honor.id),
+                name=honor_name_in(honor.name, names.get(honor.id, {}), enrollment.locale),
+                slug=honor.slug,
+                image_url=honor.image_url,
+                category=AlbumCategory(id=str(category.id), name=category.name, slug=category.slug)
+                if category
                 else None,
-                updated_at=enrollment.updated_at,
+            )
+            if honor
+            else None,
+            "status": enrollment.status,
+            "requirements_total": total_count,
+            "requirements_done": done_count,
+            "evidence_count": evidences,
+            "latest": latest.get(enrollment.id, []),
+            "certificate": AlbumCertificate(
+                certificate_no=certificate.certificate_no,
+                issued_date=certificate.issued_date,
+                verify_url=_verify_url(certificate.certificate_no),
+                status=certificate.status,
+            )
+            if certificate
+            else None,
+            "updated_at": enrollment.updated_at,
+        }
+        if not classes:
+            albums.append(EvidenceAlbum(**album))
+            continue
+        ref = refs.get(enrollment.id)
+        albums.append(
+            EvidenceFolder(
+                **album,
+                kind="class" if enrollment.program_id else "honor",
+                program=AlbumProgram(**ref.model_dump(exclude={"kind"})) if ref else None,
             )
         )
     return albums

@@ -28,6 +28,7 @@ from app.models import (
     User,
 )
 from app.security import utcnow
+from app.services import live
 from app.services.audit import record_audit
 
 
@@ -405,6 +406,7 @@ async def revoke_certificate(
         enrollment.status = WITHDRAWN
         enrollment.withdrawn_at = now
         enrollment.updated_at = now
+        await live.stage_enrollment(db, enrollment)
     record_audit(
         db,
         action="CERTIFICATE_REVOKE",

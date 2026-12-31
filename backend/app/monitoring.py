@@ -85,6 +85,8 @@ def init_sentry() -> bool:
             ],
             traces_sampler=traces_sampler,
             before_send=before_send,
+            # A sampled request goes out as a transaction, with its address: the same cleaning.
+            before_send_transaction=before_send,
             send_default_pii=False,
             attach_stacktrace=True,
             max_breadcrumbs=50,

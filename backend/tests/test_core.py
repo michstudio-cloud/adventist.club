@@ -228,6 +228,20 @@ def test_sentry_redacts_secrets():
     assert cleaned["request"]["data"]["email"] == "a@b.co"
 
 
+def test_sentry_redacts_the_address_of_a_trace_too(monkeypatch):
+    """A sampled request is sent as a transaction, which `before_send` never sees."""
+    import sentry_sdk
+
+    given = {}
+    monkeypatch.setattr(sentry_sdk, "init", lambda **kwargs: given.update(kwargs))
+    monkeypatch.setattr(monitoring.settings, "SENTRY_DSN", "https://key@sentry.test/1")
+    monkeypatch.setattr(monitoring.settings, "SENTRY_DEBUG_MODE", True)
+    assert monitoring.init_sentry() is True
+    trace = {"type": "transaction", "request": {"query_string": "ticket=abc.def.ghi"}}
+    cleaned = given["before_send_transaction"](trace, {})
+    assert "abc.def.ghi" not in str(cleaned)
+
+
 def test_no_naive_timestamps_in_the_codebase():
     offenders = []
     for path in APP_DIR.rglob("*.py"):

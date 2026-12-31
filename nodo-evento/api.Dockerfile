@@ -15,4 +15,5 @@ COPY db ./db
 COPY scripts ./scripts
 EXPOSE 8000
 # --proxy-headers: Caddy pone X-Forwarded-For / -Proto.
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--proxy-headers", "--forwarded-allow-ips", "*"]
+# --timeout-graceful-shutdown: el canal en vivo dura 10 minutos; sin tope, apagar esperaría a que acabe.
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--proxy-headers", "--forwarded-allow-ips", "*", "--timeout-graceful-shutdown", "10"]

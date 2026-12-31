@@ -5,6 +5,7 @@ Thin on purpose: validate, call app/services/portfolio.py, serialise. Rules, sta
 transitions, permissions and audit rows all live in the service.
 """
 import uuid
+from typing import Literal
 
 from fastapi import APIRouter, BackgroundTasks, Depends, Query, Request, Response, status
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -22,6 +23,7 @@ from app.schemas.portfolio import (
     EnrollmentSummary,
     EvidenceAlbum,
     EvidenceCreate,
+    EvidenceFolder,
     EvidenceItem,
     EvidenceOut,
     EvidenceUpload,
@@ -33,7 +35,8 @@ from app.schemas.portfolio import (
     ReviewIn,
     SignedUrl,
 )
-from app.services import certificate_revocation, evidence_albums, notifications, portfolio
+from app.services import certificate_revocation, class_folder, evidence_albums, notifications, portfolio
+from app.services.locales import LOCALE_PATTERN
 
 router = APIRouter(prefix="/api/v1/portfolio", tags=["portfolio"])
 
@@ -73,6 +76,28 @@ async def get_enrollment(
     db: AsyncSession = Depends(get_db),
 ):
     return await portfolio.get_detail(db, current_user, enrollment_id)
+
+
+@router.get(
+    "/enrollments/{enrollment_id}/folder.pdf",
+    response_class=Response,
+    responses={200: {"content": {"application/pdf": {}}}},
+)
+async def class_folder_pdf(
+    enrollment_id: uuid.UUID,
+    locale: str | None = Query(None, pattern=LOCALE_PATTERN, max_length=35),
+    photos: bool = True,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> Response:
+    """The whole folder of a class, to print. For whoever may read the enrollment; drawn on every
+    request and stored nowhere. `photos=0`: the photos are counted, not included."""
+    folder = await class_folder.load_folder(db, current_user, enrollment_id, locale=locale, photos=photos)
+    body = await class_folder.build_folder(db, current_user.id, folder)
+    return Response(body, media_type="application/pdf", headers={
+        "Cache-Control": "no-store",
+        "Content-Disposition": f'attachment; filename="{class_folder.folder_filename(folder)}"',
+    })
 
 
 @router.delete("/enrollments/{enrollment_id}", status_code=status.HTTP_204_NO_CONTENT)
@@ -160,17 +185,22 @@ async def enrollment_evidence(
     return await evidence_albums.enrollment_evidence(db, current_user, enrollment_id)
 
 
-@router.get("/albums", response_model=list[EvidenceAlbum])
+# In this order: without `kind` only the second model fits, and the answer is the one of always.
+@router.get("/albums", response_model=list[EvidenceFolder] | list[EvidenceAlbum])
 async def evidence_album_list(
     response: Response,
     user_id: uuid.UUID | None = Query(None),
+    include: Literal["classes"] | None = Query(None),
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
     """Álbum de evidencias: one folder per honor in progress or earned, newest activity
-    first. Another person's only under the portfolio's rule, and 404 (never 403) otherwise."""
+    first; with `include=classes`, one per class too. Another person's only under the
+    portfolio's rule, and 404 (never 403) otherwise."""
     response.headers["Cache-Control"] = "no-store"
-    return await evidence_albums.albums_of(db, current_user, user_id)
+    return await evidence_albums.albums_of(
+        db, current_user, user_id, classes=include == "classes"
+    )
 
 
 @router.delete("/evidences/{evidence_id}", status_code=status.HTTP_204_NO_CONTENT)

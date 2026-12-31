@@ -2,7 +2,6 @@ import re, unicodedata, uuid
 from typing import Literal
 from datetime import date
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
-from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -50,16 +49,19 @@ from app.routers import nodo as nodo_router
 # Event node operator (coordination on the node's Mac): unlock accounts, connected devices. 404 without NODO_OPERADOR_TOKEN.
 from app.routers import nodo_operador as nodo_operador_router
 from app.routers import sites as sites_router
+# Carpeta de la clase: the live channel; `AppCORS` leaves its stream open to any origin.
+from app.routers import live as live_router
 from app.services.device_tracker import DeviceTrackerMiddleware
 # Issuance lives in the service so the portfolio issues the very same certificate; the names stay importable from here.
 from app.services.certificates import REVOKED_STATUS, course_context, get_or_create_club, get_or_create_template, hash_cert, issue_certificate, resolve_issuer_organization, template_slug
 
 init_sentry()  # no-op unless SENTRY_DSN is set
+live_router.hide_ticket_from_access_log()  # the pass of the stream travels in its address
 app=FastAPI(title=settings.APP_NAME,version="0.3.0")
 from app.services.event_preview import PreviewReadOnlyMiddleware  # noqa: E402
 # 031: inner to CORS (added first): a write sent from «Ver como…» answers 403, with CORS headers.
 app.add_middleware(PreviewReadOnlyMiddleware)
-app.add_middleware(CORSMiddleware,allow_origins=settings.cors_list,allow_credentials=True,allow_methods=["*"],allow_headers=["*"],expose_headers=["X-Total-Count"])
+app.add_middleware(live_router.AppCORS,allow_origins=settings.cors_list,allow_credentials=True,allow_methods=["*"],allow_headers=["*"],expose_headers=["X-Total-Count"])
 app.add_middleware(DeviceTrackerMiddleware)  # no-op unless on the event node (docs/RATE_LIMITS.md)
 app.state.limiter=limiter
 app.add_exception_handler(RateLimitExceeded,rate_limit_exceeded_handler)
@@ -82,6 +84,7 @@ app.include_router(director_requests_router.router)
 app.include_router(director_requests_router.activity_router)
 # Marca blanca por club (035): the club's own brand.
 app.include_router(sites_router.router)
+app.include_router(live_router.router)
 # Thumbnails of the certificate designs into R2 right after a deploy (see the router): the test client
 # never runs startup handlers, and without R2 the hook is a no-op.
 app.add_event_handler("startup", template_thumbnails_router.schedule_warm_up)
