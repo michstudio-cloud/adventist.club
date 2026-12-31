@@ -6,6 +6,7 @@ from datetime import timedelta
 import pytest
 from sqlalchemy import event, text
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
 from app.db import SessionLocal, engine
@@ -16,6 +17,7 @@ from app.services import live, portfolio
 from tests.conftest import fetch_all, module_factory, requires_db
 from tests.folder_helpers import ENROLLMENTS, class_world, enroll_class
 from tests.join_helpers import execute
+from tests.test_club_classes import _program
 from tests.test_portfolio import (  # noqa: F401 (r2: fixture)
     EVIDENCES,
     _enroll,
@@ -359,6 +361,158 @@ async def test_an_investiture_is_told(client, factory, monkeypatch):
                                      headers=w["director"]["headers"])
         assert [row["enrollment_id"] for row in invested.json()["invested"]] == [card["id"]]
         assert {key: sub.take() for key, sub in subs.items()} == dict.fromkeys(subs, _told(card))
+
+
+@asynccontextmanager
+async def no_commit(monkeypatch):
+    """Every request in here fails when it tries to commit."""
+    async def commit(self):
+        raise RuntimeError("no commit")
+
+    with monkeypatch.context() as broken:
+        broken.setattr(AsyncSession, "commit", commit)
+        with pytest.raises(RuntimeError, match="no commit"):
+            yield
+
+
+async def _told_once_committed(monkeypatch, subs, call) -> tuple[dict, dict]:
+    """`call()` with a commit that fails tells nobody; then for real.
+    -> (its answer, what each one heard)"""
+    async with no_commit(monkeypatch):
+        await call()
+    assert {key: sub.take() for key, sub in subs.items()} == dict.fromkeys(subs, [])
+    response = await call()
+    assert response.status_code in (200, 201), response.text
+    return response.json(), {key: sub.take() for key, sub in subs.items()}
+
+
+@requires_db
+async def test_a_new_enrollment_is_told(client, factory, monkeypatch):
+    w = await class_world(factory, "enroll")
+    async with listening(w, "a1", "guardian", "cou_a", "director", "a2", "cou_p") as subs:
+        card, heard = await _told_once_committed(monkeypatch, subs, lambda: client.post(
+            ENROLLMENTS, json={"program_id": w["program"]["id"]}, headers=w["a1"]["headers"]))
+        everyone = dict.fromkeys(("a1", "guardian", "cou_a", "director"), _told(card))
+        assert heard == {**everyone, "a2": [], "cou_p": []}
+        again = await client.post(ENROLLMENTS, json={"program_id": w["program"]["id"]},
+                                  headers=w["a1"]["headers"])
+        assert again.json()["id"] == card["id"] and subs["a1"].take() == []  # it was already there
+
+
+@requires_db
+async def test_the_enrollments_of_the_club_are_told(client, factory, monkeypatch):
+    w = await class_world(factory, "bulk")
+    async with listening(w, "a1", "guardian", "cou_a", "director", "a2", "cou_p") as subs:
+        body, heard = await _told_once_committed(monkeypatch, subs, lambda: client.post(
+            f"/api/v1/clubs/{w['club']['id']}/classes/{w['program']['id']}/enroll",
+            json={"membership_ids": [w["a1"]["membership_id"], w["a2"]["membership_id"]]},
+            headers=w["dir_a"]["headers"]))
+        card = {row["membership_id"]: {"id": row["enrollment_id"]} for row in body["enrolled"]}
+        a1, a2 = (_told(card[w[key]["membership_id"]]) for key in ("a1", "a2"))
+        assert heard.pop("director") in (a1 + a2, a2 + a1)
+        assert heard == {"a1": a1, "guardian": a1, "cou_a": a1, "a2": a2, "cou_p": []}
+
+
+async def _hours_class(client, factory, w, label: str, category: str) -> dict:
+    """`a1` enrolled in a class that asks for 5 of `category`."""
+    program = await _program(factory, label, hours_positions=(1,), ministry="adventurers")
+    await execute("UPDATE program_requirements SET activity_category = :c"
+                  " WHERE program_id = :p AND kind = 'HOURS'", c=category, p=uuid.UUID(program["id"]))
+    return await enroll_class(client, w["a1"], program)
+
+
+async def _hours(client, card, person) -> dict:
+    detail = await client.get(f"{ENROLLMENTS}/{card['id']}", headers=person["headers"])
+    return detail.json()["requirements"][0]["quantity"]
+
+
+@requires_db
+async def test_hours_that_do_not_complete_the_requirement_are_told(client, factory, monkeypatch):
+    w = await class_world(factory, "hours")
+    await enroll_class(client, w["a1"], w["program"])  # asks for no hours: never told below
+    card = await _hours_class(client, factory, w, "horas", "SERVICE")
+    await _hours_class(client, factory, w, "reuniones", "ATTENDANCE")
+    logs, today = "/api/v1/activity/logs", utcnow().date()
+
+    def outing(**fields):
+        return client.post(logs, headers=w["director"]["headers"], json={
+            "category": "SERVICE", "performed_on": today.isoformat(), "quantity": 1,
+            "description": "Limpieza", "user_ids": [w["a1"]["id"]], **fields})
+
+    async with listening(w, "a1", "guardian", "cou_a", "director", "a2") as subs:
+        told = {**dict.fromkeys(("a1", "guardian", "cou_a", "director"), _told(card)), "a2": []}
+        nothing = dict.fromkeys(subs, [])
+
+        def heard():
+            return {key: sub.take() for key, sub in subs.items()}
+
+        _, first = await _told_once_committed(monkeypatch, subs, outing)
+        assert first == told and await _hours(client, card, w["a1"]) == {"approved": 1, "target": 5}
+        assert (await outing(performed_on=(today - timedelta(days=2)).isoformat())).status_code == 201
+        assert heard() == nothing  # done before the class started: it does not count
+
+        mine = await client.post(logs, headers=w["a1"]["headers"], json={
+            "category": "SERVICE", "performed_on": today.isoformat(), "quantity": 2,
+            "description": "Visita"})
+        assert mine.status_code == 201 and heard() == nothing  # nobody approved it yet
+
+        def decide(verdict):
+            return client.post(f"{logs}/{mine.json()[0]['id']}/decision", headers=w["director"]["headers"],
+                               json={"status": verdict, "note": "Revisado"})
+
+        assert (await decide("REJECTED")).status_code == 200 and heard() == nothing
+        _, approved = await _told_once_committed(monkeypatch, subs, lambda: decide("APPROVED"))
+        assert approved == told and await _hours(client, card, w["a1"]) == {"approved": 3, "target": 5}
+        assert (await decide("APPROVED")).status_code == 200 and heard() == nothing
+        assert (await decide("REJECTED")).status_code == 200 and heard() == told
+
+
+@requires_db
+async def test_attendance_that_does_not_complete_the_requirement_is_told(client, factory, monkeypatch):
+    w = await class_world(factory, "attendance")
+    await _hours_class(client, factory, w, "servicio", "SERVICE")
+    card = await _hours_class(client, factory, w, "asistencia", "ATTENDANCE")
+    meetings = f"/api/v1/clubs/{w['club']['id']}/meetings"
+    meeting = await client.post(meetings, headers=w["director"]["headers"], json={
+        "held_on": utcnow().date().isoformat(), "kind": "REUNION", "title": "Nudos"})
+    assert meeting.status_code == 201, meeting.text
+
+    def take(status):
+        return client.put(f"{meetings}/{meeting.json()['id']}/attendance", headers=w["director"]["headers"],
+                          json={"entries": [{"membership_id": w["a1"]["membership_id"], "status": status}]})
+
+    async with listening(w, "a1", "guardian", "cou_a", "director", "a2") as subs:
+        told = {**dict.fromkeys(("a1", "guardian", "cou_a", "director"), _told(card)), "a2": []}
+        _, heard = await _told_once_committed(monkeypatch, subs, lambda: take("PRESENT"))
+        assert heard == told and await _hours(client, card, w["a1"]) == {"approved": 1, "target": 5}
+        assert (await take("LATE")).status_code == 200
+        assert {key: sub.take() for key, sub in subs.items()} == dict.fromkeys(subs, [])  # still there
+        assert (await take("ABSENT")).status_code == 200
+        assert {key: sub.take() for key, sub in subs.items()} == told
+
+
+@requires_db
+async def test_a_revoked_certificate_is_told(client, factory, monkeypatch):
+    w = await class_world(factory, "revoke")
+    monkeypatch.setattr(settings, "ISSUER_ORGANIZATION_CODE", w["issuer_code"])
+    card = await enroll_class(client, w["a1"], w["program"])
+    rows = await fetch_all(
+        "SELECT program_requirement_id AS id FROM requirement_progress WHERE enrollment_id = :e",
+        e=uuid.UUID(card["id"]))
+    base = f"/api/v1/clubs/{w['club']['id']}/classes/{w['program']['id']}"
+    signed = await client.post(f"{base}/sign", headers=w["director"]["headers"], json={
+        "entries": [{"enrollment_id": card["id"], "requirement_id": str(row["id"])} for row in rows]})
+    assert signed.json()["signed"] == len(rows)
+    invested = await client.post(f"{base}/invest", json={"enrollment_ids": [card["id"]]},
+                                 headers=w["director"]["headers"])
+    assert len(invested.json()["invested"]) == 1
+    [saved] = await fetch_all("SELECT certificate_id AS id FROM honor_enrollments WHERE id = :e",
+                              e=uuid.UUID(card["id"]))
+    async with listening(w, "a1", "guardian", "cou_a", "director", "a2") as subs:
+        _, heard = await _told_once_committed(monkeypatch, subs, lambda: client.post(
+            f"/api/v1/portfolio/certificates/{saved['id']}/revoke",
+            json={"reason": "Se emitió por error"}, headers=w["admin"]["headers"]))
+        assert heard == {**dict.fromkeys(("a1", "guardian", "cou_a", "director"), _told(card)), "a2": []}
 
 
 @requires_db

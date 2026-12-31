@@ -683,6 +683,7 @@ async def stage_enrollment(
         for spec in requirements
     )
     await db.flush()
+    await live.stage_enrollment(db, enrollment)
     return enrollment
 
 

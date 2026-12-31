@@ -996,6 +996,13 @@ Plan: `docs/superpowers/plans/2026-12-30-carpeta-de-la-clase-backend.md`. Rama `
   sin imagen.
 - Tope de píxeles por formato, mirado antes de abrir la foto: JPEG 12,2 millones, JPEG en CMYK 9, PNG 6 y WebP 4,2. Una
   foto que lo pasa, está rota o no se puede leer deja su recuadro y el PDF sale igual.
+- Un JPEG con más de 2 000 segmentos de metadatos (APPn y comentarios) tampoco se abre, porque cada uno ocupa memoria antes
+  de poder mirar los píxeles. La cuenta es a ciegas y de más: en los bytes de un perfil o de una miniatura sale una pareja
+  por azar cada 4 KB, y el tope deja sitio para unos 7 MB de ellos.
+- **Tope de peso: 24 MB de fotos ya reducidas por carpeta.** Las que no entran se cuentan sin imagen, como las que pasan de
+  200 o de los 45 segundos. Medido en un ordenador de desarrollo (macOS), una carpeta llena suma unos 100 MB al proceso
+  mientras se guarda y sale en un PDF de unos 24 MB: 76 fotos de 319 KB, 60 de 402 KB o 56 de 435 KB. Sin el tope, 200
+  fotos de 319 KB sumaban 263 MB y 200 de 402 KB, 329 MB.
 - Medido en un ordenador de desarrollo, leyendo del disco y no de R2, con 60 fotos en 10 requisitos: 1,7 s con fotos de
   2000 × 1500 y 3,1 s con fotos de 4000 × 3000; pico de memoria del proceso de unos 175 MB (unos 110 ya estaban ocupados
   antes de empezar) y PDF de unos 10,5 MB. Se midió antes de añadir los topes de píxeles y no se repitió.
@@ -1009,6 +1016,13 @@ Plan: `docs/superpowers/plans/2026-12-30-carpeta-de-la-clase-backend.md`. Rama `
   con menores se queda solo con los `user:`.
 - Solo viaja «algo cambió»: `{"kind":"enrollment","id":"…"}`. Se anota en la sesión de la base y se publica al confirmar la
   transacción; si se deshace, no sale nada. Al `unit:` solo van las clases, no las especialidades.
+- **Qué lo dispara:** abrir una inscripción (el miembro o el club en bloque); guardar o enviar una respuesta; subir o quitar
+  una evidencia; un dictamen y la firma en bloque; un requisito que se cumple solo, o deja de estarlo; las horas aprobadas
+  o la asistencia que mueven el «3 / 5 h» de una clase abierta, aunque no la completen; la investidura; y revocar un
+  certificado, que retira la inscripción.
+- Horas y asistencia: solo se avisa de las clases abiertas que piden esa categoría, y solo si lo hecho cuenta para ellas.
+  Pasar lista cuesta una consulta más, y otra por cada inscripción avisada: 13 más en una unidad de 12 (de 163 a 176).
+  Cambiar «presente» por «tarde» no cuesta ni avisa nada.
 - Latido cada 20 segundos y cierre a los 10 minutos (`event: bye`). Un cambio de cargo o de unidad con la conexión abierta
   se nota al reconectar; los datos siguen pidiéndose por la vía normal, donde se aplican los permisos.
 - 401 `invalid_ticket` con un pase inválido o caducado; 429 `too_many_connections` a la sexta conexión de una persona.
@@ -1019,14 +1033,21 @@ Plan: `docs/superpowers/plans/2026-12-30-carpeta-de-la-clase-backend.md`. Rama `
 `https` del API**, porque de ella sale `stream_url`; `render.yaml` la trae así, el valor puesto en el servidor no se ha
 comprobado. Vuelta atrás: publicar el API anterior; no queda nada que deshacer en la base.
 
+**Antes de publicar la web**
+
+- La respuesta más lenta del PDF ronda los 70 segundos: 20 esperando turno, 45 de fotos y el dibujo. La ruta de la web que
+  hace de proxy y la plataforma que está delante del API tienen que admitir una respuesta así de larga.
+- Probar a través del proxy un PDF de más de 10 MB.
+- Probar una lectura real de R2 y una conexión en vivo de diez minutos.
+
 **Límites conocidos**
 
 - **El repartidor del canal vive en la memoria de UN proceso.** Con dos instancias o dos procesos, o mientras un despliegue
   solapa la versión vieja y la nueva, hay avisos que no llegan. Con más de uno hay que pasarlo a un repartidor compartido
   (Redis, por ejemplo). El turno del PDF y su límite por hora también viven en esa memoria.
 - La dirección y los instructores reciben los avisos de todos los ministerios del club, no solo del suyo. Es solo un id.
-- Revocar un certificado retira la inscripción sin avisar por el canal: D6 no lo pide y lo cubre el respaldo de 30 segundos
-  de la web.
+- Un consejero limitado a un ministerio recibe los avisos de los miembros de su unidad que son de otro ministerio, cuya
+  carpeta no puede abrir. Es solo un id: al volver a pedir los datos, el API se lo niega.
 - El pase viaja en la dirección: puede quedar en los registros del servidor, y sirve durante 60 segundos.
 - Desde la «Vista previa» (031) no se obtiene pase: rechaza cualquier escritura, y pedirlo es un `POST`.
 - **Tipografía en producción.** La imagen que construye `backend/Dockerfile` (contexto `backend`, `COPY app ./app`) no lleva

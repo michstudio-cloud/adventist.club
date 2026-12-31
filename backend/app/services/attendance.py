@@ -1037,6 +1037,7 @@ async def _follow_up(
         if user_id in flipped:
             await portfolio_links.sync(db, actor, user_id=user_id, request=request)
         xp.invalidate(user_id)
+    await portfolio_links.stage_hours(db, flipped, ATTENDANCE, meeting.held_on)
 
 
 async def _sync_log(
