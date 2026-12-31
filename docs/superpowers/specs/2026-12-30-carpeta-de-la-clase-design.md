@@ -161,7 +161,8 @@ Un canal único para toda la plataforma, que V1 estrena con la carpeta.
 
 - **Cómo se conecta.** La web pide por su proxy, con sesión, `POST /api/v1/live/ticket`: un pase firmado que dura
   60 segundos. Con él abre `GET /api/v1/live/stream?ticket=…` directamente contra el API (eventos enviados por el
-  servidor, SSE). El pase va en la dirección porque esa conexión no lleva cookies; no sirve para nada más.
+  servidor, SSE). El pase va en la dirección porque esa conexión no lleva cookies; no sirve para nada más y abre
+  una sola conexión: cada reconexión pide otro.
 - **A quién llega cada cosa.** El servidor, no el cliente, decide los temas de cada conexión al abrirla:
   `user:<id>` propio; `user:<id>` de cada hijo menor con consentimiento aprobado; `unit:<id>` de las unidades que
   dirige como consejero; `club:<id>` si es dirección o instructor en regla de ese club.
@@ -230,7 +231,7 @@ Los nombres de este apartado son los que usan los dos planes. Lo que no se nombr
 - `GET /api/v1/live/stream?ticket=…` (sin cookies ni cabecera de sesión; `Access-Control-Allow-Origin: *`):
   `text/event-stream`. Cada cambio es `event: change` con `data: {"kind":"enrollment","id":"<uuid>"}`. Latido
   `: ping` cada 20 segundos. A los 10 minutos, `event: bye` con `data: {}` (sin línea de datos el navegador lo
-  descarta) y cierre. 401 con un pase inválido o caducado; 429
+  descarta) y cierre. 401 con un pase inválido, caducado o ya usado; 429
   `too_many_connections` a la sexta conexión de una persona.
 - El aviso al consejero usa el tipo `PENDING_REVIEWS` que la web ya conoce, con enlace a
   `/portfolio/enrollments/<id>`.

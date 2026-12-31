@@ -9,6 +9,7 @@ only reaches the people connected to the one that made it: it would have to beco
 import asyncio
 import json
 import logging
+import time
 import uuid
 from collections.abc import AsyncIterator, Iterable
 
@@ -38,6 +39,44 @@ ENROLLMENT = "enrollment"
 PING = b": ping\n\n"
 # Without a `data` line the browser would drop the event.
 BYE = b"event: bye\ndata: {}\n\n"
+
+
+# ----------------------------------------------------------------------------
+# The passes already used
+# ----------------------------------------------------------------------------
+class SpentTickets:
+    """A pass opens one stream. It travels in the address, where a log may keep it: read there
+    it must open nothing. Each number is remembered until its pass expires, when the signature
+    refuses it anyway.
+
+    In the memory of THIS process, like the broker: with more than one instance a pass could be
+    used once in each. Used from the event loop only and without awaiting, so it needs no lock.
+    """
+
+    def __init__(self):
+        self._until: dict[str, float] = {}
+
+    def __len__(self) -> int:
+        return len(self._until)
+
+    def spend(self, number, *, expires: float, now: float | None = None) -> bool:
+        """True the first time this number is seen, and only then."""
+        if not isinstance(number, str) or not number:
+            return False
+        now = time.time() if now is None else now
+        # Passes live the same time, so the oldest are first: nothing is swept twice.
+        while self._until:
+            oldest = next(iter(self._until))
+            if self._until[oldest] > now:
+                break
+            del self._until[oldest]
+        if number in self._until:
+            return False
+        self._until[number] = expires
+        return True
+
+
+tickets = SpentTickets()
 
 
 # ----------------------------------------------------------------------------

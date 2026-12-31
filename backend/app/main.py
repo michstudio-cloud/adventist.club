@@ -56,6 +56,7 @@ from app.services.device_tracker import DeviceTrackerMiddleware
 from app.services.certificates import REVOKED_STATUS, course_context, get_or_create_club, get_or_create_template, hash_cert, issue_certificate, resolve_issuer_organization, template_slug
 
 init_sentry()  # no-op unless SENTRY_DSN is set
+live_router.hide_ticket_from_access_log()  # the pass of the stream travels in its address
 app=FastAPI(title=settings.APP_NAME,version="0.3.0")
 from app.services.event_preview import PreviewReadOnlyMiddleware  # noqa: E402
 # 031: inner to CORS (added first): a write sent from «Ver como…» answers 403, with CORS headers.

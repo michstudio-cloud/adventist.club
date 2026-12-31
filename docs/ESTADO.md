@@ -1028,7 +1028,8 @@ Plan: `docs/superpowers/plans/2026-12-30-carpeta-de-la-clase-backend.md`. Rama `
 **El canal en vivo** (`services/live.py`, `routers/live.py`)
 
 - `POST /live/ticket`, con sesión, da un pase firmado de 60 segundos y `stream_url`. `GET /live/stream?ticket=…` es la
-  conexión (SSE): sin cookies y abierta a cualquier origen, solo en esa ruta. El pase no sirve como sesión.
+  conexión (SSE): sin cookies y abierta a cualquier origen, solo en esa ruta. El pase no sirve como sesión y abre una
+  sola conexión: lleva un número (`jti`) que el API recuerda hasta que caduca.
 - Los temas los decide el servidor al abrir: `user:<propio>`; `user:<hijo>` con consentimiento aprobado, mientras sea
   menor; `unit:<id>` de las unidades que dirige; `club:<id>` si es dirección o instructor en regla. Quien no puede tratar
   con menores se queda solo con los `user:`.
@@ -1043,7 +1044,7 @@ Plan: `docs/superpowers/plans/2026-12-30-carpeta-de-la-clase-backend.md`. Rama `
   Cambiar «presente» por «tarde» no cuesta ni avisa nada.
 - Latido cada 20 segundos y cierre a los 10 minutos (`event: bye`). Un cambio de cargo o de unidad con la conexión abierta
   se nota al reconectar; los datos siguen pidiéndose por la vía normal, donde se aplican los permisos.
-- 401 `invalid_ticket` con un pase inválido o caducado; 429 `too_many_connections` a la sexta conexión de una persona.
+- 401 `invalid_ticket` con un pase inválido, caducado o ya usado; 429 `too_many_connections` a la sexta conexión de una persona.
 - Mientras espera no retiene ninguna conexión a la base. `backend/Dockerfile` da 10 segundos a las conexiones abiertas al
   apagar; sin eso, un despliegue esperaría a que terminaran.
 
@@ -1073,7 +1074,10 @@ comprobado. Vuelta atrás: publicar el API anterior; no queda nada que deshacer 
 - La dirección y los instructores reciben los avisos de todos los ministerios del club, no solo del suyo. Es solo un id.
 - Un consejero limitado a un ministerio recibe los avisos de los miembros de su unidad que son de otro ministerio, cuya
   carpeta no puede abrir. Es solo un id: al volver a pedir los datos, el API se lo niega.
-- El pase viaja en la dirección: puede quedar en los registros del servidor, y sirve durante 60 segundos.
+- El pase viaja en la dirección. Abre una sola conexión, así que leído después en un registro no abre nada, y el API
+  lo quita de su registro de accesos (uvicorn) y de lo que manda a Sentry. Lo que queda: los registros de lo que haya
+  delante del API (el proveedor, un proxy) pueden guardar la dirección entera, y los pases usados se recuerdan en la
+  memoria de un solo proceso, como el canal: con más de una instancia, uno serviría una vez en cada una.
 - Desde la «Vista previa» (031) no se obtiene pase: rechaza cualquier escritura, y pedirlo es un `POST`.
 - **Tipografía en producción.** La imagen que construye `backend/Dockerfile` (contexto `backend`, `COPY app ./app`) no lleva
   los archivos Noto Sans: `FONTS_DIR` apunta a `fonts/`, fuera de lo que se copia. Los PDF salen entonces con Helvetica.

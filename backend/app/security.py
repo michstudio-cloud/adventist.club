@@ -177,7 +177,7 @@ def require_auth_configured() -> None:
 
 def _create_token(
     subject: str, token_type: str, lifetime: timedelta, *, mfa: bool = False,
-    auth_time: int | None = None, password: str | None = None,
+    auth_time: int | None = None, password: str | None = None, jti: str | None = None,
 ) -> str:
     require_auth_configured()
     now = utcnow()
@@ -191,6 +191,8 @@ def _create_token(
         claims[MFA_CLAIM] = True
     if password:
         claims[PASSWORD_CLAIM] = password
+    if jti:
+        claims["jti"] = jti
     return jwt.encode(claims, settings.JWT_SECRET, algorithm=settings.JWT_ALGORITHM)
 
 
@@ -225,10 +227,11 @@ def create_temp_mfa_token(
 
 
 def create_live_ticket(user_id, *, lifetime: timedelta | None = None) -> str:
-    """It opens the live stream and nothing else."""
+    """It opens the live stream and nothing else, and only once: its number (`jti`) is what
+    `app.services.live.tickets` remembers."""
     if lifetime is None:
         lifetime = timedelta(seconds=LIVE_TICKET_SECONDS)
-    return _create_token(user_id, TOKEN_LIVE, lifetime)
+    return _create_token(user_id, TOKEN_LIVE, lifetime, jti=secrets.token_urlsafe(16))
 
 
 def decode_claims(token: str, expected_type: str) -> dict | None:

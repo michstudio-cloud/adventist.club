@@ -3,6 +3,7 @@
 The web asks for a pass through its proxy, with the session, and opens the stream straight against
 this API with it: that connection carries neither cookies nor a session header.
 """
+import logging
 import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Response, status
@@ -67,6 +68,25 @@ class AppCORS(CORSMiddleware):
             await super().__call__(scope, receive, send)
 
 
+class NoTicketInAccessLog(logging.Filter):
+    """uvicorn writes each address to its access log with the query, and the stream's query is the
+    pass: that line goes out without it. Its arguments are (client, method, address, version, status)."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        args = record.args
+        if isinstance(args, tuple) and len(args) >= 3 and isinstance(args[2], str):
+            path, mark, _ = args[2].partition("?")
+            if mark and path.endswith(STREAM_PATH):
+                record.args = (*args[:2], path, *args[3:])
+        return True
+
+
+def hide_ticket_from_access_log() -> None:
+    access = logging.getLogger("uvicorn.access")
+    if not any(isinstance(known, NoTicketInAccessLog) for known in access.filters):
+        access.addFilter(NoTicketInAccessLog())
+
+
 def _invalid_ticket() -> HTTPException:
     return HTTPException(status.HTTP_401_UNAUTHORIZED, INVALID_TICKET, headers=ANY_ORIGIN)
 
@@ -91,7 +111,8 @@ async def live_ticket(response: Response, current_user: User = Depends(get_curre
 async def live_stream(ticket: str = ""):
     # No `Depends(get_db)`: it would keep a database connection until the stream ends.
     claims = decode_claims(ticket, TOKEN_LIVE)
-    if claims is None:
+    # Spent before anything else, also when the answer is going to be 429: a pass opens once.
+    if claims is None or not live.tickets.spend(claims.get("jti"), expires=float(claims["exp"])):
         raise _invalid_ticket()
     user_id = uuid.UUID(claims["sub"])
     if live.broker.is_full(user_id):  # a client that keeps retrying costs no query

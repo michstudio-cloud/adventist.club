@@ -1,4 +1,5 @@
 """Carpeta de la clase — the live channel (D6): who hears of a change, when, and how it is written."""
+import logging
 import uuid
 from contextlib import asynccontextmanager
 from datetime import timedelta
@@ -11,8 +12,19 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import settings
 from app.db import SessionLocal, engine
 from app.models import HonorEnrollment, User
-from app.routers.live import STREAM_PATH, LiveStream
-from app.security import create_access_token, create_live_ticket, utcnow
+from app.routers.live import (
+    STREAM_PATH,
+    LiveStream,
+    NoTicketInAccessLog,
+    hide_ticket_from_access_log,
+)
+from app.security import (
+    TOKEN_LIVE,
+    _create_token,
+    create_access_token,
+    create_live_ticket,
+    utcnow,
+)
 from app.services import live, portfolio
 from tests.conftest import fetch_all, module_factory, requires_db
 from tests.folder_helpers import ENROLLMENTS, class_world, enroll_class
@@ -582,7 +594,7 @@ async def test_the_stream_over_http(client, factory, fast):
 
     event.listen(engine.sync_engine, "before_cursor_execute", count)
     try:
-        refused = await client.get(STREAM_PATH, params=ticket)
+        refused = await client.get(STREAM_PATH, params={"ticket": create_live_ticket(person["id"])})
         assert refused.status_code == 429
         assert refused.json() == {"detail": "too_many_connections"}
         assert refused.headers["access-control-allow-origin"] == "*"
@@ -591,6 +603,81 @@ async def test_the_stream_over_http(client, factory, fast):
         event.remove(engine.sync_engine, "before_cursor_execute", count)
         for sub in subs:
             live.broker.unsubscribe(sub)
+
+
+@requires_db
+async def test_a_ticket_opens_one_stream(client, factory, fast):
+    """The pass travels in the address, so it may end up in a log: read there, it opens nothing."""
+    person = await factory.user("once")
+    ticket = {"ticket": create_live_ticket(person["id"])}
+    assert (await client.get(STREAM_PATH, params=ticket)).status_code == 200
+    again = await client.get(STREAM_PATH, params=ticket)
+    assert again.status_code == 401
+    assert again.json() == {"detail": "invalid_ticket"}
+    assert again.headers["access-control-allow-origin"] == "*"
+    # Another pass of the same person is another pass.
+    other = {"ticket": create_live_ticket(person["id"])}
+    assert (await client.get(STREAM_PATH, params=other)).status_code == 200
+
+
+@requires_db
+async def test_a_ticket_refused_for_being_full_is_spent_too(client, factory, fast):
+    person = await factory.user("fullonce")
+    person_id = uuid.UUID(person["id"])
+    ticket = {"ticket": create_live_ticket(person["id"])}
+    subs = [live.broker.subscribe(person_id, frozenset()) for _ in range(5)]
+    try:
+        assert (await client.get(STREAM_PATH, params=ticket)).status_code == 429
+    finally:
+        for sub in subs:
+            live.broker.unsubscribe(sub)
+    assert (await client.get(STREAM_PATH, params=ticket)).status_code == 401
+
+
+@requires_db
+async def test_a_ticket_without_a_number_opens_nothing(client, factory):
+    """What the API signed before passes had a number."""
+    person = await factory.user("numberless")
+    old = _create_token(person["id"], TOKEN_LIVE, timedelta(seconds=60))
+    assert (await client.get(STREAM_PATH, params={"ticket": old})).status_code == 401
+
+
+def test_spent_tickets_are_forgotten_once_they_expire():
+    spent = live.SpentTickets()
+    assert spent.spend("a", expires=100.0, now=50.0) is True
+    assert spent.spend("a", expires=100.0, now=60.0) is False
+    assert spent.spend("b", expires=160.0, now=70.0) is True
+    assert len(spent) == 2
+    # Expired, the signature already refuses it: no need to remember it.
+    assert spent.spend("c", expires=200.0, now=150.0) is True
+    assert len(spent) == 2
+    assert spent.spend("b", expires=160.0, now=155.0) is False
+    for bad in (None, "", 7):
+        assert spent.spend(bad, expires=100.0, now=50.0) is False
+
+
+def test_the_ticket_stays_out_of_the_access_log():
+    hide = NoTicketInAccessLog()
+
+    def line(path):
+        record = logging.LogRecord("uvicorn.access", logging.INFO, __file__, 1,
+                                   '%s - "%s %s HTTP/%s" %d', ("1.2.3.4:5", "GET", path, "1.1", 200), None)
+        assert hide.filter(record) is True
+        return record.getMessage()
+
+    assert line(STREAM_PATH + "?ticket=abc.def.ghi") == f'1.2.3.4:5 - "GET {STREAM_PATH} HTTP/1.1" 200'
+    assert line(STREAM_PATH) == f'1.2.3.4:5 - "GET {STREAM_PATH} HTTP/1.1" 200'
+    # Any other line is left as it is.
+    assert "?page=2" in line("/api/v1/honors?page=2")
+    odd = logging.LogRecord("uvicorn.access", logging.INFO, __file__, 1, "plain", None, None)
+    assert hide.filter(odd) is True and odd.getMessage() == "plain"
+
+
+def test_the_access_log_filter_is_installed_once():
+    access = logging.getLogger("uvicorn.access")
+    hide_ticket_from_access_log()
+    hide_ticket_from_access_log()
+    assert sum(isinstance(f, NoTicketInAccessLog) for f in access.filters) == 1
 
 
 @requires_db
