@@ -1052,7 +1052,9 @@ async def queue_pending_reviews(db: AsyncSession, background, *, enrollment_id) 
     * when the enrollment belongs to a course (mode COURSE), ALSO the instructor of that
       course — who may review it with no club at all: one unread notice per course whose
       count is the course's queue, linking to `/teach/courses/{id}`, and by e-mail at most
-      one per course every 12 hours (entity = the course).
+      one per course every 12 hours (entity = the course);
+    * when it is a class, ALSO the counselor of the member's unit (`_stage_counselor_notice`),
+      in the inbox only.
 
     Like the join requests of E4 it carries a count and never a name: some of the people
     in that queue are minors. Returns whether an e-mail was queued.
@@ -1070,7 +1072,69 @@ async def queue_pending_reviews(db: AsyncSession, background, *, enrollment_id) 
         queued = await _queue_club_pending_reviews(db, background, club=club, enrollment=enrollment)
     if enrollment.course_id is not None:
         queued = await _queue_course_pending_reviews(db, background, enrollment=enrollment) or queued
+    if club is not None and enrollment.program_id is not None:
+        await _stage_counselor_notice(db, club=club, enrollment=enrollment)
     return queued
+
+
+async def counselor_pending_reviews(db: AsyncSession, counselor, club) -> int:
+    """Requirements SENT in the classes `counselor` follows: the rows their own queue lists."""
+    from app.models import HonorEnrollment, RequirementProgress, User
+    from app.rbac import followed_classes
+
+    followed = await followed_classes(db, counselor, club)
+    if followed is None:
+        return 0
+    stmt = (
+        select(func.count())
+        .select_from(RequirementProgress)
+        .join(HonorEnrollment, HonorEnrollment.id == RequirementProgress.enrollment_id)
+        .join(User, User.id == HonorEnrollment.user_id)
+        .where(
+            RequirementProgress.status == "SUBMITTED",
+            HonorEnrollment.status == "IN_PROGRESS",
+            followed,
+        )
+    )
+    return int((await db.execute(stmt)).scalar_one() or 0)
+
+
+async def _stage_counselor_notice(db: AsyncSession, *, club, enrollment) -> None:
+    """The counselor of the member's unit hears about a class in the inbox, never by e-mail:
+    ONE unread notice with the count of their own units, linking to the last folder sent.
+    Whoever also reviews for the club already has that notice."""
+    from app.models import ClubMembership, ClubUnit, User
+    from app.rbac import can_follow_class, can_review
+
+    counselor = (
+        await db.execute(
+            select(User)
+            .join(ClubUnit, ClubUnit.counselor_id == User.id)
+            .join(ClubMembership, ClubMembership.unit_id == ClubUnit.id)
+            .where(
+                ClubMembership.user_id == enrollment.user_id,
+                ClubMembership.club_id == club.id,
+                ClubMembership.status == "ACTIVE",
+            )
+        )
+    ).scalar_one_or_none()
+    if counselor is None or not await can_follow_class(db, counselor, enrollment):
+        return
+    if await can_review(db, counselor, enrollment):
+        return
+    pending = await counselor_pending_reviews(db, counselor, club)
+    if not pending:
+        return
+    await stage_inbox(
+        db,
+        user_id=counselor.id,
+        kind=PENDING_REVIEWS,
+        data={"club": club.name, "pending": pending},
+        count=pending,
+        link=portfolio_path(enrollment.id),
+        entity_type=ORGANIZATION,
+        entity_id=club.id,
+    )
 
 
 def _review_window(club, reach: Reach) -> str:

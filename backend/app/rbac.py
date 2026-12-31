@@ -10,7 +10,7 @@ import uuid
 from datetime import date, datetime, timedelta, timezone
 from typing import TYPE_CHECKING
 
-from sqlalchemy import exists, false, or_, select
+from sqlalchemy import ColumnElement, and_, exists, false, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
@@ -26,7 +26,7 @@ from app.models import (
     RoleAssignment,
     User,
 )
-from app.people import is_minor_user
+from app.people import is_minor_user, minor_condition
 from app.security import (
     ADMIN_ASSOCIATION,
     ADMIN_ROLES,
@@ -632,12 +632,17 @@ async def can_view_enrollment(
 
     Narrower than `can_view_portfolio` on purpose: the virtual instructor is a stranger to
     the club of a minor, so they see the enrollments of *their* course and nothing else of
-    that person's portfolio.
+    that person's portfolio. The counselor of a unit, likewise, only the classes of its
+    members (`can_follow_class`).
     """
     if await is_course_instructor(db, actor, enrollment):
         return True
     owner = await db.get(User, enrollment.user_id)
-    return owner is not None and await can_view_portfolio(db, actor, owner)
+    if owner is None:
+        return False
+    return await can_view_portfolio(db, actor, owner) or await can_follow_class(
+        db, actor, enrollment
+    )
 
 
 # ----------------------------------------------------------------------------
@@ -975,6 +980,68 @@ async def can_bulk_sign(
     if is_minor_user(member) and not may_handle_minors(actor):
         return False
     return await _covers_member(db, actor, member, reach)
+
+
+async def can_follow_class(db: AsyncSession, actor: User, enrollment: HonorEnrollment) -> bool:
+    """Read and give verdicts on THIS class enrollment as the counselor of the member's unit:
+    whoever leads it today (`club_units.counselor_id`), whatever their role.
+
+    Kept out of `can_review` on purpose: `can_view_portfolio` asks that one, and it would open
+    the member's whole portfolio. `followed_classes` is the same rule in SQL."""
+    if enrollment.program_id is None or enrollment.mode != "CLUB":
+        return False
+    if actor.id == enrollment.user_id:
+        return False
+    member = await db.get(User, enrollment.user_id)
+    club = await member_club(db, member)
+    if club is None or club.id != actor.organization_id:
+        return False
+    led_units = await led_unit_ids(db, actor, club)
+    if not led_units:
+        return False
+    unit_id = await db.scalar(
+        select(ClubMembership.unit_id).where(
+            ClubMembership.user_id == member.id,
+            ClubMembership.club_id == club.id,
+            ClubMembership.status == "ACTIVE",
+        )
+    )
+    if unit_id not in led_units:
+        return False
+    if is_minor_user(member) and not may_handle_minors(actor):
+        return False
+    return await _covers_member(db, actor, member)
+
+
+async def followed_classes(
+    db: AsyncSession, actor: User, club: Organization
+) -> ColumnElement[bool] | None:
+    """`can_follow_class` as ONE condition over `HonorEnrollment` joined to its `User`, for a
+    list or a count. None when `actor` leads no unit of `club`."""
+    from app.reach import reach_of  # that module imports this one
+
+    led_units = await led_unit_ids(db, actor, club)
+    if not led_units:
+        return None
+    # Aliased, so it never correlates with an enclosing query over memberships.
+    membership = aliased(ClubMembership)
+    conditions = [
+        HonorEnrollment.program_id.is_not(None),
+        HonorEnrollment.mode == "CLUB",
+        HonorEnrollment.user_id != actor.id,
+        User.organization_id == club.id,
+        User.id.in_(
+            select(membership.user_id).where(
+                membership.club_id == club.id,
+                membership.status == "ACTIVE",
+                membership.unit_id.in_(led_units),
+            )
+        ),
+        (await reach_of(db, actor, club)).where_person(User.id),
+    ]
+    if not may_handle_minors(actor):
+        conditions.append(~minor_condition())
+    return and_(*conditions)
 
 
 def can_invest_in_club(actor: User, club: Organization) -> bool:

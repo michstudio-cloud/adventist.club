@@ -225,12 +225,16 @@ class RequirementOut(BaseModel):
     evidences: list[EvidenceOut]
     # Bloque B · I3: how the course evaluates it (EXAM | REVIEW | EVIDENCE); None in CLUB.
     assessment: str | None = None
+    # May whoever asks send this COMPLETE requirement back?
+    can_reopen: bool = False
 
 
 class Permissions(BaseModel):
     is_owner: bool
     can_review: bool
     can_issue: bool
+    # May whoever asks open this person's whole portfolio, not only this enrollment?
+    can_view_portfolio: bool
 
 
 class EnrollmentSummary(BaseModel):

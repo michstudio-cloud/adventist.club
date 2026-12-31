@@ -1,9 +1,12 @@
 """Age of a person: the one place that decides who is a minor.
 
-Pure functions, no database. Registration, membership and the roster all read
-from here so that "minor" never means two different things.
+No database here: pure functions, and the same rule as a SQL condition.
+Registration, membership and the roster all read from here so that "minor" never
+means two different things.
 """
 from datetime import date
+
+from sqlalchemy import ColumnElement, and_, or_
 
 from app.models import User
 from app.security import utcnow
@@ -30,3 +33,13 @@ def is_minor(birth_date: date | None, declared_minor: bool, today: date | None =
 def is_minor_user(user: User, today: date | None = None) -> bool:
     """`birth_date` when it exists, the stored flag otherwise (spec E §5.9)."""
     return is_minor(user.birth_date, user.is_minor, today)
+
+
+def minor_condition(today: date | None = None) -> ColumnElement[bool]:
+    """`is_minor_user` as a condition over `User`. Never NULL, so it can be negated."""
+    today = today or utcnow().date()
+    try:
+        cutoff = today.replace(year=today.year - ADULT_AGE)
+    except ValueError:  # 29 February, and that year had none
+        cutoff = date(today.year - ADULT_AGE, 2, 28)
+    return or_(User.is_minor, and_(User.birth_date.is_not(None), User.birth_date > cutoff))
