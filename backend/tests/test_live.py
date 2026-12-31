@@ -1,0 +1,404 @@
+"""Carpeta de la clase — the live channel (D6): who hears of a change, when, and how it is written."""
+import uuid
+from contextlib import asynccontextmanager
+from datetime import timedelta
+
+import pytest
+
+from app.config import settings
+from app.db import SessionLocal, engine
+from app.models import HonorEnrollment, User
+from app.routers.live import STREAM_PATH, LiveStream
+from app.security import create_access_token, create_live_ticket, utcnow
+from app.services import live, portfolio
+from tests.conftest import fetch_all, module_factory, requires_db
+from tests.folder_helpers import ENROLLMENTS, class_world, enroll_class
+from tests.join_helpers import execute
+from tests.test_portfolio import (  # noqa: F401 (r2: fixture)
+    EVIDENCES,
+    _enroll,
+    _honor,
+    _review,
+    _submit,
+    r2,
+)
+
+factory = module_factory("live")
+
+TICKET = "/api/v1/live/ticket"
+PING, BYE = b": ping\n\n", b"event: bye\ndata: {}\n\n"
+
+
+@pytest.fixture
+def fast(monkeypatch):
+    monkeypatch.setattr(live, "HEARTBEAT_SECONDS", 0.01)
+    monkeypatch.setattr(live, "LIFETIME_SECONDS", 0.05)
+
+
+async def _topics(person) -> frozenset[str]:
+    async with SessionLocal() as db:
+        return await live.topics_for(db, await db.get(User, uuid.UUID(person["id"])))
+
+
+@asynccontextmanager
+async def listening(w, *keys):
+    """Each person of `w` connected with their real topics: {key: subscription}."""
+    subs = {}
+    try:
+        for key in keys:
+            subs[key] = live.broker.subscribe(uuid.UUID(w[key]["id"]), await _topics(w[key]))
+        yield subs
+    finally:
+        for sub in subs.values():
+            live.broker.unsubscribe(sub)
+
+
+def _told(card) -> list[dict]:
+    return [{"kind": "enrollment", "id": card["id"]}]
+
+
+def _enforce_letters(monkeypatch) -> None:
+    monkeypatch.setattr(
+        settings, "LEADER_VERIFICATION_ENFORCED_FROM", utcnow().date() - timedelta(days=1)
+    )
+
+
+# ----------------------------------------------------------------------------
+# The broker and what the stream writes
+# ----------------------------------------------------------------------------
+async def test_the_stream_pings_tells_and_says_goodbye(fast):
+    sub = live.Broker().subscribe(uuid.uuid4(), frozenset({"user:a"}))
+    stream = live.events(sub)
+    assert await anext(stream) == PING
+    assert await anext(stream) == PING
+    rest = [chunk async for chunk in stream]
+    assert rest[-1] == BYE and set(rest[:-1]) <= {PING}
+
+
+async def test_a_change_is_written_as_the_contract_says():
+    broker, entity = live.Broker(), uuid.uuid4()
+    sub = broker.subscribe(uuid.uuid4(), frozenset({"user:a", "club:c"}))
+    stream = live.events(sub)
+    assert await anext(stream) == PING
+    broker.publish({"user:a", "club:c"}, "enrollment", entity)
+    broker.publish({"user:b"}, "enrollment", uuid.uuid4())
+    assert await anext(stream) == (
+        f'event: change\ndata: {{"kind":"enrollment","id":"{entity}"}}\n\n').encode()
+    assert sub.take() == []
+    await stream.aclose()
+
+
+async def test_a_busy_stream_still_ends(fast):
+    broker = live.Broker()
+    sub = broker.subscribe(uuid.uuid4(), frozenset({"user:a"}))
+    last = None
+    async for chunk in live.events(sub):
+        last = chunk
+        broker.publish({"user:a"}, "enrollment", uuid.uuid4())
+    assert last == BYE
+
+
+def test_a_slow_client_does_not_pile_up():
+    broker, entity = live.Broker(), uuid.uuid4()
+    sub = broker.subscribe(uuid.uuid4(), frozenset({"user:a"}))
+    for _ in range(3):
+        broker.publish({"user:a"}, "enrollment", entity)
+    assert sub.take() == [{"kind": "enrollment", "id": str(entity)}]
+    assert sub.take() == []
+    broker.unsubscribe(sub)
+    broker.publish({"user:a"}, "enrollment", entity)
+    assert sub.take() == []
+
+
+def test_five_connections_per_person():
+    broker, person = live.Broker(), uuid.uuid4()
+    subs = [broker.subscribe(person, frozenset()) for _ in range(5)]
+    with pytest.raises(live.TooManyConnections):
+        broker.subscribe(person, frozenset())
+    broker.subscribe(uuid.uuid4(), frozenset())
+    broker.unsubscribe(subs[0])
+    broker.unsubscribe(subs[0])
+    assert broker.connections(person) == 4
+
+
+async def _vanish(send, receive=None) -> uuid.UUID:
+    person = uuid.uuid4()
+    response = LiveStream(live.broker.subscribe(person, frozenset()))
+    assert live.broker.connections(person) == 1
+
+    async def silent():
+        return {"type": "http.disconnect"}
+
+    scope = {"type": "http", "asgi": {"spec_version": "2.3" if receive is None else "2.4"}}
+    try:
+        await response(scope, receive or silent, send)
+    except Exception:  # noqa: BLE001 — whatever the server raises, the place is what matters
+        pass
+    return person
+
+
+async def test_a_client_that_vanishes_frees_its_place():
+    started = []
+
+    async def gone(message):
+        started.append(message["type"])
+        raise OSError("gone")
+
+    async def never():
+        raise AssertionError("not read")
+
+    # The very first write fails: the generator never starts.
+    assert live.broker.connections(await _vanish(gone, never)) == 0
+    assert started == ["http.response.start"]
+
+    async def quiet(message):
+        pass
+
+    # The server says it left while the stream waits for its heartbeat.
+    assert live.broker.connections(await _vanish(quiet)) == 0
+
+
+# ----------------------------------------------------------------------------
+# The topics of a connection (D8)
+# ----------------------------------------------------------------------------
+@requires_db
+async def test_the_topics_of_each_role(client, factory):
+    w = await class_world(factory, "topics")
+    own = {key: f"user:{person['id']}" for key, person in w.items()
+           if isinstance(person, dict) and "headers" in person}
+    club, ua, up = f"club:{w['club']['id']}", f"unit:{w['ua']}", f"unit:{w['up']}"
+    expected = {"a1": set(), "a2": set(), "waiting": set(), "sec_a": set(), "admin": set(),
+                "guardian": {own["a1"]}, "cou_a": {ua}, "cou_p": {up},
+                "ins_a": {club}, "dir_a": {club}, "director": {club}}
+    for key, extra in expected.items():
+        assert await _topics(w[key]) == {own[key]} | extra, key
+
+
+@requires_db
+async def test_an_unverified_instructor_has_no_club(client, factory):
+    w = await class_world(factory, "unverified")
+    await execute("UPDATE users SET verification_status = 'PENDING' WHERE id = :u",
+                  u=uuid.UUID(w["ins_a"]["id"]))
+    assert await _topics(w["ins_a"]) == {f"user:{w['ins_a']['id']}"}
+
+
+@requires_db
+async def test_topics_ask_for_the_church_letter(client, factory, monkeypatch):
+    w = await class_world(factory, "letter")
+    _enforce_letters(monkeypatch)
+    for key in ("cou_a", "ins_a"):
+        assert await _topics(w[key]) == {f"user:{w[key]['id']}"}, key
+
+
+@requires_db
+async def test_a_guardianship_ends_at_18(client, factory):
+    w = await class_world(factory, "adult")
+    own, child = f"user:{w['guardian']['id']}", f"user:{w['a1']['id']}"
+    # Without a birth date, having a guardian is what makes them a minor.
+    await execute("UPDATE users SET is_minor = false WHERE id = :u", u=uuid.UUID(w["a1"]["id"]))
+    assert await _topics(w["guardian"]) == {own, child}
+    await execute("UPDATE users SET birth_date = :b WHERE id = :u",
+                  b=utcnow().date() - timedelta(days=20 * 366), u=uuid.UUID(w["a1"]["id"]))
+    assert await _topics(w["guardian"]) == {own}
+
+
+# ----------------------------------------------------------------------------
+# What is told, and to whom
+# ----------------------------------------------------------------------------
+@requires_db
+async def test_a_change_reaches_whom_it_concerns(client, factory):
+    w = await class_world(factory, "reach")
+    card = await enroll_class(client, w["a1"], w["program"])
+    async with listening(w, "a1", "guardian", "cou_a", "ins_a", "director", "cou_p", "a2", "sec_a",
+                         "waiting", "admin", "x1") as subs:
+        assert (await _submit(client, w["a1"], card["id"], 1)).status_code == 200
+        assert {key for key, sub in subs.items() if sub.take() == _told(card)} == {
+            "a1", "guardian", "cou_a", "ins_a", "director"}
+        assert [key for key, sub in subs.items() if sub.take()] == []
+
+
+@requires_db
+async def test_nothing_is_told_when_the_transaction_rolls_back(client, factory):
+    w = await class_world(factory, "rollback")
+    card = await enroll_class(client, w["a1"], w["program"])
+    card_id = uuid.UUID(card["id"])
+    async with listening(w, "a1") as subs, SessionLocal() as db:
+        await portfolio.touch(db, await db.get(HonorEnrollment, card_id))
+        await db.rollback()
+        await db.commit()
+        assert subs["a1"].take() == []
+        # Closed without a commit, and the session used again.
+        await portfolio.touch(db, await db.get(HonorEnrollment, card_id))
+        await db.close()
+        await db.get(HonorEnrollment, card_id)
+        await db.commit()
+        assert subs["a1"].take() == []
+        async with db.begin_nested():
+            await portfolio.touch(db, await db.get(HonorEnrollment, card_id))
+        assert subs["a1"].take() == []  # a savepoint is not a commit
+        savepoint = await db.begin_nested()
+        await savepoint.rollback()  # ...and undoing another one loses nothing
+        await db.commit()
+        assert subs["a1"].take() == _told(card)
+        await db.commit()
+        assert subs["a1"].take() == []
+
+
+@requires_db
+async def test_every_mutation_of_the_folder_is_told(client, factory, r2):  # noqa: F811
+    w = await class_world(factory, "mutations")
+    card = await enroll_class(client, w["a1"], w["program"])
+    member, url = w["a1"]["headers"], f"{ENROLLMENTS}/{card['id']}/requirements/1"
+    requirement = (await fetch_all(
+        "SELECT program_requirement_id AS id FROM requirement_progress"
+        " WHERE enrollment_id = :e AND requirement_position = 2", e=uuid.UUID(card["id"])))[0]["id"]
+
+    async with listening(w, "cou_a") as subs:
+        async def told(call, status=200) -> list[dict]:
+            response = await call
+            assert response.status_code == status, response.text
+            return subs["cou_a"].take()
+
+        assert await told(client.put(url, json={"member_note": "Borrador"}, headers=member)) == _told(card)
+        assert await told(_submit(client, w["a1"], card["id"], 1)) == _told(card)
+        assert await told(_submit(client, w["a1"], card["id"], 1, "PENDING")) == _told(card)
+
+        reserved = await client.post(f"{url}/evidences", headers=member,
+                                     json={"content_type": "image/jpeg", "size_bytes": 2048})
+        assert reserved.status_code == 201, reserved.text
+        assert subs["cou_a"].take() == []  # nothing to see until the file is there
+        r2.store_last_upload(2048, "image/jpeg")
+        photo = f"{EVIDENCES}/{reserved.json()['evidence']['id']}"
+        assert await told(client.post(f"{photo}/complete", headers=member)) == _told(card)
+        assert await told(client.delete(photo, headers=member), 204) == _told(card)
+
+        assert await told(_review(client, w["cou_a"], card["id"], 1), 409) == []  # not sent
+        assert await told(_submit(client, w["a1"], card["id"], 1)) == _told(card)
+        assert await told(_review(client, w["cou_a"], card["id"], 1)) == _told(card)
+        assert await told(client.post(
+            f"/api/v1/clubs/{w['club']['id']}/classes/{w['program']['id']}/sign",
+            json={"entries": [{"enrollment_id": card["id"], "requirement_id": str(requirement)}]},
+            headers=w["director"]["headers"])) == _told(card)
+
+
+@requires_db
+async def test_an_investiture_is_told(client, factory, monkeypatch):
+    w = await class_world(factory, "invest")
+    monkeypatch.setattr(settings, "ISSUER_ORGANIZATION_CODE", w["issuer_code"])
+    card = await enroll_class(client, w["a1"], w["program"])
+    rows = await fetch_all(
+        "SELECT program_requirement_id AS id FROM requirement_progress WHERE enrollment_id = :e",
+        e=uuid.UUID(card["id"]))
+    assert len(rows) == 4
+    base = f"/api/v1/clubs/{w['club']['id']}/classes/{w['program']['id']}"
+    entries = [{"enrollment_id": card["id"], "requirement_id": str(row["id"])} for row in rows]
+    async with listening(w, "a1", "guardian", "cou_a") as subs:
+        signed = await client.post(f"{base}/sign", json={"entries": entries},
+                                   headers=w["director"]["headers"])
+        assert signed.json() == {"signed": 4, "skipped": []}
+        assert {key: sub.take() for key, sub in subs.items()} == dict.fromkeys(subs, _told(card))
+        invested = await client.post(f"{base}/invest", json={"enrollment_ids": [card["id"]]},
+                                     headers=w["director"]["headers"])
+        assert [row["enrollment_id"] for row in invested.json()["invested"]] == [card["id"]]
+        assert {key: sub.take() for key, sub in subs.items()} == dict.fromkeys(subs, _told(card))
+
+
+@requires_db
+async def test_an_honor_is_not_told_to_the_unit(client, factory):
+    w = await class_world(factory, "honor")
+    card = await _enroll(client, w["a1"], await _honor(factory, "honor-x"))
+    async with listening(w, "a1", "director", "cou_a") as subs:
+        assert (await _submit(client, w["a1"], card["id"], 1)).status_code == 200
+        assert {key: sub.take() for key, sub in subs.items()} == {
+            "a1": _told(card), "director": _told(card), "cou_a": []}
+
+
+# ----------------------------------------------------------------------------
+# The pass and the stream over HTTP
+# ----------------------------------------------------------------------------
+@requires_db
+async def test_the_ticket(client, factory, monkeypatch):
+    monkeypatch.setattr(settings, "PUBLIC_BASE_URL", "https://api.test/")
+    person = await factory.user("ticket")
+    assert (await client.post(TICKET)).status_code == 401
+    response = await client.post(TICKET, headers=person["headers"])
+    assert response.status_code == 200
+    body = response.json()
+    assert set(body) == {"ticket", "expires_in", "stream_url"}
+    assert body["expires_in"] == 60
+    assert body["stream_url"] == "https://api.test/api/v1/live/stream"
+    assert response.headers["cache-control"] == "no-store"
+    # It opens the stream and nothing else.
+    as_session = {"Authorization": f"Bearer {body['ticket']}"}
+    assert (await client.get("/api/v1/portfolio/me", headers=as_session)).status_code == 401
+
+
+@requires_db
+async def test_the_stream_refuses_a_bad_ticket(client, factory):
+    person = await factory.user("refused")
+    suspended = await factory.user("suspended", status="SUSPENDED")
+    bad = {"none": {}, "junk": {"ticket": "x"},
+           "session": {"ticket": create_access_token(person["id"])},
+           "expired": {"ticket": create_live_ticket(person["id"], lifetime=timedelta(seconds=-1))},
+           "suspended": {"ticket": create_live_ticket(suspended["id"])},
+           "nobody": {"ticket": create_live_ticket(uuid.uuid4())}}
+    for case, params in bad.items():
+        response = await client.get(STREAM_PATH, params=params)
+        assert response.status_code == 401, case
+        assert response.headers["access-control-allow-origin"] == "*", case
+
+
+@requires_db
+async def test_the_stream_over_http(client, factory, fast):
+    person = await factory.user("stream")
+    person_id = uuid.UUID(person["id"])
+    ticket = {"ticket": create_live_ticket(person["id"])}
+    response = await client.get(STREAM_PATH, params=ticket)
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("text/event-stream")
+    assert "no-store" in response.headers["cache-control"]
+    assert response.headers["x-accel-buffering"] == "no"
+    assert response.content.startswith(PING) and response.content.endswith(BYE)
+    assert live.broker.connections(person_id) == 0
+    assert engine.pool.checkedout() == 0
+
+    subs = [live.broker.subscribe(person_id, frozenset()) for _ in range(5)]
+    try:
+        refused = await client.get(STREAM_PATH, params=ticket)
+        assert refused.status_code == 429
+        assert refused.json() == {"detail": "too_many_connections"}
+        assert refused.headers["access-control-allow-origin"] == "*"
+    finally:
+        for sub in subs:
+            live.broker.unsubscribe(sub)
+
+
+@requires_db
+async def test_an_open_stream_holds_no_database_connection(client, factory, monkeypatch):
+    person = await factory.user("idle")
+    held = []
+
+    async def events(sub):
+        held.append((sub.topics, engine.pool.checkedout()))
+        yield PING
+
+    monkeypatch.setattr(live, "events", events)
+    response = await client.get(STREAM_PATH, params={"ticket": create_live_ticket(person["id"])})
+    assert response.content == PING
+    assert held == [(frozenset({f"user:{person['id']}"}), 0)]
+
+
+@requires_db
+async def test_only_the_stream_is_open_to_any_origin(client, factory, fast):
+    person = await factory.user("origins")
+    ours, other = settings.cors_list[0], "https://club.test"
+    for origin in (ours, other):
+        response = await client.get(STREAM_PATH, headers={"Origin": origin},
+                                    params={"ticket": create_live_ticket(person["id"])})
+        assert response.status_code == 200
+        assert response.headers.get_list("access-control-allow-origin") == ["*"]
+        assert "access-control-allow-credentials" not in response.headers
+    ticket = {origin: await client.post(TICKET, headers={**person["headers"], "Origin": origin})
+              for origin in (ours, other)}
+    assert "access-control-allow-origin" not in ticket[other].headers
+    assert ticket[ours].headers["access-control-allow-origin"] == ours

@@ -92,6 +92,9 @@ TOKEN_ACCESS = "access"
 TOKEN_REFRESH = "refresh"
 TOKEN_TEMP_MFA = "temp_mfa"
 TEMP_MFA_TOKEN_MINUTES = 5
+# The pass of the live channel (app/routers/live.py). It travels in the URL, so it is short.
+TOKEN_LIVE = "live"
+LIVE_TICKET_SECONDS = 60
 # Claim that says "this session was born of a second factor". Absent on every
 # token minted before E1 and on tokens issued by plain password login.
 MFA_CLAIM = "mfa"
@@ -219,6 +222,13 @@ def create_temp_mfa_token(
         user_id, TOKEN_TEMP_MFA, timedelta(minutes=TEMP_MFA_TOKEN_MINUTES), auth_time=auth_time,
         password=password,
     )
+
+
+def create_live_ticket(user_id, *, lifetime: timedelta | None = None) -> str:
+    """It opens the live stream and nothing else."""
+    if lifetime is None:
+        lifetime = timedelta(seconds=LIVE_TICKET_SECONDS)
+    return _create_token(user_id, TOKEN_LIVE, lifetime)
 
 
 def decode_claims(token: str, expected_type: str) -> dict | None:

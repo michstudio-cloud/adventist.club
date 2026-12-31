@@ -81,7 +81,7 @@ from app.schemas.portfolio import (
     UploadTarget,
 )
 from app.security import CLUB_DIRECTOR, utcnow
-from app.services import private_storage
+from app.services import live, private_storage
 # Bloque F: the requirement adapter (§1.1) and everything a program adds on top of block A.
 # Neither module imports this one at import time, so there is no cycle.
 from app.services import certificate_signatures, curriculum, memberships, programs
@@ -186,11 +186,14 @@ async def _require_viewer(db: AsyncSession, actor: User, enrollment: HonorEnroll
         raise HTTPException(status.HTTP_403_FORBIDDEN, "No tienes permiso para ver este portafolio")
 
 
-async def _touch(db: AsyncSession, enrollment: HonorEnrollment) -> None:
-    """Every write re-reads the member's current club, so `club_id` is right when it freezes."""
+async def _touch(db: AsyncSession, enrollment: HonorEnrollment, *, announce: bool = True) -> None:
+    """Every write re-reads the member's current club, so `club_id` is right when it freezes,
+    and (`announce`) is told on the live channel once it commits."""
     club = await member_club(db, await db.get(User, enrollment.user_id))
     enrollment.club_id = club.id if club else None
     enrollment.updated_at = utcnow()
+    if announce:
+        await live.stage_enrollment(db, enrollment)
 
 
 # Bloque F · F3: the club's bulk acts refresh the enrollments they change with the same rule.
@@ -850,7 +853,7 @@ async def add_evidence(
     except private_storage.PrivateStorageNotConfigured:
         raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, private_storage.NOT_CONFIGURED_DETAIL)
     db.add(evidence)
-    await _touch(db, enrollment)
+    await _touch(db, enrollment, announce=False)  # nothing to see until the file is there
     await db.commit()
     return EvidenceUpload(evidence=_evidence_out(evidence), upload=UploadTarget(**upload))
 
@@ -1464,3 +1467,4 @@ async def recompute_ready(db: AsyncSession, enrollment: HonorEnrollment) -> None
     elif not all_complete and enrollment.status == READY:
         enrollment.status, enrollment.ready_at = IN_PROGRESS, None
     enrollment.updated_at = now
+    await live.stage_enrollment(db, enrollment)
