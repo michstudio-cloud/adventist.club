@@ -197,6 +197,11 @@ async def test_moving_a_meeting(client, factory):
     # Its own date moves nothing.
     assert (await _changed(client, w, taken, held_on=_on(0), place="Patio"))["place"] == "Patio"
 
+    (trail,) = await _audit("MEETING_UPDATE", meeting)
+    assert (trail["held_on_from"], trail["held_on"]) == (_on(0), _on(7))
+    (unmoved,) = await _audit("MEETING_UPDATE", taken)
+    assert "held_on_from" not in unmoved
+
 
 async def test_moving_a_meeting_resets_its_frozen_sheet(client, factory):
     w = await agenda_world(factory, "sheet")

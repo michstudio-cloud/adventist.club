@@ -626,6 +626,8 @@ async def update_meeting(
         ends = {"ministry_from": meeting.ministry_id, "ministry_to": values["ministry_id"]}
         refs = await ministry_service.refs_by_id(db, ends.values())
         moved = {key: refs[id_].slug if id_ else None for key, id_ in ends.items()}
+    if values.get("held_on", meeting.held_on) != meeting.held_on:
+        moved["held_on_from"] = meeting.held_on.isoformat()
     was_cancelled = meeting.cancelled_at is not None
     for field, value in values.items():
         setattr(meeting, field, value)
@@ -1462,8 +1464,8 @@ async def summary(
     starts_on: date | None,
     ends_on: date | None,
 ) -> AttendanceSummary:
-    """`meetings` counts those the caller sees; the figures of each person, every meeting of the
-    club they were on the list of."""
+    """`meetings` counts those the caller sees, without the cancelled ones; the figures of each
+    person, every meeting of the club they were on the list of."""
     ends_on = ends_on or _today()
     starts_on = starts_on or ends_on - timedelta(days=SUMMARY_DEFAULT_DAYS)
     if starts_on > ends_on:
@@ -1478,6 +1480,7 @@ async def summary(
                 ClubMeeting.club_id == club.id,
                 ClubMeeting.held_on >= starts_on,
                 ClubMeeting.held_on <= ends_on,
+                ClubMeeting.cancelled_at.is_(None),
                 sight.where(),
             )
         )

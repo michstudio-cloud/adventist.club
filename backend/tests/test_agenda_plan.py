@@ -116,6 +116,7 @@ async def test_changing_what_an_item_is(client, factory):
         " ORDER BY created_at", m=m["id"])
     assert [(row["metadata_json"]["kind"], row["metadata_json"]["unit_id"]) for row in trail] == [
         ("CLASS", w["ua"]), ("HONOR", w["ua"]), ("NOTE", None)]
+    assert [row["metadata_json"]["honor_id"] for row in trail] == [None, w["honor"]["id"], None]
     assert {row["metadata_json"]["item_id"] for row in trail} == {item["id"]}
     assert (await _delete(client, w, m, item)).status_code == 204
     cleared = await fetch_one(

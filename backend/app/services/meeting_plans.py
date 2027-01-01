@@ -236,7 +236,7 @@ async def _save(
     for key in _FIELDS:
         setattr(item, key, values[key])
     item.updated_at, item.updated_by = utcnow(), actor.id
-    metadata = {**_trail(item, "program_id", "requirement_id"), "note": item.note}
+    metadata = {**_trail(item, "program_id", "requirement_id", "honor_id"), "note": item.note}
     await _written(db, "MEETING_PLAN_SET", club, meeting, actor, metadata, request)
 
 

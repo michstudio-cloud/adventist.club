@@ -558,6 +558,30 @@ async def test_attendance_summary_by_member_and_unit(client, world, factory):
                              headers=world["stranger"]["headers"])).status_code == 403
 
 
+async def test_a_cancelled_meeting_is_not_counted_in_the_summary(client, world):
+    headers = world["director"]["headers"]
+
+    async def counted() -> int:
+        response = await client.get(_url(world, "/attendance/summary"), headers=headers)
+        assert response.status_code == 200, response.text
+        return response.json()["meetings"]
+
+    before = await counted()
+    created = await client.post(
+        _url(world, "/meetings"), headers=headers,
+        json={"held_on": (TODAY - timedelta(days=3)).isoformat(), "title": "Se cancela"},
+    )
+    assert created.status_code == 201, created.text
+    assert await counted() == before + 1
+    for cancelled, expected in ((True, before), (False, before + 1)):
+        changed = await client.patch(
+            _url(world, f"/meetings/{created.json()['id']}"), headers=headers,
+            json={"cancelled": cancelled},
+        )
+        assert changed.status_code == 200, changed.text
+        assert await counted() == expected, cancelled
+
+
 # ----------------------------------------------------------------------------
 # can_approve_activity: the secretary registers attendance, never service hours
 # ----------------------------------------------------------------------------
