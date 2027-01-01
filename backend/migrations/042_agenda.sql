@@ -11,9 +11,11 @@
 --   3. Tablas nuevas `club_meeting_plan_items` y `agenda_feeds`.
 --   4. Copia cada plan de `club_meeting_unit_plans` como un punto CLASS de su unidad, solo si
 --      esa unidad no tiene ya uno en esa reunión.
---   5. `audit_log`: una fila MIGRATION_042, la marca de la copia. La marca y las filas copiadas
---      llevan el mismo `created_at`, porque van en la misma transacción: así se sabe después qué
---      planes cambió el código anterior entre la copia y el despliegue.
+--   5. `audit_log`: una fila MIGRATION_042, la marca de la copia. En la PRIMERA corrida la marca
+--      y las filas copiadas llevan el mismo `created_at`, porque van en la misma transacción: así
+--      se sabe después qué planes cambió el código anterior entre la copia y el despliegue. La
+--      marca se escribe una sola vez: si se corre de nuevo antes del despliegue, los planes
+--      antiguos más nuevos se copian con un `created_at` posterior al de la marca.
 --
 -- PARA QUÉ: miembros y tutores ven qué toca cada sábado, a qué hora y dónde, y lo llevan en su
 -- calendario.

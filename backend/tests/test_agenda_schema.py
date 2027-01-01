@@ -115,6 +115,33 @@ async def test_the_copy_runs_twice_without_doubling(factory):
     assert [(m["entity_type"], m["entity_id"]) for m in marks] == [("SCHEMA", "042_agenda")]
 
 
+async def test_the_first_copy_has_the_instant_of_the_mark(factory):
+    """What the check queries after the deploy rely on."""
+    club = await factory.org("first-copy", "club")
+    author = uuid.UUID((await factory.user("first-author", "CLUB_DIRECTOR", club["id"]))["id"])
+    program = await _program(factory, "first-class")
+    units = [uuid.UUID(await unit(factory, f"first-{n}", club)) for n in (1, 2)]
+    meeting = await new_meeting(club, "Primera copia")
+    for unit_id in units:
+        await run(INSERT_OLD_PLAN, meeting=meeting, unit=unit_id, program=uuid.UUID(program["id"]),
+                  requirement=None, note=None, by=author)
+
+    async with SessionLocal() as db:
+        # As in a database without 042 yet; nothing of this stays.
+        await db.execute(text("DELETE FROM audit_log WHERE action = 'MIGRATION_042'"))
+        for statement in _statements(MIGRATION.read_text()):
+            await db.execute(text(statement))
+        marks = (await db.execute(
+            text("SELECT created_at FROM audit_log WHERE action = 'MIGRATION_042'")
+        )).scalars().all()
+        copied = (await db.execute(
+            text("SELECT created_at FROM club_meeting_plan_items WHERE meeting_id = :m"),
+            {"m": meeting},
+        )).scalars().all()
+        await db.rollback()
+    assert len(marks) == 1 and copied == marks * 2
+
+
 async def test_old_rows_keep_working(factory):
     club = await factory.org("old-rows", "club")
     meeting_id = await new_meeting(club, "Como antes")
