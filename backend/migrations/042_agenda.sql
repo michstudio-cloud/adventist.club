@@ -27,6 +27,10 @@
 -- código nuevo sobre una base sin ella falla toda lectura de `organizations`. Idempotente. Con
 -- el código nuevo ya publicado no hay que repetirla: copiaría otra vez los planes antiguos que
 -- alguien haya quitado desde entonces.
+-- Y al revés: con la 042 en producción, un nodo de evento que siga con la imagen anterior no
+-- sincroniza a mano (`nodo_sync_core.check_schemas` exige las mismas columnas en `organizations`)
+-- hasta que se actualice. Antes de aplicarla en producción, comprobar que ningún evento tiene un
+-- nodo en campo. Un nodo necesita juntas la 042 y la imagen nueva.
 -- En una sola transacción (psql -1 -f 042_agenda.sql), y dentro de ella primero:
 --   SET LOCAL lock_timeout = '5s';
 --

@@ -1199,7 +1199,14 @@ una reunión o de su plan. La firma avisa como la firma en bloque (`enrollment`)
 1. La 042, que solo añade: el API publicado sigue funcionando con ella puesta. Se ensaya antes en una rama de la base; en
    producción, solo con la palabra del propietario, en una sola transacción y **una sola vez**. También en los nodos de
    evento antes de llevarles el código nuevo: sin ella falla toda lectura de `organizations`.
+   **Antes de aplicarla en producción, comprobar que ningún evento tiene un nodo en campo.** La sincronización manual
+   compara las columnas de `organizations` y exige que sean las mismas: con la 042 en producción, un nodo que siga con la
+   imagen anterior se detiene con `SchemaMismatch` hasta que se actualice. A un nodo se le llevan juntas la 042 y la
+   imagen nueva.
 2. El API. `PUBLIC_BASE_URL` tiene que ser su dirección pública con https: de ella sale el enlace del calendario.
+   **La comprobación de salud (`/api/v1/health`) depende ahora de la 042:** lee también `organizations.time_zone`. Sobre una
+   base sin la 042 responde 500, el despliegue no sale y sigue sirviendo la imagen anterior. Si pasa, se aplica la 042
+   (paso 1) y se vuelve a desplegar.
 3. La consulta de abajo.
 4. La web.
 
@@ -1207,13 +1214,28 @@ Vuelta atrás: publicar el API anterior; la 042 se queda.
 
 **La consulta de la copia,** para correr nada más desplegar el API. Las dos vacías: no hay nada que pasar. La copia no se
 repite a ciegas: resucitaría puntos borrados ya con el API nuevo. Los cinco minutos cubren la diferencia de reloj entre el
-servidor y la base; una fila de esa franja puede estar ya copiada. La 042 se aplica una vez; el `>=` de la segunda es por si
-se corrió otra antes del despliegue, porque lo copiado entonces lleva un `created_at` posterior al de la marca. Su
-`updated_at < created_at` deja fuera los puntos escritos o cambiados con el API nuevo, que nunca tuvieron plan antiguo y no
-hay que borrar: solo una fila copiada y sin tocar conserva la fecha, anterior, de su plan.
+servidor y la base. La 042 se aplica una vez; el `>=` de la segunda es por si se corrió otra antes del despliegue, porque lo
+copiado entonces lleva un `created_at` posterior al de la marca.
+
+**Qué se hace con cada fila de la primera.** Que salga no quiere decir que falte su punto: puede estar ya copiada, por la
+franja de cinco minutos o porque la 042 se corrió otra vez. Por cada fila se mira antes si esa unidad ya tiene un punto
+`CLASS` en esa reunión:
+
+- **Si lo tiene,** se compara con la fila y se actualiza ese mismo punto con lo que difiera. **No se inserta otro:** la
+  unidad quedaría con dos puntos de clase. Si el `updated_at` del punto es posterior al de la fila, alguien lo cambió ya con
+  el API nuevo, y se deja como está.
+- **Solo si no lo tiene,** se inserta uno.
+
+La fila sigue saliendo en la consulta después de pasarla, porque el plan antiguo no se toca: no hay que pasarla dos veces.
+
+**Qué deja fuera la segunda.** Su `updated_at < created_at` lista solo las filas copiadas y sin tocar, que conservan la
+fecha, anterior, de su plan. No salen los puntos creados con el API nuevo, que nunca tuvieron plan antiguo y no hay que
+borrar. Tampoco sale un punto copiado que después se editó o se movió con el API nuevo: ese sí tuvo plan antiguo, pero la
+consulta ya no lo distingue. Por eso las dos se corren nada más desplegar.
 
 ```sql
--- 1. Legacy plans the previous API saved after 042 copied them: move each one by hand.
+-- 1. Legacy plans the previous API saved after 042 copied them. For each row: if the unit already has
+--    a CLASS item in that meeting, compare and update that item; only otherwise insert one.
 SELECT p.meeting_id, p.unit_id, p.program_id, p.requirement_id, p.note, p.updated_at
 FROM club_meeting_unit_plans p
 WHERE p.updated_at > (SELECT created_at - interval '5 minutes' FROM audit_log WHERE action = 'MIGRATION_042');
@@ -1233,8 +1255,12 @@ WHERE i.kind = 'CLASS' AND i.unit_id IS NOT NULL
   cuenta «Carpeta de la clase».
 - Los calendarios ajenos vuelven a leer el enlace cada varias horas: un cambio de última hora se ve enseguida en la app, no
   en el calendario.
-- Los registros de la plataforma de alojamiento guardan la dirección entera del calendario, secreto incluido. El enlace solo
-  deja leer fechas, y se regenera.
+- Los registros de la plataforma de alojamiento guardan la dirección entera del calendario, secreto incluido. Quien tenga
+  ese enlace lee, sin sesión, las reuniones del club de su dueño y las del club de cada uno de sus hijos menores con
+  consentimiento aprobado: el nombre del club, el título, la fecha, la **hora**, el **lugar**, qué llevar, el programa, el
+  plan del día y, si se canceló, el motivo. Es decir, **dónde y cuándo van a estar menores**. El sistema no pone ningún
+  nombre de persona ni de unidad; lo que el personal escriba a mano sale tal cual. El enlace se regenera en cualquier
+  momento, y el anterior deja de funcionar al instante.
 - Rotar `JWT_SECRET` deja los enlaces funcionando, pero ya no se pueden volver a enseñar: hay que regenerarlos.
 - Los puntos copiados por la 042 tienen `position` 0 hasta que se añada, mueva o quite uno en su reunión. Salen igual, en un
   orden fijo.
