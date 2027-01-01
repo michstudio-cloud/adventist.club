@@ -237,6 +237,9 @@ SITE_RESOLVE_LIMIT = AddressLimit("site-resolve", "30/minute")
 # `GET /portfolio/enrollments/{id}/folder.pdf`: each one reads and draws up to 200 photos.
 FOLDER_PDF_LIMIT = PersonLimit("folder-pdf", "10/hour")
 
+# `GET /agenda/feed/{secret}.ics`, by the owner of the link: whoever reads it has no session.
+AGENDA_FEED_LIMIT = PersonLimit("agenda-feed", "120/hour")
+
 LOGIN_ACCOUNT_LIMIT = AccountLimit("login", settings.RATE_LIMIT_LOGIN_ACCOUNT)
 LOGIN_ACCOUNT_DEVICE_LIMIT = AccountDeviceLimit("login-device", settings.RATE_LIMIT_LOGIN_ACCOUNT_DEVICE)
 LOGIN_DEVICE_LIMIT = DeviceLimit("login-any-account", settings.RATE_LIMIT_LOGIN_DEVICE)

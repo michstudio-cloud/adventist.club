@@ -190,3 +190,10 @@ class AgendaEntry(BaseModel):
 class AgendaOut(BaseModel):
     club: AgendaClub
     entries: list[AgendaEntry]
+
+
+class FeedOut(BaseModel):
+    """The private link of a person's calendar. Whoever has it reads the calendar."""
+
+    url: str
+    created_at: datetime

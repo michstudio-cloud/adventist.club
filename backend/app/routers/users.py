@@ -3,7 +3,7 @@ import uuid
 from datetime import date
 
 import anyio
-from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, Query, Request, UploadFile, status
+from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, Query, Request, Response, UploadFile, status
 from sqlalchemy import or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -33,7 +33,7 @@ from app.rbac import (
     outranks,
 )
 from app.reach import reach_of
-from app.schemas.agenda import AgendaOut
+from app.schemas.agenda import AgendaOut, FeedOut
 from app.schemas.auth import MFAResetRequest, RoleName
 from app.schemas.membership import as_club_ref
 from app.schemas.ministry import PreferencesUpdate
@@ -50,6 +50,7 @@ from app.schemas.user import (
 )
 from app.security import INSTRUCTOR, MASTER_GC, PARENT_GUARDIAN, STUDENT, utcnow
 from app.services import agenda as agenda_service
+from app.services import agenda_feed
 from app.services import attendance as attendance_service
 from app.services import email as email_service
 from app.services import join_intents
@@ -587,6 +588,42 @@ async def get_user_agenda(
     return await agenda_service.person_agenda(
         db, target, club, starts_on=starts_on, ends_on=ends_on, locale=locale
     )
+
+
+def _require_own_feed(current_user: User, user_id: uuid.UUID) -> None:
+    """The link opens the calendar to whoever has it: nobody else sees it, guardian or staff."""
+    if user_id != current_user.id:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, USER_NOT_FOUND)
+
+
+@router.post("/{user_id}/agenda/feed", response_model=FeedOut)
+async def create_agenda_feed(
+    user_id: uuid.UUID,
+    response: Response,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """A new link to their calendar. The one they had stops working."""
+    _require_own_feed(current_user, user_id)
+    url, created_at = await agenda_feed.create(db, current_user)
+    response.headers["Cache-Control"] = "no-store"
+    return FeedOut(url=url, created_at=created_at)
+
+
+@router.get("/{user_id}/agenda/feed", response_model=FeedOut)
+async def get_agenda_feed(
+    user_id: uuid.UUID,
+    response: Response,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    _require_own_feed(current_user, user_id)
+    feed = await agenda_feed.show(db, current_user)
+    if feed is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, agenda_feed.FEED_NOT_FOUND)
+    url, created_at = feed
+    response.headers["Cache-Control"] = "no-store"
+    return FeedOut(url=url, created_at=created_at)
 
 
 @router.get("/{user_id}/xp", response_model=PersonXp)

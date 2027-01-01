@@ -51,12 +51,14 @@ from app.routers import nodo_operador as nodo_operador_router
 from app.routers import sites as sites_router
 # Carpeta de la clase: the live channel; `AppCORS` leaves its stream open to any origin.
 from app.routers import live as live_router
+# Agenda del club: the calendar of a person, by its secret link.
+from app.routers import agenda as agenda_router
 from app.services.device_tracker import DeviceTrackerMiddleware
 # Issuance lives in the service so the portfolio issues the very same certificate; the names stay importable from here.
 from app.services.certificates import REVOKED_STATUS, course_context, get_or_create_club, get_or_create_template, hash_cert, issue_certificate, resolve_issuer_organization, template_slug
 
 init_sentry()  # no-op unless SENTRY_DSN is set
-live_router.hide_ticket_from_access_log()  # the pass of the stream travels in its address
+live_router.hide_ticket_from_access_log()  # the pass of the stream and the secret of a calendar travel in the address
 app=FastAPI(title=settings.APP_NAME,version="0.3.0")
 from app.services.event_preview import PreviewReadOnlyMiddleware  # noqa: E402
 # 031: inner to CORS (added first): a write sent from «Ver como…» answers 403, with CORS headers.
@@ -85,6 +87,7 @@ app.include_router(director_requests_router.activity_router)
 # Marca blanca por club (035): the club's own brand.
 app.include_router(sites_router.router)
 app.include_router(live_router.router)
+app.include_router(agenda_router.router)
 # Thumbnails of the certificate designs into R2 right after a deploy (see the router): the test client
 # never runs startup handlers, and without R2 the hook is a no-op.
 app.add_event_handler("startup", template_thumbnails_router.schedule_warm_up)
