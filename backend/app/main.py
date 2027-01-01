@@ -169,6 +169,9 @@ async def root():return {"service":"adventist.club","api":"/api/v1","docs":"/doc
 @app.get("/api/v1/health")
 async def health(db:AsyncSession=Depends(get_db)):
     await db.execute(select(Ministry.id).limit(1))
+    # A column of 042_agenda.sql: on a database without it this fails, so the deploy does not go
+    # live and the previous image keeps serving. No row is needed.
+    await db.execute(select(Organization.time_zone).limit(1))
     return {"ok":True,"service":"adventist.club","database":"connected"}
 
 @app.get("/api/v1/ministries")
