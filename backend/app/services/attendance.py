@@ -85,6 +85,8 @@ ATTENDANCE, APPROVED = "ATTENDANCE", "APPROVED"
 ROSTER_WINDOW_DAYS = 90
 SUMMARY_DEFAULT_DAYS = 90
 MAX_DAYS_AHEAD = 180
+# The dates of one weekday from today up to that day: what one repetition creates at most.
+MAX_COPIES = MAX_DAYS_AHEAD // 7 + 1
 MAX_OUTING_DAYS = 30
 
 FORBIDDEN = "No tienes permiso para pasar lista en este club"
@@ -541,14 +543,16 @@ async def _schedule_change(
     db: AsyncSession, club: Organization, meeting: ClubMeeting, changes: dict
 ) -> dict:
     """The dates and hours `changes` leaves in the meeting. Its date changes only while nobody
-    has a row on its list, and takes the last day along unless that one comes too. The caller
-    holds the lock of the meeting."""
+    has a row on its list; it takes the last day along, unless that one comes too, and unfreezes
+    the sheet. The caller holds the lock of the meeting."""
     values = {key: changes[key] for key in ("held_on", "ends_on") if key in changes}
     values |= {key: _clock(changes[key]) for key in ("starts_at", "ends_at") if key in changes}
     held_on = values.get("held_on", meeting.held_on)
     if held_on != meeting.held_on:
         _require_near(held_on)
         await _require_empty_list(db, meeting)
+        # A sheet left by a list since emptied was frozen for the old date (`sheet_of`).
+        values["sheet"] = None
         if "ends_on" not in values and meeting.ends_on is not None:
             values["ends_on"] = meeting.ends_on + (held_on - meeting.held_on)
     if "starts_at" in values and values["starts_at"] is None:
@@ -698,20 +702,23 @@ async def repeat_meeting(
     until: date,
     request: Request | None = None,
 ) -> tuple[list[ClubMeeting], list[date]]:
-    """Copy the meeting every seven days up to `until`: -> (the copies, the dates skipped because
-    they already have one like it). Each copy is a meeting of its own, active, without the plan,
+    """Copy the meeting every seven days up to `until`, from today on: -> (the copies, the dates
+    skipped because they already have one like it). Each copy is a meeting of its own, active, without the plan,
     the notes or the sheet."""
     await _require_editor(db, actor, club)
     await lock_meeting(db, meeting, sight)
     _require_near(until)
-    weeks = (until - meeting.held_on).days // 7
-    if weeks < 1:
+    # Rounded up: the first week that does not fall before today.
+    first = max(1, -((meeting.held_on - _today()).days // 7))
+    weeks = range(first, (until - meeting.held_on).days // 7 + 1)
+    if not weeks:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, INVALID_RANGE)
+    assert len(weeks) <= MAX_COPIES, "`until` and today bound the dates"
     refs = await ministry_service.refs_by_id(db, [meeting.ministry_id])
     ministry = refs.get(meeting.ministry_id)
     created: list[ClubMeeting] = []
     skipped: list[date] = []
-    for week in range(1, weeks + 1):
+    for week in weeks:
         shift = timedelta(days=7 * week)
         held_on = meeting.held_on + shift
         if await _title_taken(

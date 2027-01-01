@@ -197,6 +197,27 @@ async def test_moving_a_meeting(client, factory):
     assert (await _changed(client, w, taken, held_on=_on(0), place="Patio"))["place"] == "Patio"
 
 
+async def test_moving_a_meeting_resets_its_frozen_sheet(client, factory):
+    w = await agenda_world(factory, "sheet")
+    meeting = await new_meeting(client, w)
+    entry = {"membership_id": w["a1"]["membership_id"], "status": "PRESENT", "marks": []}
+    saved = await call(client, w, "director", "PUT", f"/meetings/{meeting['id']}/sheet",
+                       {"entries": [entry]})
+    assert saved.status_code == 200 and saved.json()["sheet"]["frozen"] is True, saved.text
+    emptied = await take_list(client, w, meeting["id"], {})
+    assert emptied.status_code == 200 and sum(emptied.json()["counts"].values()) == 0
+
+    for body in ({"place": "Patio"}, {"held_on": _on(0)}):  # neither moves it
+        await _changed(client, w, meeting, **body)
+        assert (await _detail(client, w, meeting))["sheet"]["frozen"] is True, body
+    await _changed(client, w, meeting, held_on=_on(7))
+    assert (await _detail(client, w, meeting))["sheet"]["frozen"] is False
+    # SQL NULL, as in a meeting whose sheet was never saved.
+    stored = await fetch_one("SELECT sheet IS NULL AS unset FROM club_meetings WHERE id = :id",
+                             id=uuid.UUID(meeting["id"]))
+    assert stored["unset"]
+
+
 async def test_cancelling_and_reactivating(client, factory):
     w = await agenda_world(factory, "cancel")
     meeting = await new_meeting(client, w)
@@ -305,6 +326,31 @@ async def test_repeating_a_meeting(client, factory):
         assert _answer(await _repeat(client, w, meeting, until)) == (422, code), until
     again = (await _repeat(client, w, meeting, _on(28))).json()
     assert again["created"] == [] and len(again["skipped"]) == 4
+
+
+async def test_repeating_an_old_meeting(client, factory):
+    """The dates stay on its weekday, and only those from today on are created."""
+    w = await agenda_world(factory, "old")
+
+    async def held(days_ago: int) -> dict:
+        meeting = await new_meeting(client, w)
+        await execute("UPDATE club_meetings SET held_on = :on WHERE id = :id",
+                      on=DAY - timedelta(days=days_ago), id=uuid.UUID(meeting["id"]))
+        return meeting
+
+    for days_ago, dates in ((70, [_on(0), _on(7), _on(14)]), (68, [_on(2), _on(9)])):
+        meeting = await held(days_ago)
+        response = await _repeat(client, w, meeting, _on(14))
+        assert response.status_code == 200, response.text
+        assert [copy["held_on"] for copy in response.json()["created"]] == dates, days_ago
+        assert response.json()["skipped"] == []
+        assert _answer(await _repeat(client, w, meeting, _on(-1))) == (422, "invalid_range")
+    # None of its dates falls between today and then.
+    assert _answer(await _repeat(client, w, await held(68), _on(1))) == (422, "invalid_range")
+
+    ancient = (await _repeat(client, w, await held(3654), _on(180))).json()  # 522 weeks
+    assert [copy["held_on"] for copy in ancient["created"]] == [_on(7 * k) for k in range(26)]
+    assert ancient["skipped"] == []
 
 
 async def test_the_copies_of_an_outing_and_of_a_cancelled_one(client, factory):
