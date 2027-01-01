@@ -12,6 +12,12 @@ from app.services import club_time
 DEFAULT_HOURS = 2
 MAX_OCTETS = 75
 
+# A TEXT may hold no control character but the tab: the ones that break a line become a line break,
+# the rest go.
+_CONTROLS = {code: None for code in (*range(0x20), 0x7F) if code not in (0x09, 0x0A)} | {
+    0x0B: "\n", 0x0C: "\n"
+}
+
 
 @dataclass(frozen=True)
 class IcsEvent:
@@ -31,10 +37,10 @@ class IcsEvent:
 
 def escape(text: str) -> str:
     return (
-        text.replace("\\", "\\\\")
+        text.translate(_CONTROLS)
+        .replace("\\", "\\\\")
         .replace(";", "\\;")
         .replace(",", "\\,")
-        .replace("\r", "")
         .replace("\n", "\\n")
     )
 
@@ -69,6 +75,8 @@ def _span(event: IcsEvent) -> tuple[str, str]:
     elif event.last_day is not None:
         end = club_time.to_utc(day_after, time(0, 0), event.zone)
     else:
+        end = start
+    if end <= start:  # none given, or one the spring change leaves before the start
         end = start + timedelta(hours=DEFAULT_HOURS)
     return f"DTSTART:{_instant(start)}", f"DTEND:{_instant(end)}"
 

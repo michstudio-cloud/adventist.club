@@ -308,6 +308,11 @@ def test_the_secret_stays_out_of_logs_and_sentry(monkeypatch):
         assert f"GET {other} HTTP" in logged(other)
 
     assert monitoring.hide_feed_secret(f"GET {FEED}?v=1#x y") == f"GET {HIDDEN}?v=1#x y"
+    # Inside the text of something else, only the address goes.
+    for quote in ("'", '"'):
+        written = f"{{{quote}path{quote}: {quote}%s{quote}, {quote}n{quote}: 1}}"
+        assert monitoring.hide_feed_secret(written % FEED) == written % HIDDEN
+    assert monitoring.hide_feed_secret(f"{FEED},{FEED}") == f"{HIDDEN},{HIDDEN}"
 
     import sentry_sdk
     given = {}

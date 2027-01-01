@@ -21,7 +21,7 @@ SENSITIVE_KEYS = (
     "dsn",
 )
 # The secret of a calendar link, which travels in the path (`agenda_feed.FEED_PATH`).
-_FEED_SECRET = re.compile(r"(/agenda/feed/)[^?#\s]+")
+_FEED_SECRET = re.compile(r"(/agenda/feed/)[^?#\s'\",]+")
 # A real one, as `security.generate_url_token` makes them.
 _WHOLE_FEED_SECRET = re.compile(r"/agenda/feed/([A-Za-z0-9_-]{43})\.ics")
 UNSAMPLED_PATHS = {"/", "/docs", "/redoc", "/openapi.json", "/api/v1/health"}

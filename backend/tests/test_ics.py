@@ -34,6 +34,15 @@ def test_the_end_of_an_event_with_hours():
     assert _times(_event(day, starts_at=time(21, 30))) == ("DTSTART:20270321T023000Z", "DTEND:20270321T043000Z")
 
 
+def test_an_end_inside_the_lost_hour():
+    """02:30 does not exist that night, and read an hour later it falls after 03:00."""
+    night = _event(date(2027, 3, 14), starts_at=time(2, 30), ends_at=time(3, 0))
+    assert _times(night) == ("DTSTART:20270314T083000Z", "DTEND:20270314T103000Z")
+    # Nor an event of no length.
+    same = _event(date(2027, 3, 14), starts_at=time(2, 30), ends_at=time(3, 30))
+    assert _times(same) == ("DTSTART:20270314T083000Z", "DTEND:20270314T103000Z")
+
+
 def test_all_day_and_outings():
     day = date(2027, 3, 13)
     one_day = ("DTSTART;VALUE=DATE:20270313", "DTEND;VALUE=DATE:20270314")
@@ -63,6 +72,12 @@ def test_text_is_escaped():
                                    description="c\nEND:VEVENT"))
     assert "SUMMARY:Uno\\nATTENDEE:x" in lines
     assert not any("\n" in line or "\r" in line for line in lines)
+
+
+def test_control_characters_stay_out():
+    assert ics.escape("Biblia\x0bpañoleta\x0ccuerda") == "Biblia\\npañoleta\\ncuerda"
+    dropped = "".join(map(chr, {*range(0x20), 0x7F} - set(b"\t\n\x0b\x0c")))
+    assert ics.escape(f"a{dropped}b\tc") == "ab\tc"
 
 
 def test_a_cancelled_event():
