@@ -10,7 +10,7 @@ import uuid
 from datetime import date, datetime, timedelta, timezone
 from typing import TYPE_CHECKING
 
-from sqlalchemy import ColumnElement, and_, exists, false, or_, select
+from sqlalchemy import ColumnElement, Select, and_, exists, false, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
@@ -430,6 +430,36 @@ async def member_club(db: AsyncSession, member: User | None) -> Organization | N
     if club is None or club.type != "club" or club.status != "active":
         return None
     return club
+
+
+async def club_of_person(db: AsyncSession, person: User) -> Organization | None:
+    """The active club of their ACTIVE membership (at most one per person); without it,
+    `member_club`: staff may be attached to a club without a membership."""
+    club = await db.scalar(
+        select(Organization)
+        .join(ClubMembership, ClubMembership.club_id == Organization.id)
+        .where(
+            ClubMembership.user_id == person.id,
+            ClubMembership.status == "ACTIVE",
+            Organization.type == "club",
+            Organization.status == "active",
+        )
+    )
+    return club or await member_club(db, person)
+
+
+def consented_children(guardian_id: uuid.UUID) -> Select:
+    """The ids of the minors `guardian_id` answers for, with the consent granted: the
+    guardian's rule of `can_view_portfolio`."""
+    return (
+        select(Guardianship.child_id)
+        .join(User, User.id == Guardianship.child_id)
+        .where(
+            Guardianship.guardian_id == guardian_id,
+            Guardianship.consent_status == CONSENT_GRANTED,
+            or_(minor_condition(), User.birth_date.is_(None)),
+        )
+    )
 
 
 def club_staff_in_good_standing(actor: User, roles: tuple[str, ...] = CLUB_REVIEW_ROLES) -> bool:

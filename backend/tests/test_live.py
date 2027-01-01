@@ -51,9 +51,14 @@ def fast(monkeypatch):
     monkeypatch.setattr(live, "LIFETIME_SECONDS", 0.05)
 
 
-async def _topics(person) -> frozenset[str]:
+async def _all_topics(person) -> frozenset[str]:
     async with SessionLocal() as db:
         return await live.topics_for(db, await db.get(User, uuid.UUID(person["id"])))
+
+
+async def _topics(person) -> frozenset[str]:
+    """Without the agendas, which `tests/test_live_agenda.py` covers."""
+    return frozenset(t for t in await _all_topics(person) if not t.startswith("agenda:"))
 
 
 @asynccontextmanager
@@ -62,7 +67,7 @@ async def listening(w, *keys):
     subs = {}
     try:
         for key in keys:
-            subs[key] = live.broker.subscribe(uuid.UUID(w[key]["id"]), await _topics(w[key]))
+            subs[key] = live.broker.subscribe(uuid.UUID(w[key]["id"]), await _all_topics(w[key]))
         yield subs
     finally:
         for sub in subs.values():
