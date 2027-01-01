@@ -24,7 +24,7 @@ from app.rbac import (
     profile_is_minor,
 )
 from app.reach import reach_of, require_club_wide
-from app.schemas.agenda import RepeatIn, RepeatOut, RepeatSkipped
+from app.schemas.agenda import PlanItemIn, PlanItemUpdate, RepeatIn, RepeatOut, RepeatSkipped
 from app.schemas.secretaria import (
     AttendanceSummary,
     AttendanceUpdate,
@@ -37,6 +37,7 @@ from app.schemas.secretaria import (
     OfficerCreate,
     OfficerOut,
     OfficerUpdate,
+    PlanItemOut,
     PublicOfficer,
     ServiceHoursSummary,
     SheetSaveOut,
@@ -374,6 +375,86 @@ async def clear_unit_plan(
     club, meeting, _ = await _meeting_to_record(db, current_user, club_id, meeting_id)
     await meeting_plans.clear_plan(
         db, club=club, meeting=meeting, unit_id=unit_id, actor=current_user, request=request
+    )
+    await db.commit()
+
+
+async def _plan_item_out(
+    db: AsyncSession, actor: User, club: Organization, meeting: ClubMeeting, item_id: uuid.UUID
+) -> PlanItemOut:
+    """The item as the detail of the meeting shows it to whoever has just written it. Before the
+    commit: once the meeting is unlocked, somebody else may remove it."""
+    reading = await attendance_service.reading_scope(db, actor, club)
+    (item,) = await meeting_plans.items_of(db, actor, club, meeting, reading, only=item_id)
+    return item
+
+
+@router.post(
+    "/{club_id}/meetings/{meeting_id}/plan",
+    response_model=PlanItemOut,
+    status_code=status.HTTP_201_CREATED,
+)
+async def create_plan_item(
+    club_id: uuid.UUID,
+    meeting_id: uuid.UUID,
+    payload: PlanItemIn,
+    request: Request,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """For one unit: the director, the secretary or whoever leads it. For everybody: the
+    director and the secretary."""
+    club, meeting, sight = await _meeting_to_record(db, current_user, club_id, meeting_id)
+    item = await meeting_plans.create_item(
+        db, club=club, meeting=meeting, actor=current_user, sight=sight, payload=payload,
+        request=request,
+    )
+    saved = await _plan_item_out(db, current_user, club, meeting, item.id)
+    await db.commit()
+    return saved
+
+
+@router.patch("/{club_id}/meetings/{meeting_id}/plan/{plan_item_id}", response_model=PlanItemOut)
+async def update_plan_item(
+    club_id: uuid.UUID,
+    meeting_id: uuid.UUID,
+    plan_item_id: uuid.UUID,
+    payload: PlanItemUpdate,
+    request: Request,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Only what comes. `position` moves it to that place, and the others make room."""
+    club, meeting, sight = await _meeting_to_record(db, current_user, club_id, meeting_id)
+    item = await meeting_plans.get_item(db, meeting, plan_item_id)
+    changes = payload.model_dump(exclude_unset=True)
+    if not changes:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "No hay nada que actualizar")
+    await meeting_plans.update_item(
+        db, club=club, meeting=meeting, item=item, actor=current_user, sight=sight,
+        changes=changes, request=request,
+    )
+    saved = await _plan_item_out(db, current_user, club, meeting, item.id)
+    await db.commit()
+    return saved
+
+
+@router.delete(
+    "/{club_id}/meetings/{meeting_id}/plan/{plan_item_id}", status_code=status.HTTP_204_NO_CONTENT
+)
+async def delete_plan_item(
+    club_id: uuid.UUID,
+    meeting_id: uuid.UUID,
+    plan_item_id: uuid.UUID,
+    request: Request,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    club, meeting, sight = await _meeting_to_record(db, current_user, club_id, meeting_id)
+    item = await meeting_plans.get_item(db, meeting, plan_item_id)
+    await meeting_plans.delete_item(
+        db, club=club, meeting=meeting, item=item, actor=current_user, sight=sight,
+        request=request,
     )
     await db.commit()
 

@@ -256,6 +256,47 @@ class UnitPlanOut(BaseModel):
     members: int
 
 
+PlanItemKind = Literal["CLASS", "HONOR", "NOTE"]
+
+
+class PlanRef(BaseModel):
+    id: str
+    name: str
+
+
+class PlanRequirementRef(BaseModel):
+    id: str
+    label: str
+
+
+class PlanHonorRef(BaseModel):
+    id: str
+    slug: str
+    name: str
+    image_url: str | None = None
+
+
+class PlanItemOut(BaseModel):
+    """One item of the plan of a meeting, as whoever asks sees it. `members`, `signed` and
+    `ready` count only for a class with a requirement, and only whom they read."""
+
+    id: str
+    kind: PlanItemKind
+    # null = for everybody on the list of the meeting.
+    unit: UnitRef | None = None
+    program: PlanRef | None = None
+    requirement: PlanRequirementRef | None = None
+    honor: PlanHonorRef | None = None
+    note: str | None = None
+    position: int
+    members: int
+    signed: int
+    # How many can have it signed now.
+    ready: int
+    can_edit: bool
+    can_sign: bool
+
+
 class MeetingAttendee(BaseModel):
     membership_id: str
     user_id: str
@@ -275,7 +316,9 @@ class MeetingDetail(MeetingOut):
     attendees: list[MeetingAttendee]
     sheet: MeetingSheet
     unit_points: list[UnitPoints]
+    # The first class of each unit: what the previous app reads.
     plans: list[UnitPlanOut] = []
+    plan_items: list[PlanItemOut] = []
 
 
 def _one_entry_per_member(entries: list) -> None:

@@ -938,6 +938,7 @@ async def meeting_detail(
             else []
         ),
         plans=await meeting_plans.plans_of(db, club, meeting, reading),
+        plan_items=await meeting_plans.items_of(db, actor, club, meeting, reading),
     )
 
 

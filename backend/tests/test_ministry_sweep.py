@@ -36,6 +36,7 @@ UNIT = f"{CLUB}/units/{{unit_id}}"
 OFFICER = f"{CLUB}/officers/{{officer_id}}"
 MEETING = f"{CLUB}/meetings/{{meeting_id}}"
 PLAN = f"{MEETING}/units/{{unit_id}}/plan"
+ITEM = f"{MEETING}/plan/{{plan_item_id}}"
 CLASS = f"{CLUB}/classes/{{program_id}}"
 MEDIA = f"{API}/media/clubs/{{club_id}}"
 NODE = f"{API}/org-nodes/clubs/{{club_id}}"
@@ -183,6 +184,10 @@ TABLE = [
         at={"meeting_id": "own_meeting_id"}, director=(409, "unit_ministry_mismatch")),
     Row(ROW, "DELETE", PLAN, expected=NO_MEETING),
     Row(ROW, "DELETE", PLAN, expected=NO_UNIT, at={"meeting_id": "own_meeting_id"}),
+    Row(ROW, "POST", f"{MEETING}/plan",
+        body=lambda t: {"unit_id": None, "kind": "NOTE", "note": "Ajena"}, expected=NO_MEETING),
+    Row(ROW, "PATCH", ITEM, body=lambda t: {"note": "Ajena"}, expected=NO_MEETING),
+    Row(ROW, "DELETE", ITEM, expected=NO_MEETING),
     Row(ROW, "PUT", f"{MEETING}/attendance", body=_entries("membership_id"), expected=NO_MEETING),
     Row(ROW, "PUT", f"{MEETING}/attendance", body=_entries("own_membership_id"),
         expected=NO_MEETING,
@@ -372,6 +377,12 @@ async def _rows_of(client, factory, label: str, club_id: str, director: dict, pe
         "held_on": _today(), "title": factory.name(f"{label}-meeting"), "ministry": ministry})
     await _ok(client, director, "PUT", f"{base}/meetings/{meeting['id']}/attendance",
               {"entries": [{"membership_id": person["membership_id"], "status": "PRESENT"}]})
+    plan_item_id = uuid.uuid4()
+    await execute(
+        "INSERT INTO club_meeting_plan_items (id, meeting_id, kind, note)"
+        " VALUES (:id, :m, 'NOTE', 'Traer cuerda')",
+        id=plan_item_id, m=uuid.UUID(meeting["id"]),
+    )
     officer = await _ok(client, director, "POST", f"{base}/officers", {
         "membership_id": person["membership_id"], "title": "OTRO",
         "custom_title": factory.name(f"{label}-cargo")})
@@ -396,6 +407,7 @@ async def _rows_of(client, factory, label: str, club_id: str, director: dict, pe
         "asker_id": asker["id"],
         "unit_id": unit_id,
         "meeting_id": meeting["id"],
+        "plan_item_id": str(plan_item_id),
         "officer_id": officer["id"],
         "invitation_id": await invite(max_uses=5),
         "staff_link_id": await invite(role="COUNSELOR", email=factory.email(f"{label}-staff")),
@@ -508,8 +520,8 @@ _SNAPSHOT = {
     "club_units": "t.club_id = :club AND t.ministry_id IS DISTINCT FROM :ministry",
     "club_invitations": "t.club_id = :club AND t.ministry_id IS DISTINCT FROM :ministry",
     "club_meetings": "t.club_id = :club AND t.ministry_id IS DISTINCT FROM :ministry",
-    "club_meeting_unit_plans": "t.unit_id IN (SELECT id FROM club_units WHERE club_id = :club"
-                               " AND ministry_id IS DISTINCT FROM :ministry)",
+    "club_meeting_plan_items": "t.meeting_id IN (SELECT id FROM club_meetings WHERE"
+                               " club_id = :club AND ministry_id IS DISTINCT FROM :ministry)",
     "club_attendance": "t.membership_id IN (SELECT id FROM club_memberships WHERE club_id = :club"
                        " AND ministry_id IS DISTINCT FROM :ministry)",
     "club_officers": "t.membership_id IN (SELECT id FROM club_memberships WHERE club_id = :club"
