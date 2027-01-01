@@ -520,6 +520,7 @@ async def public_profile(
         maps_url=club.maps_url,
         latitude=club.latitude,
         longitude=club.longitude,
+        time_zone=club.time_zone,
     )
 
 

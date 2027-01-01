@@ -499,6 +499,8 @@ class ClubPublicProfile(BaseModel):
     maps_url: str | None = None
     latitude: float | None = None
     longitude: float | None = None
+    # 042: the IANA zone of the hours of its meetings; None until the direction sets it.
+    time_zone: str | None = None
 
 
 # ----------------------------------------------------------------------------

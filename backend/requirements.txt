@@ -3,6 +3,8 @@ fastapi==0.116.1
 uvicorn[standard]==0.35.0
 anyio==4.15.1
 python-multipart==0.0.20
+# The time zones of the clubs (see PYTHONTZPATH in the Dockerfile)
+tzdata==2026.6
 
 # Database
 sqlalchemy[asyncio]==2.0.43

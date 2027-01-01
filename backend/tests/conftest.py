@@ -266,6 +266,16 @@ class Factory:
                     ),
                     params,
                 )
+            # Agenda (042): a plan item holds its program or its honor without cascade.
+            if await db.scalar(text("SELECT to_regclass('public.club_meeting_plan_items')")):
+                await db.execute(
+                    text(
+                        "DELETE FROM club_meeting_plan_items WHERE program_id IN"
+                        " (SELECT id FROM programs WHERE name LIKE :like OR slug LIKE :like)"
+                        f" OR honor_id IN ({honors})"
+                    ),
+                    params,
+                )
             # Bloque F: programs are pointed at by enrollments and certificates, both
             # already deleted above; their sections, requirements and texts cascade. A
             # program is also pointed at by its next version and by the requirements that

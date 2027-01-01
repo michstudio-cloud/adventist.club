@@ -290,6 +290,15 @@ async def can_view_roster(db: AsyncSession, actor: User, club: Organization) -> 
     return actor.role in (INSTRUCTOR, COUNSELOR) and _attached_to(actor, club)
 
 
+TIME_ZONE_FORBIDDEN = "club_direction_only"
+
+
+def can_set_time_zone(reach: "Reach", actor: User) -> bool:
+    """The direction of the whole club or the administration. Not the secretary, who edits
+    the rest of the profile."""
+    return reach.club_wide and (reach.administration or actor.role == CLUB_DIRECTOR)
+
+
 # ----------------------------------------------------------------------------
 # The church letter of a club leader (E7): the ONE gate that says whether an
 # adult of a club may be trusted with minors.
