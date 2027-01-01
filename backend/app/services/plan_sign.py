@@ -1,13 +1,17 @@
-"""Who an item of the plan of a meeting is for, and who of them can have it signed now.
+"""Who an item of the plan of a meeting is for, who of them can have it signed now, and signing
+it to those present.
 
 Only a class item with a requirement is signable; an honor and a note are only announced. The
-unit that counts is the one of today, not the one of the day the plan was written.
+unit that counts is the one of today, not the one of the day the plan was written. The signature
+itself is the bulk sign of a class (`club_classes.sign_cells`).
 """
 import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass
 
+from fastapi import HTTPException, Request, status
 from sqlalchemy import and_, select
+from sqlalchemy.exc import InvalidRequestError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import (
@@ -24,10 +28,22 @@ from app.models import (
 from app.people import is_minor_user
 from app.rbac import can_bulk_sign, led_unit_ids
 from app.reach import with_people
-from app.services import attendance, curriculum, portfolio
+from app.schemas.agenda import (
+    PlanCandidate,
+    PlanCandidates,
+    PlanSignIn,
+    PlanSignOut,
+    PlanSkipped,
+)
+from app.services import attendance, club_classes, curriculum, portfolio
+from app.services import units as unit_service
 from app.services.meeting_sheet import ATTENDED
 
 READY, DONE, NOT_ALLOWED = "ready", "done", "not_allowed"
+NOT_FOUND = "not_found"
+MEETING_NOT_YET = "meeting_not_yet"
+PLAN_ITEM_NOT_SIGNABLE = "plan_item_not_signable"
+PLAN_ITEM_NOT_FOUND = "Punto del plan no encontrado en esta reunión"
 
 
 @dataclass(frozen=True)
@@ -176,7 +192,7 @@ async def roll(
         )
         if state == READY and cell_status is None:
             # A card opened before the class had this requirement: as in the bulk sign.
-            state, reason = NOT_ALLOWED, "not_found"
+            state, reason = NOT_ALLOWED, NOT_FOUND
         return Candidate(membership, member, unit, status, card, state, reason)
 
     return {
@@ -187,3 +203,99 @@ async def roll(
         ]
         for item in items
     }
+
+
+def _require_signable(item: ClubMeetingPlanItem) -> None:
+    if not is_signable(item):
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, PLAN_ITEM_NOT_SIGNABLE)
+
+
+async def _candidates(
+    db: AsyncSession,
+    actor: User,
+    club: Organization,
+    meeting: ClubMeeting,
+    item: ClubMeetingPlanItem,
+) -> list[Candidate]:
+    reading = await attendance.reading_scope(db, actor, club)
+    return (await roll(db, actor, club, meeting, [item], reading))[item.id]
+
+
+async def candidates(
+    db: AsyncSession,
+    actor: User,
+    club: Organization,
+    meeting: ClubMeeting,
+    item: ClubMeetingPlanItem,
+) -> PlanCandidates:
+    """Whom the item is for, of those `actor` reads. Whatever the date of the meeting."""
+    _require_signable(item)
+    return PlanCandidates(
+        members=[
+            PlanCandidate(
+                membership_id=str(candidate.membership.id),
+                name=candidate.member.name,
+                unit=unit_service.unit_ref(candidate.unit),
+                attendance=candidate.attendance,
+                state=candidate.state,
+            )
+            for candidate in await _candidates(db, actor, club, meeting, item)
+        ]
+    )
+
+
+async def sign_present(
+    db: AsyncSession,
+    actor: User,
+    club: Organization,
+    meeting: ClubMeeting,
+    item: ClubMeetingPlanItem,
+    sight: attendance.Sight,
+    payload: PlanSignIn,
+    request: Request | None,
+) -> tuple[PlanSignOut, dict[uuid.UUID, int]]:
+    """Sign the requirement of the item to those who are `ready`, or to those of them who were
+    chosen; anybody else is skipped with the reason, never an error.
+    -> (the answer, how many were signed by enrollment). Only staged: the caller commits."""
+    _require_signable(item)
+    # A list being saved finishes first, and no other starts until this is over.
+    await attendance.lock_meeting(db, meeting, sight)
+    attendance.require_active(meeting)
+    if attendance.is_future(meeting):
+        raise HTTPException(status.HTTP_409_CONFLICT, MEETING_NOT_YET)
+    try:
+        await db.refresh(item)
+    except InvalidRequestError:  # somebody removed it meanwhile
+        raise HTTPException(status.HTTP_404_NOT_FOUND, PLAN_ITEM_NOT_FOUND)
+    _require_signable(item)
+
+    chosen = await _candidates(db, actor, club, meeting, item)
+    strangers: list[uuid.UUID] = []
+    if payload.membership_ids is not None:
+        listed = {candidate.membership.id for candidate in chosen}
+        strangers = [id_ for id_ in payload.membership_ids if id_ not in listed]
+        wanted = set(payload.membership_ids)
+        chosen = [candidate for candidate in chosen if candidate.membership.id in wanted]
+
+    ready = [candidate.enrollment.id for candidate in chosen if candidate.state == READY]
+    # What the signature itself skips: something changed since the candidates were read.
+    late: dict[uuid.UUID, str] = {}
+    if ready:
+        result = await club_classes.sign_cells(
+            db, actor, club, await club_classes.club_program(db, item.program_id),
+            [(enrollment_id, item.requirement_id) for enrollment_id in ready],
+            note=payload.note, request=request,
+            audit={"meeting_id": str(meeting.id), "plan_item_id": str(item.id)},
+        )
+        late = {uuid.UUID(cell.enrollment_id): cell.reason for cell in result.skipped}
+    signed = {enrollment_id: 1 for enrollment_id in ready if enrollment_id not in late}
+
+    skipped = []
+    for candidate in chosen:
+        reason = candidate.reason
+        if candidate.state == READY:
+            reason = late.get(candidate.enrollment.id)
+        if reason is not None:
+            skipped.append(PlanSkipped(membership_id=str(candidate.membership.id), reason=reason))
+    skipped += [PlanSkipped(membership_id=str(id_), reason=NOT_FOUND) for id_ in strangers]
+    return PlanSignOut(signed=len(signed), skipped=skipped), signed

@@ -8,7 +8,7 @@ new columns, its CSV and the renewal of an invitation live with the rest of the 
 import uuid
 from datetime import date
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request, status
 from sqlalchemy import exists, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -24,7 +24,16 @@ from app.rbac import (
     profile_is_minor,
 )
 from app.reach import reach_of, require_club_wide
-from app.schemas.agenda import PlanItemIn, PlanItemUpdate, RepeatIn, RepeatOut, RepeatSkipped
+from app.schemas.agenda import (
+    PlanCandidates,
+    PlanItemIn,
+    PlanItemUpdate,
+    PlanSignIn,
+    PlanSignOut,
+    RepeatIn,
+    RepeatOut,
+    RepeatSkipped,
+)
 from app.schemas.secretaria import (
     AttendanceSummary,
     AttendanceUpdate,
@@ -49,13 +58,14 @@ from app.schemas.secretaria import (
 )
 from app.security import CLUB_SECRETARY, STUDENT, utcnow
 from app.services import attendance as attendance_service
-from app.services import club_score
+from app.services import club_classes, club_score
 from app.services import meeting_plans
 from app.services import meeting_sheet
 from app.services import memberships as membership_service
 from app.services import ministries as ministry_service
+from app.services import notifications
 from app.services import officers as officer_service
-from app.services import placement
+from app.services import placement, plan_sign
 from app.services import service_hours
 from app.services.invitations import DIRECTOR_JA
 
@@ -457,6 +467,58 @@ async def delete_plan_item(
         request=request,
     )
     await db.commit()
+
+
+@router.get(
+    "/{club_id}/meetings/{meeting_id}/plan/{plan_item_id}/candidates",
+    response_model=PlanCandidates,
+)
+async def list_plan_candidates(
+    club_id: uuid.UUID,
+    meeting_id: uuid.UUID,
+    plan_item_id: uuid.UUID,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Whom a class item with a requirement is for, of those the caller reads, and to whom they
+    may sign it now."""
+    club = await _club_for_reader(db, current_user, club_id)
+    sight = await attendance_service.meeting_sight(db, current_user, club)
+    meeting = await attendance_service.get_meeting(db, club, meeting_id, sight=sight)
+    item = await meeting_plans.get_item(db, meeting, plan_item_id)
+    return await plan_sign.candidates(db, current_user, club, meeting, item)
+
+
+@router.post(
+    "/{club_id}/meetings/{meeting_id}/plan/{plan_item_id}/sign", response_model=PlanSignOut
+)
+async def sign_plan_item(
+    club_id: uuid.UUID,
+    meeting_id: uuid.UUID,
+    plan_item_id: uuid.UUID,
+    payload: PlanSignIn,
+    request: Request,
+    background: BackgroundTasks,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Signs the requirement to those present. 200 even when some are not signed: they come in
+    `skipped`. Each member signed is told as by the bulk sign of a class."""
+    club = await _club_for_reader(db, current_user, club_id)
+    await club_classes.require_signer(db, current_user, club)
+    sight = await attendance_service.meeting_sight(db, current_user, club)
+    meeting = await attendance_service.get_meeting(db, club, meeting_id, sight=sight)
+    item = await meeting_plans.get_item(db, meeting, plan_item_id)
+    since = utcnow()
+    result, signed = await plan_sign.sign_present(
+        db, current_user, club, meeting, item, sight, payload, request
+    )
+    if signed:
+        await notifications.queue_block_signed(
+            db, background, signed_by_enrollment=signed, since=since
+        )
+        await db.commit()
+    return result
 
 
 @router.put("/{club_id}/meetings/{meeting_id}/attendance", response_model=MeetingDetail)

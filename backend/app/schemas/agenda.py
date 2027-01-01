@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field, field_validator
 
 from app.schemas.ministry import MinistryRef
 from app.schemas.secretaria import (
+    AttendanceStatus,
     MeetingOut,
     PlanHonorRef,
     PlanItemKind,
@@ -20,6 +21,13 @@ from app.schemas.secretaria import (
 from app.schemas.unit import UnitRef
 
 MAX_PLACE = 999
+MAX_SIGNED = 500
+
+PlanSkipReason = Literal[
+    # Those of the bulk sign of a class (`SignSkipReason`).
+    "not_found", "out_of_reach", "own_enrollment", "closed", "already_complete", "hours_only",
+    "not_present", "not_enrolled", "not_allowed",
+]
 
 
 class RepeatIn(BaseModel):
@@ -74,6 +82,54 @@ class PlanItemUpdate(BaseModel):
     model_config = {"extra": "forbid"}
 
     _clean = field_validator("note", mode="before")(_squeeze_text)
+
+
+# ----------------------------------------------------------------------------
+# Signing the requirement of an item to those present
+# ----------------------------------------------------------------------------
+class PlanCandidate(BaseModel):
+    """One member an item is for, and whether whoever asks may sign it to them now."""
+
+    membership_id: str
+    name: str
+    unit: UnitRef | None = None
+    # Their row on the list of the meeting; null without one.
+    attendance: AttendanceStatus | None = None
+    state: Literal["ready", "done", "not_present", "not_enrolled", "not_allowed"]
+
+
+class PlanCandidates(BaseModel):
+    members: list[PlanCandidate]
+
+
+class PlanSignIn(BaseModel):
+    """Without `membership_ids`: everybody who is ready."""
+
+    membership_ids: list[uuid_module.UUID] | None = Field(
+        default=None, min_length=1, max_length=MAX_SIGNED
+    )
+    note: str | None = Field(default=None, max_length=200)
+
+    model_config = {"extra": "forbid"}
+
+    _clean = field_validator("note", mode="before")(_squeeze_text)
+
+    @field_validator("membership_ids")
+    @classmethod
+    def _unique_members(cls, value: list[uuid_module.UUID] | None):
+        if value is not None and len(value) != len(set(value)):
+            raise ValueError("Cada miembro aparece una sola vez")
+        return value
+
+
+class PlanSkipped(BaseModel):
+    membership_id: str
+    reason: PlanSkipReason
+
+
+class PlanSignOut(BaseModel):
+    signed: int
+    skipped: list[PlanSkipped]
 
 
 # ----------------------------------------------------------------------------

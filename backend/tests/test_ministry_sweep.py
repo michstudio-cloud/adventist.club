@@ -189,6 +189,11 @@ TABLE = [
     Row(ROW, "POST", f"{MEETING}/plan",
         body=lambda t: {"unit_id": None, "kind": "NOTE", "note": "Ajena"}, expected=NO_MEETING),
     Row(ROW, "PATCH", ITEM, body=lambda t: {"note": "Ajena"}, expected=NO_MEETING),
+    # Of a note: nothing to sign, whoever asks.
+    Row(ROW, "GET", f"{ITEM}/candidates", expected=NO_MEETING,
+        director=(422, "plan_item_not_signable")),
+    Row(ROW, "POST", f"{ITEM}/sign", body=lambda t: {}, expected=NO_MEETING,
+        director=(422, "plan_item_not_signable")),
     Row(ROW, "DELETE", ITEM, expected=NO_MEETING),
     Row(ROW, "PUT", f"{MEETING}/attendance", body=_entries("membership_id"), expected=NO_MEETING),
     Row(ROW, "PUT", f"{MEETING}/attendance", body=_entries("own_membership_id"),

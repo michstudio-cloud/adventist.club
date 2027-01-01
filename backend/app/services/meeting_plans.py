@@ -52,7 +52,6 @@ REQUIREMENT_NOT_IN_PROGRAM = "requirement_not_in_program"
 PLAN_FULL = "plan_full"
 PLAN_ITEM_SHAPE = "plan_item_shape"
 HONOR_NOT_AVAILABLE = "honor_not_available"
-PLAN_ITEM_NOT_FOUND = "Punto del plan no encontrado en esta reunión"
 
 # What an item says, without its place. And the fields that only one kind has.
 _FIELDS = ("unit_id", "kind", "program_id", "requirement_id", "honor_id", "note")
@@ -277,7 +276,7 @@ async def _remove(
 
 
 def _not_found() -> HTTPException:
-    return HTTPException(status.HTTP_404_NOT_FOUND, PLAN_ITEM_NOT_FOUND)
+    return HTTPException(status.HTTP_404_NOT_FOUND, plan_sign.PLAN_ITEM_NOT_FOUND)
 
 
 async def get_item(
