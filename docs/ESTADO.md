@@ -1097,6 +1097,165 @@ comprobado. Vuelta atrás: publicar el API anterior; no queda nada que deshacer 
 - una conexión larga detrás de Cloudflare y Render. En local, con un uvicorn de verdad, el aviso llega y la plaza se libera
   cuando el cliente se va.
 
+## Agenda del club — en la rama, sin desplegar
+
+Spec: `docs/superpowers/specs/2026-12-31-agenda-del-club-design.md` (D1–D10 y «Contrato entre el API y la web»).
+Plan: `docs/superpowers/plans/2026-12-31-agenda-del-club-backend.md`. Rama `feat/agenda-del-club`. Migración
+`042_agenda.sql`.
+
+**Qué ve cada rol**
+
+| Rol | Lee la agenda | Programa, mueve, cancela | Plan del día | Firma a los presentes | Calendario | Aviso en vivo |
+|---|---|---|---|---|---|---|
+| El miembro | Todo el club y su ministerio; del plan, lo de todos y lo de su unidad | No | No | No | El suyo | Sí |
+| Tutor con consentimiento, hijo menor | La de su hijo | No | No | No | El suyo, con lo de sus hijos | Sí |
+| Quien dirige una unidad | Las de los ministerios de sus unidades y las de todo el club | Crea; no mueve, cancela, borra ni repite | Los puntos de sus unidades | A los de sus unidades | El suyo | Sí |
+| Instructor del club | Su agenda personal | No | No | Como en la firma en bloque; sin pantalla en este sprint | El suyo | Sí |
+| Secretaría | Las de su alcance | Sí | Sí | No, como en la firma en bloque | El suyo | Sí |
+| Dirección de todo el club | Todas | Sí | Sí | Sí | El suyo | Sí |
+| Dirección de un ministerio | Las suyas; las de todo el club, solo en su agenda personal | Las suyas | Las suyas | A los de su ministerio | El suyo | Sí |
+| Asociación y jerarquía | Como antes leían las reuniones | No | No | No | El suyo, sin ningún club | No |
+| Miembro de otro club, o sin sesión | No | No | No | No | Solo con un enlace secreto | No |
+
+Lo que se permite y lo que se niega en cada fila está probado: `tests/test_agenda_*.py`; lo que cruza varias partes, en
+`tests/test_agenda_roles.py`.
+
+**La reunión**
+
+- Gana `starts_at`, `ends_at`, `ends_on`, `place`, `bring`, `cancelled_at`, `cancel_reason`, `updated_at` y `time_zone`
+  (la del club, o `null`). Las horas son las del reloj del club.
+- Se mueve (`held_on`), se cancela y se reactiva (`cancelled`, `cancel_reason`) con el `PATCH`; se borra con `DELETE`; y
+  se repite cada semana con `POST …/repeat` y `until`. Mover, cancelar y borrar, solo sin nadie en la lista.
+- Códigos: 409 `club_time_zone_missing` (una hora en un club sin zona), `meeting_has_attendance` y `meeting_cancelled`
+  (lista, hoja o firma de una cancelada); 422 `meeting_too_far`, `invalid_hours`, `invalid_ends_on`, `not_cancelled` e
+  `invalid_range`. En un salto al repetir, `duplicate_meeting`.
+
+**El plan del día**
+
+- Hasta 30 puntos por reunión, cada uno para todos o para una unidad: una clase (con un requisito o sin él), una
+  especialidad o una nota. `POST …/meetings/{id}/plan`, y `PATCH` y `DELETE …/plan/{punto}`. El detalle de la reunión trae
+  `plan_items`, con a cuántos les toca cada punto, cuántos lo tienen firmado y a cuántos se les puede firmar.
+- Códigos: 422 `plan_item_shape`, `honor_not_available` y `requirement_not_in_program`; 409 `plan_full`,
+  `program_not_in_club_ministry` y `unit_ministry_mismatch`.
+- **Las rutas antiguas son una fachada.** `PUT` y `DELETE …/units/{unidad}/plan`, y `plans` en el detalle, responden como
+  antes, pero leen y escriben el primer punto de clase de esa unidad. La tabla `club_meeting_unit_plans` se queda sin uso.
+
+**La agenda de una persona:** `GET /users/{id}/agenda?club_id=`, para ella, su tutor y quien ya podía leer su asistencia;
+para los demás, 404. Nunca trae las notas internas, la lista, los puntos ni lo que es de otra unidad.
+
+**El calendario**
+
+- Un enlace secreto por persona: `POST /users/{id}/agenda/feed` lo crea o lo regenera (el anterior responde 404 desde ese
+  momento) y `GET` lo vuelve a enseñar; 404 `feed_not_found` si no hay. Solo la propia persona.
+- `GET /agenda/feed/{secreto}.ics` es público. El archivo se arma en cada lectura, con lo suyo y lo de sus hijos menores
+  con consentimiento, de 30 días atrás a 180 adelante, y el sistema no le añade ningún nombre de persona ni de unidad.
+- Tope de 120 lecturas por persona y hora (429); regenerar el enlace no lo reinicia.
+- El secreto va en la dirección. El API lo tapa en su registro de accesos (uvicorn) y en lo que manda a Sentry, donde se
+  limpia **todo texto del evento**, no solo la dirección: el secreto también salía en las variables de cada función.
+
+**Firmar a los presentes:** `GET …/plan/{punto}/candidates` y `POST …/plan/{punto}/sign`, para un punto de clase con
+requisito. Presente es «presente» o «tarde» en la lista de esa reunión, y firma a cada uno quien ya podía con la firma en
+bloque. A quien no se le firma se le salta, sin error, con uno de nueve motivos: `not_found`, `out_of_reach`,
+`own_enrollment`, `closed`, `already_complete`, `hours_only`, `not_present`, `not_enrolled` y `not_allowed`. Códigos: 409
+`meeting_cancelled` y `meeting_not_yet`; 422 `plan_item_not_signable`.
+
+**El aviso en vivo `agenda`:** `{"kind":"agenda","id":"<club>"}` por el tema `agenda:<club>`, que oyen los miembros del
+club, su personal, quien dirige una unidad y el tutor con consentimiento de un menor. Sale al confirmar cualquier cambio de
+una reunión o de su plan. La firma avisa como la firma en bloque (`enrollment`).
+
+**Lo que el diseño dejaba abierto y se decidió al construir**
+
+- **La zona del club** la pone la dirección de todo el club, o la administración de la que depende. La secretaría de todo
+  el club recibe 403 `club_direction_only`, y quien tiene un ministerio, el 403 `club_wide_only` de siempre. Se puede
+  cambiar, no vaciar.
+- **Repetir** solo crea fechas de hoy en adelante, en el mismo día de la semana, y 26 como mucho por petición; 422
+  `invalid_range` si no queda ninguna. Las fechas pasadas ni se crean ni se informan.
+- **`ends_on` se corre** los mismos días al mover y al repetir, salvo que el `PATCH` traiga otro.
+- **Mover una reunión suelta su hoja congelada:** la siguiente lista que se guarde la congela otra vez con la fecha nueva.
+  Dos efectos aceptados: se pierde la hoja antigua (anterior a la 036) de una reunión así movida, y, si era la única hoja
+  con puntos del club, las categorías de puntos a mano quedan abiertas hasta que se guarde otra (el tope semanal sigue).
+- **`position` es un lugar,** no un número libre: 1 es el primero, y el servidor renumera los demás al poner, mover o
+  quitar un punto. Mover un punto sin cambiar nada más no vuelve a revisar su contenido: se puede aunque su especialidad
+  se haya retirado o su unidad esté archivada.
+- **`plan_full`** es el punto 31. El `PUT` antiguo lo responde solo cuando añadiría uno; sustituir sigue valiendo.
+- Al cambiar el tipo de un punto, su nota se conserva.
+- **La ventana de la agenda se recorta a 180 días,** sin error; `to` anterior a `from` es 422 `invalid_range`.
+- **Quien dirige una unidad recibe 404** por una unidad fuera de su ministerio, como en el plan de siempre, y 403 por otra
+  que sí alcanza y no dirige.
+- **En el calendario,** una salida con hora de inicio y sin hora de fin termina a la medianoche con que acaba su último
+  día; una reunión de un día, a las dos horas. También a las dos horas si el cambio de horario deja el fin antes del
+  inicio. Los caracteres de control que alguien pegue en un texto se quitan, porque pueden hacer que un teléfono rechace el
+  calendario entero. El texto que escribe el personal sale tal cual: si escribe un nombre, el nombre sale. En el de un
+  tutor con varios hijos en la misma reunión, los puntos van primero en el orden del primer hijo.
+- **La firma vuelve a leer cada tarjeta ya bloqueada,** y el punto y la lista con la reunión bloqueada: lo que cambió
+  mientras tanto se salta con su motivo. **La membresía no se bloquea:** si un miembro cambia de unidad justo en ese
+  instante, se le puede firmar todavía por el punto de la unidad anterior; queda igual que si se hubiera firmado un momento
+  antes del cambio. Un mismo miembro repetido en `membership_ids` es 422.
+- Los esquemas de los puntos del plan viven en `app/schemas/secretaria.py`, con los de la reunión, para no cruzar
+  importaciones.
+
+**Cómo se publica**
+
+1. La 042, que solo añade: el API publicado sigue funcionando con ella puesta. Se ensaya antes en una rama de la base; en
+   producción, solo con la palabra del propietario, en una sola transacción y **una sola vez**. También en los nodos de
+   evento antes de llevarles el código nuevo: sin ella falla toda lectura de `organizations`.
+2. El API. `PUBLIC_BASE_URL` tiene que ser su dirección pública con https: de ella sale el enlace del calendario.
+3. La consulta de abajo.
+4. La web.
+
+Vuelta atrás: publicar el API anterior; la 042 se queda.
+
+**La consulta de la copia,** para correr nada más desplegar el API. Las dos vacías: no hay nada que pasar. La copia no se
+repite a ciegas: resucitaría puntos borrados ya con el API nuevo. Los cinco minutos cubren la diferencia de reloj entre el
+servidor y la base; una fila de esa franja puede estar ya copiada. La 042 se aplica una vez; el `>=` de la segunda es por si
+se corrió otra antes del despliegue, porque lo copiado entonces lleva un `created_at` posterior al de la marca. Su
+`updated_at < created_at` deja fuera los puntos escritos o cambiados con el API nuevo, que nunca tuvieron plan antiguo y no
+hay que borrar: solo una fila copiada y sin tocar conserva la fecha, anterior, de su plan.
+
+```sql
+-- 1. Legacy plans the previous API saved after 042 copied them: move each one by hand.
+SELECT p.meeting_id, p.unit_id, p.program_id, p.requirement_id, p.note, p.updated_at
+FROM club_meeting_unit_plans p
+WHERE p.updated_at > (SELECT created_at - interval '5 minutes' FROM audit_log WHERE action = 'MIGRATION_042');
+-- 2. Copied items whose legacy plan the previous API removed afterwards: delete each one by hand.
+SELECT i.id, i.meeting_id, i.unit_id
+FROM club_meeting_plan_items i
+WHERE i.kind = 'CLASS' AND i.unit_id IS NOT NULL
+  AND i.created_at >= (SELECT created_at FROM audit_log WHERE action = 'MIGRATION_042')
+  AND i.updated_at < i.created_at
+  AND NOT EXISTS (SELECT 1 FROM club_meeting_unit_plans p
+                  WHERE p.meeting_id = i.meeting_id AND p.unit_id = i.unit_id);
+```
+
+**Límites conocidos**
+
+- El tema `agenda:<club>` lo oye todo el club: más conexiones abiertas en un solo proceso, con los límites del canal que
+  cuenta «Carpeta de la clase».
+- Los calendarios ajenos vuelven a leer el enlace cada varias horas: un cambio de última hora se ve enseguida en la app, no
+  en el calendario.
+- Los registros de la plataforma de alojamiento guardan la dirección entera del calendario, secreto incluido. El enlace solo
+  deja leer fechas, y se regenera.
+- Rotar `JWT_SECRET` deja los enlaces funcionando, pero ya no se pueden volver a enseñar: hay que regenerarlos.
+- Los puntos copiados por la 042 tienen `position` 0 hasta que se añada, mueva o quite uno en su reunión. Salen igual, en un
+  orden fijo.
+- Una nota de un punto admite 200 caracteres y la del plan antiguo 120: la web publicada no puede volver a guardar una más
+  larga.
+- La imagen del nodo de evento usa las zonas horarias de su sistema, si las trae, antes que las del paquete `tzdata`.
+
+**Pendiente, fuera de este sprint**
+
+- Una carrera en `capture` (`app/services/event_scores.py`), anterior a esta rama y sin tocar en ella: si el mismo envío
+  llega dos veces a la vez, el segundo puede recibir 409 en vez de la respuesta del primero. Hizo fallar una vez
+  `tests/test_events.py::test_concurrent_retries_count_once`. Necesita su propio arreglo.
+- Retirar la tabla `club_meeting_unit_plans` en una migración posterior.
+
+**Sin verificar.** Todo lo de arriba está probado solo en local. En concreto falta:
+
+- suscribir el enlace en un teléfono real y ver la hora;
+- una lectura desde un calendario en la nube;
+- el cierre de un despliegue con el tema nuevo abierto;
+- la 042 en una rama de la base de producción, y en los nodos de evento.
+
 ## Pendiente — backend
 
 - [ ] Firmas criptográficas reales con `issuer_keys` / `certificate_signatures` (hoy solo hash SHA-256; una imagen de firma **no** es una firma).
