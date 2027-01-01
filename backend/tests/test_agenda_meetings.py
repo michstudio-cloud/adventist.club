@@ -7,7 +7,8 @@ import pytest
 from fastapi import HTTPException
 
 from app.db import SessionLocal
-from app.models import ClubMeeting
+from app.models import ClubMeeting, Organization, User
+from app.schemas.secretaria import SheetEntry
 from app.services import attendance
 from tests.agenda_helpers import DAY, agenda_world, call, new_meeting, take_list, url
 from tests.conftest import fetch_all, fetch_one, module_factory, requires_db
@@ -291,6 +292,28 @@ async def test_a_meeting_changed_by_somebody_else_meanwhile(client, factory):
         with pytest.raises(HTTPException) as refused:
             await attendance.lock_meeting(db, loaded, sight)
         assert (refused.value.status_code, refused.value.detail) == (404, NOT_FOUND)
+
+
+async def test_the_list_of_a_meeting_cancelled_meanwhile(client, factory):
+    """Whoever read the meeting before it was cancelled saves neither its list nor its sheet."""
+    w = await agenda_world(factory, "stale")
+    membership = uuid.UUID(w["a1"]["membership_id"])
+    for save, entries in (
+        (attendance.record, {membership: "PRESENT"}),
+        (attendance.save_sheet, [SheetEntry(membership_id=membership, status="PRESENT", marks=[])]),
+    ):
+        meeting = await new_meeting(client, w)
+        async with SessionLocal() as db:
+            actor = await db.get(User, uuid.UUID(w["director"]["id"]))
+            club = await db.get(Organization, uuid.UUID(w["club"]["id"]))
+            sight = await attendance.meeting_sight(db, actor, club)
+            loaded = await db.get(ClubMeeting, uuid.UUID(meeting["id"]))
+            await _changed(client, w, meeting, cancelled=True)
+            assert loaded.cancelled_at is None
+            with pytest.raises(HTTPException) as refused:
+                await save(db, club=club, meeting=loaded, actor=actor, sight=sight, entries=entries)
+        assert (refused.value.status_code, refused.value.detail) == (409, "meeting_cancelled")
+        assert sum((await _detail(client, w, meeting))["counts"].values()) == 0
 
 
 # ----------------------------------------------------------------------------

@@ -1,10 +1,12 @@
 """Agenda del club — signing the requirement of the day to those present (D6): whom an item is
 for, who signs whom, and what a refusal or a failure leaves."""
+import asyncio
 import uuid
 from datetime import timedelta
 
 import pytest
 from fastapi import HTTPException
+from sqlalchemy import text
 
 from app.db import SessionLocal
 from app.models import (
@@ -390,3 +392,54 @@ async def test_what_changed_before_the_lock(client, factory):
     assert await signing_after(patch(path, requirement_id=None)) == (422, "plan_item_not_signable")
     assert (await patch(path, requirement_id=w["program"]["requirements"][0])).status_code == 200
     assert await signing_after(call(client, w, "director", "DELETE", path)) == (404, ITEM_NOT_FOUND)
+
+
+@requires_db
+async def test_signing_waits_for_a_list_being_saved(client, factory):
+    """Who came is read under the lock: whoever the list has just marked absent is not signed."""
+    w = await agenda_world(factory, "waits")
+    meeting, item = await _saturday(client, w)
+    a1, a2 = w["a1"]["membership_id"], w["a2"]["membership_id"]
+    await _list(client, w, meeting, {"a1": "PRESENT", "a2": "PRESENT"})
+
+    async with SessionLocal() as roll:
+        actor = await roll.get(User, uuid.UUID(w["director"]["id"]))
+        club = await roll.get(Organization, uuid.UUID(w["club"]["id"]))
+        sight = await attendance.meeting_sight(roll, actor, club)
+        await attendance.record(
+            roll, club=club, meeting=await roll.get(ClubMeeting, uuid.UUID(meeting["id"])),
+            actor=actor, sight=sight,
+            entries={uuid.UUID(a1): "ABSENT", uuid.UUID(a2): "PRESENT"},
+        )
+        pid = await roll.scalar(text("SELECT pg_backend_pid()"))
+        signing = asyncio.create_task(_sign(client, w, meeting, item))
+        async with asyncio.timeout(10):
+            while not (await fetch_all(
+                "SELECT 1 FROM pg_stat_activity WHERE :pid = ANY(pg_blocking_pids(pid))", pid=pid
+            )):
+                assert not signing.done(), "it did not wait for the list"
+                await asyncio.sleep(0.02)
+        await roll.commit()
+    assert await signing == (1, [(a1, "not_present")])
+    assert await _complete(w) == 1
+
+
+@requires_db
+async def test_who_the_signature_itself_skips(client, factory, monkeypatch):
+    """A card closed after the candidates were read comes back under its member."""
+    w = await agenda_world(factory, "late")
+    meeting, item = await _saturday(client, w)
+    a1, a2 = w["a1"]["membership_id"], w["a2"]["membership_id"]
+    await _list(client, w, meeting, {"a1": "PRESENT", "a2": "PRESENT"})
+    sign_cells = club_classes.sign_cells
+
+    async def closed_just_before(*args, **kwargs):
+        await execute("UPDATE honor_enrollments SET status = 'CERTIFIED', certified_at = now()"
+                      " WHERE id = :e", e=uuid.UUID(w["cards"]["a1"]["id"]))
+        return await sign_cells(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(club_classes, "sign_cells", closed_just_before)
+        assert await _sign(client, w, meeting, item) == (1, [(a1, "closed")])
+    assert await _complete(w) == 1
+    assert (await _states(client, w, meeting, item, "cou_a"))[a2] == "done"

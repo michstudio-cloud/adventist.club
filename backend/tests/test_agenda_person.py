@@ -14,7 +14,7 @@ from tests.agenda_helpers import DAY, add_item, agenda_of, agenda_world, call, n
 from tests.conftest import module_factory, requires_db
 from tests.folder_helpers import enroll_class
 from tests.join_helpers import execute
-from tests.reach_helpers import into_unit
+from tests.reach_helpers import into_unit, staff
 
 factory = module_factory("agendaperson")
 
@@ -132,6 +132,29 @@ async def test_which_items_each_person_gets(client, factory):
     # And by the unit of today.
     await into_unit(w["a1"], w["u0"])
     assert await notes("a1") == ["todos", "u0"]
+
+
+@requires_db
+async def test_staff_without_a_ministry(client, factory):
+    """Every ministry, as the staff of the whole club they are; and nothing more than anybody."""
+    w = await agenda_world(factory, "nomin")
+    club = w["club"]["id"]
+    w["ins"] = await staff(factory, "nomin-ins", w["club"], "INSTRUCTOR")
+    for title, ministry in (("club", None), ("aventureros", "adventurers"),
+                            ("conquistadores", "pathfinders")):
+        meeting = await new_meeting(client, w, title=title, ministry=ministry, notes="Solo personal")
+        unit_id = w["up"] if ministry == "pathfinders" else w["ua"]
+        await _item(client, w, meeting, unit_id=None, kind="NOTE", note="todos")
+        await _item(client, w, meeting, unit_id=unit_id, kind="NOTE", note="De una unidad")
+    response = await agenda_of(client, w["ins"], w["ins"], club)
+    assert response.status_code == 200, response.text
+    entries = response.json()["entries"]
+    assert {entry["title"] for entry in entries} == {"club", "aventureros", "conquistadores"}
+    assert [[item["note"] for item in entry["plan"]] for entry in entries] == [["todos"]] * 3
+    assert all(set(entry) == ENTRY for entry in entries)
+    for secret in ("Solo personal", "De una unidad", w["a1"]["id"], w["a1"]["membership_id"],
+                   w["director"]["id"], "attendees", '"notes"'):
+        assert secret not in response.text, secret
 
 
 @requires_db
