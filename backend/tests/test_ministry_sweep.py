@@ -13,7 +13,7 @@ import re
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, timedelta
 
 from app.main import app
 from app.security import utcnow
@@ -190,6 +190,9 @@ TABLE = [
         director=NO_MEMBERSHIP),
     Row(ROW, "PUT", f"{MEETING}/sheet", body=_entries("membership_id", marks=[]),
         expected=NO_MEETING),
+    Row(ROW, "POST", f"{MEETING}/repeat",
+        body=lambda t: {"until": (utcnow().date() + timedelta(days=7)).isoformat()},
+        expected=NO_MEETING),
     Row(ROW, "POST", f"{CLASS}/enroll", body=lambda t: {"membership_ids": [t["membership_id"]]},
         expected=NO_MEMBERSHIP),
     Row(ROW, "POST", f"{CLASS}/enroll", body=lambda t: {"unit_id": t["unit_id"]}, expected=NO_UNIT),
@@ -277,6 +280,8 @@ TABLE = [
         body=lambda t: {"latitude": 19.4, "longitude": -99.1}),
     Row(WHOLE, "PUT", f"{NODE}/placement-proposal", body=lambda t: {"church_name": "Otra iglesia"}),
     Row(WHOLE, "PATCH", f"{MEMBER}/ministry", body=lambda t: {"ministry": "adventurers"}),
+    # The last one on a meeting: with a list, nobody deletes it.
+    Row(ROW, "DELETE", MEETING, expected=NO_MEETING, director=(409, "meeting_has_attendance")),
     # -- and out of the club -------------------------------------------------------------------
     Row(ROW, "POST", f"{MEMBER}/remove", body=lambda t: {"reason": "Se mudó de ciudad"},
         expected=NO_MEMBERSHIP),

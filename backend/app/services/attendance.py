@@ -17,19 +17,23 @@ A meeting belongs to one ministry of the club (`ministry_id`; NULL = the whole c
 is the ACTIVE members of that ministry (`on_list`), who sees it is `meeting_sight`, and nobody
 writes or removes the row of a person they do not reach, or who is no longer on the list
 (`entry_refusal`).
+
+A meeting changes date, is cancelled or is deleted only while nobody has a row on its list. A
+cancelled one takes neither list nor sheet (`require_active`).
 """
 import uuid
 from collections.abc import Sequence
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time, timedelta
 from typing import NamedTuple
 
 from fastapi import HTTPException, Request, status
 from sqlalchemy import ColumnElement, and_, delete, exists, func, or_, select, true, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, InvalidRequestError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
+from app.db import violated_constraint
 from app.models import (
     ActivityLog,
     ClubAttendance,
@@ -62,7 +66,7 @@ from app.schemas.secretaria import (
     UnitPoints,
 )
 from app.security import COUNSELOR, utcnow
-from app.services import join_rules
+from app.services import join_rules, live
 from app.services import ministries as ministry_service
 from app.services import units as unit_service
 from app.services import xp
@@ -81,6 +85,7 @@ ATTENDANCE, APPROVED = "ATTENDANCE", "APPROVED"
 ROSTER_WINDOW_DAYS = 90
 SUMMARY_DEFAULT_DAYS = 90
 MAX_DAYS_AHEAD = 180
+MAX_OUTING_DAYS = 30
 
 FORBIDDEN = "No tienes permiso para pasar lista en este club"
 MEETING_NOT_FOUND = "Reunión no encontrada en este club"
@@ -88,6 +93,14 @@ DUPLICATE_MEETING = "Ya existe una reunión con esa fecha, tipo y título"
 FUTURE_MEETING = "No se pasa lista de una reunión futura"
 MEETING_TOO_FAR = "meeting_too_far"
 MEETING_HAS_ATTENDANCE = "meeting_has_attendance"
+MEETING_CANCELLED = "meeting_cancelled"
+CLUB_TIME_ZONE_MISSING = "club_time_zone_missing"
+INVALID_HOURS = "invalid_hours"
+INVALID_ENDS_ON = "invalid_ends_on"
+NOT_CANCELLED = "not_cancelled"
+INVALID_RANGE = "invalid_range"
+# Why `repeat_meeting` skips a date.
+DUPLICATE_SKIP = "duplicate_meeting"
 OUTSIDE_UNIT = "Sólo puedes pasar lista de los miembros de tu unidad"
 OWN_ENTRY = "Nadie pasa lista de sí mismo: otra persona del club marca tu asistencia"
 NOT_ACTIVE = "Sólo se pasa lista de miembros activos del club"
@@ -101,6 +114,8 @@ _REFUSALS = {
     "outside_unit": (status.HTTP_403_FORBIDDEN, OUTSIDE_UNIT),
     "minor_without_letter": (status.HTTP_403_FORBIDDEN, MINOR_WITHOUT_LETTER),
 }
+# One meeting per ministry, day, kind and title (040_ministry_reach.sql).
+IDENTITY_INDEX = "ux_club_meetings_identity"
 KIND_LABELS = {"REUNION": "Reunión", "CAMPAMENTO": "Campamento", "SERVICIO": "Servicio", "OTRO": "Actividad"}
 
 
@@ -214,6 +229,19 @@ def is_future(meeting: ClubMeeting) -> bool:
     return meeting.held_on > _today() + timedelta(days=1)
 
 
+def require_active(meeting: ClubMeeting) -> None:
+    """409 for a cancelled meeting. Ask it of a meeting already locked (`lock_meeting`)."""
+    if meeting.cancelled_at is not None:
+        raise HTTPException(status.HTTP_409_CONFLICT, MEETING_CANCELLED)
+
+
+def touch_meeting(db: AsyncSession, meeting: ClubMeeting) -> None:
+    """The meeting or its plan has just changed: date it, and tell the agenda of the club.
+    Called after the change is written (`live.stage_agenda`)."""
+    meeting.updated_at = utcnow()
+    live.stage_agenda(db, meeting.club_id)
+
+
 class Sight(NamedTuple):
     """Which meetings of a club somebody sees."""
 
@@ -295,9 +323,23 @@ async def counts_by_meeting(
     return out
 
 
+def _clock(value: str | None) -> time | None:
+    """The stored form of an hour that comes as "HH:MM"."""
+    return time.fromisoformat(value) if value is not None else None
+
+
+def _clock_text(value: time | None) -> str | None:
+    return value.strftime("%H:%M") if value is not None else None
+
+
 def as_out(
-    meeting: ClubMeeting, counts: MeetingCounts, ministry: MinistryRef | None = None
+    meeting: ClubMeeting,
+    counts: MeetingCounts,
+    ministry: MinistryRef | None = None,
+    *,
+    time_zone: str | None,
 ) -> MeetingOut:
+    """`time_zone`: the one of its club."""
     return MeetingOut(
         id=str(meeting.id),
         club_id=str(meeting.club_id),
@@ -309,15 +351,28 @@ def as_out(
         counts=counts,
         programme=meeting.programme,
         ministry=ministry,
+        starts_at=_clock_text(meeting.starts_at),
+        ends_at=_clock_text(meeting.ends_at),
+        ends_on=meeting.ends_on,
+        place=meeting.place,
+        bring=meeting.bring,
+        cancelled_at=meeting.cancelled_at,
+        cancel_reason=meeting.cancel_reason,
+        updated_at=meeting.updated_at,
+        time_zone=time_zone,
     )
 
 
-async def cards(db: AsyncSession, meetings: Sequence[ClubMeeting]) -> list[MeetingOut]:
-    """The meetings with their counts and their ministry, in two queries whatever the number."""
+async def cards(
+    db: AsyncSession, meetings: Sequence[ClubMeeting], *, time_zone: str | None
+) -> list[MeetingOut]:
+    """The meetings of one club, whose zone is `time_zone`, with their counts and their
+    ministry, in two queries whatever the number."""
     counts = await counts_by_meeting(db, [meeting.id for meeting in meetings])
     refs = await ministry_service.refs_by_id(db, [meeting.ministry_id for meeting in meetings])
     return [
-        as_out(meeting, counts[meeting.id], refs.get(meeting.ministry_id)) for meeting in meetings
+        as_out(meeting, counts[meeting.id], refs.get(meeting.ministry_id), time_zone=time_zone)
+        for meeting in meetings
     ]
 
 
@@ -371,6 +426,38 @@ async def _birth_ministry(
     return next(iter(led), None)
 
 
+def _require_near(held_on: date) -> None:
+    if held_on > _today() + timedelta(days=MAX_DAYS_AHEAD):
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, MEETING_TOO_FAR)
+
+
+def _require_zone(club: Organization, *hours: time | None) -> None:
+    """An hour is saved only in a club that says of which zone it is."""
+    if club.time_zone is None and any(hour is not None for hour in hours):
+        raise HTTPException(status.HTTP_409_CONFLICT, CLUB_TIME_ZONE_MISSING)
+
+
+def _require_order(
+    held_on: date, ends_on: date | None, starts_at: time | None, ends_at: time | None
+) -> None:
+    """The dates and hours of the meeting that results: it ends after it starts."""
+    if ends_on is not None and not (
+        held_on < ends_on <= held_on + timedelta(days=MAX_OUTING_DAYS)
+    ):
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, INVALID_ENDS_ON)
+    if ends_at is not None and (
+        starts_at is None or (ends_on is None and ends_at <= starts_at)
+    ):
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, INVALID_HOURS)
+
+
+async def _require_empty_list(db: AsyncSession, meeting: ClubMeeting) -> None:
+    """409 once somebody has a row on the list. The caller holds the lock of the meeting."""
+    has_rows = select(exists().where(ClubAttendance.meeting_id == meeting.id))
+    if (await db.execute(has_rows)).scalar_one():
+        raise HTTPException(status.HTTP_409_CONFLICT, MEETING_HAS_ATTENDANCE)
+
+
 async def create_meeting(
     db: AsyncSession,
     *,
@@ -382,12 +469,20 @@ async def create_meeting(
     notes: str | None,
     programme: list[dict],
     ministry: str | None = None,
+    starts_at: str | None = None,
+    ends_at: str | None = None,
+    ends_on: date | None = None,
+    place: str | None = None,
+    bring: str | None = None,
     request: Request | None = None,
 ) -> ClubMeeting:
-    """`ministry`: the slug the request names, if any (`_birth_ministry`)."""
+    """`ministry`: the slug the request names, if any (`_birth_ministry`). The hours come as
+    "HH:MM"."""
     recording = await recording_scope(db, actor, club)
-    if held_on > _today() + timedelta(days=MAX_DAYS_AHEAD):
-        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, MEETING_TOO_FAR)
+    _require_near(held_on)
+    starts, ends = _clock(starts_at), _clock(ends_at)
+    _require_zone(club, starts, ends)
+    _require_order(held_on, ends_on, starts, ends)
     born = await _birth_ministry(db, actor, club, recording, ministry)
     ministry_id = uuid.UUID(born.id) if born is not None else None
     if await _title_taken(db, club.id, ministry_id, held_on, kind, title):
@@ -401,6 +496,11 @@ async def create_meeting(
         title=title,
         notes=notes,
         programme=programme,
+        starts_at=starts,
+        ends_at=ends,
+        ends_on=ends_on,
+        place=place,
+        bring=bring,
         created_by_id=actor.id,
         created_at=utcnow(),
     )
@@ -417,6 +517,7 @@ async def create_meeting(
         request=request,
     )
     await _flush_meeting(db)
+    touch_meeting(db, meeting)
     return meeting
 
 
@@ -431,11 +532,51 @@ async def _ministry_for_change(
     ref = await join_rules.club_ministry(db, club, slug) if slug is not None else None
     ministry_id = uuid.UUID(ref.id) if ref is not None else None
     if ministry_id != meeting.ministry_id:
-        has_rows = select(exists().where(ClubAttendance.meeting_id == meeting.id))
-        if (await db.execute(has_rows)).scalar_one():
-            raise HTTPException(status.HTTP_409_CONFLICT, MEETING_HAS_ATTENDANCE)
+        await _require_empty_list(db, meeting)
         await meeting_plans.require_plans_fit(db, meeting, ministry_id)
     return ministry_id
+
+
+async def _schedule_change(
+    db: AsyncSession, club: Organization, meeting: ClubMeeting, changes: dict
+) -> dict:
+    """The dates and hours `changes` leaves in the meeting. Its date changes only while nobody
+    has a row on its list, and takes the last day along unless that one comes too. The caller
+    holds the lock of the meeting."""
+    values = {key: changes[key] for key in ("held_on", "ends_on") if key in changes}
+    values |= {key: _clock(changes[key]) for key in ("starts_at", "ends_at") if key in changes}
+    held_on = values.get("held_on", meeting.held_on)
+    if held_on != meeting.held_on:
+        _require_near(held_on)
+        await _require_empty_list(db, meeting)
+        if "ends_on" not in values and meeting.ends_on is not None:
+            values["ends_on"] = meeting.ends_on + (held_on - meeting.held_on)
+    if "starts_at" in values and values["starts_at"] is None:
+        values.setdefault("ends_at", None)
+    _require_zone(club, values.get("starts_at"), values.get("ends_at"))
+    _require_order(held_on, *(
+        values.get(key, getattr(meeting, key)) for key in ("ends_on", "starts_at", "ends_at")
+    ))
+    return values
+
+
+async def _cancellation_change(
+    db: AsyncSession, meeting: ClubMeeting, actor: User, changes: dict
+) -> dict:
+    """What `cancelled` and `cancel_reason` leave in the meeting. Only one whose list is empty is
+    cancelled; cancelling it again changes at most the reason. The caller holds the lock of the
+    meeting."""
+    if changes.get("cancelled") is False:
+        return {"cancelled_at": None, "cancelled_by_id": None, "cancel_reason": None}
+    reason = {key: changes[key] for key in ("cancel_reason",) if key in changes}
+    if meeting.cancelled_at is not None:
+        return reason
+    if "cancelled" in changes:
+        await _require_empty_list(db, meeting)
+        return {"cancelled_at": utcnow(), "cancelled_by_id": actor.id, **reason}
+    if reason:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, NOT_CANCELLED)
+    return {}
 
 
 async def update_meeting(
@@ -448,9 +589,9 @@ async def update_meeting(
     changes: dict,
     request: Request | None = None,
 ) -> ClubMeeting:
-    """`title`, `notes` and `programme`, whatever the date of the meeting, for whoever records
-    more than units (director and secretary), not a counselor. And `ministry` (a slug or None),
-    for those of them who reach the whole club."""
+    """What a meeting says, its dates and hours and whether it is cancelled (the fields of
+    `MeetingUpdate`), for whoever records more than units (director and secretary), not a
+    counselor. And `ministry` (a slug or None), for those of them who reach the whole club."""
     recording = await recording_scope(db, actor, club)
     if "ministry" in changes:
         if _unit_bound(actor, recording):
@@ -460,14 +601,19 @@ async def update_meeting(
         raise HTTPException(status.HTTP_403_FORBIDDEN, FORBIDDEN)
     # Whoever is saving its list finishes first, and whoever comes next reads the new ministry.
     await lock_meeting(db, meeting, sight)
-    values = dict(changes)
-    if "ministry" in values:
-        values["ministry_id"] = await _ministry_for_change(
-            db, club, meeting, values.pop("ministry")
-        )
-    if ("title" in values or "ministry_id" in values) and await _title_taken(
-        db, club.id, values.get("ministry_id", meeting.ministry_id), meeting.held_on,
-        meeting.kind, values.get("title", meeting.title), but=meeting.id,
+    values = {
+        key: changes[key]
+        for key in ("title", "notes", "programme", "place", "bring")
+        if key in changes
+    }
+    if "ministry" in changes:
+        values["ministry_id"] = await _ministry_for_change(db, club, meeting, changes["ministry"])
+    values |= await _schedule_change(db, club, meeting, changes)
+    values |= await _cancellation_change(db, meeting, actor, changes)
+    if values.keys() & {"title", "ministry_id", "held_on"} and await _title_taken(
+        db, club.id, values.get("ministry_id", meeting.ministry_id),
+        values.get("held_on", meeting.held_on), meeting.kind, values.get("title", meeting.title),
+        but=meeting.id,
     ):
         raise HTTPException(status.HTTP_409_CONFLICT, DUPLICATE_MEETING)
     moved = {}
@@ -476,6 +622,7 @@ async def update_meeting(
         ends = {"ministry_from": meeting.ministry_id, "ministry_to": values["ministry_id"]}
         refs = await ministry_service.refs_by_id(db, ends.values())
         moved = {key: refs[id_].slug if id_ else None for key, id_ in ends.items()}
+    was_cancelled = meeting.cancelled_at is not None
     for field, value in values.items():
         setattr(meeting, field, value)
     record_audit(
@@ -488,8 +635,133 @@ async def update_meeting(
                   "fields": sorted(changes), "title": meeting.title, **moved},
         request=request,
     )
+    is_cancelled = meeting.cancelled_at is not None
+    if is_cancelled != was_cancelled:
+        record_audit(
+            db,
+            action="MEETING_CANCEL" if is_cancelled else "MEETING_REACTIVATE",
+            entity_type=MEETING,
+            entity_id=meeting.id,
+            actor=actor,
+            metadata={"club_id": str(club.id), "held_on": meeting.held_on.isoformat(),
+                      "title": meeting.title,
+                      **({"reason": meeting.cancel_reason} if is_cancelled else {})},
+            request=request,
+        )
     await _flush_meeting(db)
+    touch_meeting(db, meeting)
     return meeting
+
+
+async def _require_editor(db: AsyncSession, actor: User, club: Organization) -> None:
+    """Who deletes and repeats meetings: whoever edits them (`update_meeting`)."""
+    if (await recording_scope(db, actor, club)).units is not None:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, FORBIDDEN)
+
+
+async def delete_meeting(
+    db: AsyncSession,
+    *,
+    club: Organization,
+    meeting: ClubMeeting,
+    actor: User,
+    sight: Sight,
+    request: Request | None = None,
+) -> None:
+    """For one created by mistake: only while nobody has a row on its list. Its plan goes with
+    it, by cascade."""
+    await _require_editor(db, actor, club)
+    await lock_meeting(db, meeting, sight)
+    await _require_empty_list(db, meeting)
+    await db.delete(meeting)
+    record_audit(
+        db,
+        action="MEETING_DELETE",
+        entity_type=MEETING,
+        entity_id=meeting.id,
+        actor=actor,
+        metadata={"club_id": str(club.id), "held_on": meeting.held_on.isoformat(),
+                  "kind": meeting.kind, "title": meeting.title},
+        request=request,
+    )
+    await db.flush()
+    live.stage_agenda(db, club.id)
+
+
+async def repeat_meeting(
+    db: AsyncSession,
+    *,
+    club: Organization,
+    meeting: ClubMeeting,
+    actor: User,
+    sight: Sight,
+    until: date,
+    request: Request | None = None,
+) -> tuple[list[ClubMeeting], list[date]]:
+    """Copy the meeting every seven days up to `until`: -> (the copies, the dates skipped because
+    they already have one like it). Each copy is a meeting of its own, active, without the plan,
+    the notes or the sheet."""
+    await _require_editor(db, actor, club)
+    await lock_meeting(db, meeting, sight)
+    _require_near(until)
+    weeks = (until - meeting.held_on).days // 7
+    if weeks < 1:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, INVALID_RANGE)
+    refs = await ministry_service.refs_by_id(db, [meeting.ministry_id])
+    ministry = refs.get(meeting.ministry_id)
+    created: list[ClubMeeting] = []
+    skipped: list[date] = []
+    for week in range(1, weeks + 1):
+        shift = timedelta(days=7 * week)
+        held_on = meeting.held_on + shift
+        if await _title_taken(
+            db, club.id, meeting.ministry_id, held_on, meeting.kind, meeting.title
+        ):
+            skipped.append(held_on)
+            continue
+        copy = ClubMeeting(
+            id=uuid.uuid4(),
+            club_id=club.id,
+            ministry_id=meeting.ministry_id,
+            held_on=held_on,
+            kind=meeting.kind,
+            title=meeting.title,
+            programme=meeting.programme,
+            starts_at=meeting.starts_at,
+            ends_at=meeting.ends_at,
+            ends_on=meeting.ends_on + shift if meeting.ends_on is not None else None,
+            place=meeting.place,
+            bring=meeting.bring,
+            created_by_id=actor.id,
+            created_at=utcnow(),
+        )
+        try:
+            async with db.begin_nested():
+                db.add(copy)
+                await db.flush()
+        except IntegrityError as exc:
+            # Somebody has just written the same one: only the unique index means that.
+            if violated_constraint(exc) != IDENTITY_INDEX:
+                raise
+            skipped.append(held_on)
+            continue
+        created.append(copy)
+        record_audit(
+            db,
+            action="MEETING_CREATE",
+            entity_type=MEETING,
+            entity_id=copy.id,
+            actor=actor,
+            details=f"{copy.kind} {held_on.isoformat()} of club {club.id}",
+            metadata={"club_id": str(club.id), "held_on": held_on.isoformat(),
+                      "kind": copy.kind, "title": copy.title,
+                      "ministry": ministry.slug if ministry is not None else None,
+                      "repeated_from": str(meeting.id)},
+            request=request,
+        )
+    for copy in created:
+        touch_meeting(db, copy)
+    return created, skipped
 
 
 async def list_meetings(
@@ -507,7 +779,7 @@ async def list_meetings(
     meetings = (
         await db.execute(stmt.order_by(ClubMeeting.held_on.desc(), ClubMeeting.created_at.desc()))
     ).scalars().all()
-    return await cards(db, meetings)
+    return await cards(db, meetings, time_zone=club.time_zone)
 
 
 async def active_members(
@@ -621,7 +893,7 @@ async def meeting_detail(
     ]
 
     unit_rows = await unit_service.units_by_id(db, club.id)
-    (card,) = await cards(db, [meeting])
+    (card,) = await cards(db, [meeting], time_zone=club.time_zone)
     sheet, frozen = await sheet_of(db, club, meeting)
     attendees = []
     for row in rows:
@@ -675,6 +947,13 @@ class _Change(NamedTuple):
     new_marks: list[str]
 
 
+def _require_takes_list(meeting: ClubMeeting) -> None:
+    """Neither cancelled nor to come. After the lock: somebody may have just moved it."""
+    require_active(meeting)
+    if is_future(meeting):
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, FUTURE_MEETING)
+
+
 async def record(
     db: AsyncSession,
     *,
@@ -693,9 +972,8 @@ async def record(
     whose sheet is already frozen, the rows it writes are scored as `save_sheet` would, with
     the marks they had."""
     recording = await recording_scope(db, actor, club)
-    if is_future(meeting):
-        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, FUTURE_MEETING)
     await lock_meeting(db, meeting, sight)
+    _require_takes_list(meeting)
 
     requested = await _members(db, club, list(entries))
     if len(requested) != len(entries):
@@ -769,9 +1047,8 @@ async def save_sheet(
     freezes the club's settings into the meeting; one without entries saves nothing, so it
     does not. Idempotent."""
     recording = await recording_scope(db, actor, club)
-    if is_future(meeting):
-        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, FUTURE_MEETING)
     await lock_meeting(db, meeting, sight)
+    _require_takes_list(meeting)
     if not entries:
         return [], []
     rescored = set()
@@ -849,10 +1126,13 @@ async def save_sheet(
 
 
 async def lock_meeting(db: AsyncSession, meeting: ClubMeeting, sight: Sight) -> None:
-    """Serializes the writes of one meeting: the second one reads the rows of the first, its
-    frozen sheet and whose list it is (`meeting` may have been loaded before it). 404 when its
-    ministry changed meanwhile and the caller no longer sees it."""
-    await db.refresh(meeting, attribute_names=["sheet", "ministry_id"], with_for_update=True)
+    """Serializes the writes of one meeting: the second one reads the meeting as the first left
+    it, with its rows (`meeting` may have been loaded before). 404 when it was deleted meanwhile,
+    or its ministry changed and the caller no longer sees it."""
+    try:
+        await db.refresh(meeting, with_for_update=True)
+    except InvalidRequestError:  # the row is gone
+        raise HTTPException(status.HTTP_404_NOT_FOUND, MEETING_NOT_FOUND)
     if not sight.sees(meeting):
         raise HTTPException(status.HTTP_404_NOT_FOUND, MEETING_NOT_FOUND)
 

@@ -24,6 +24,7 @@ from app.rbac import (
     profile_is_minor,
 )
 from app.reach import reach_of, require_club_wide
+from app.schemas.agenda import RepeatIn, RepeatOut, RepeatSkipped
 from app.schemas.secretaria import (
     AttendanceSummary,
     AttendanceUpdate,
@@ -224,10 +225,15 @@ async def create_meeting(
         notes=payload.notes,
         programme=[line.model_dump() for line in payload.programme],
         ministry=payload.ministry,
+        starts_at=payload.starts_at,
+        ends_at=payload.ends_at,
+        ends_on=payload.ends_on,
+        place=payload.place,
+        bring=payload.bring,
         request=request,
     )
     await db.commit()
-    (card,) = await attendance_service.cards(db, [meeting])
+    (card,) = await attendance_service.cards(db, [meeting], time_zone=club.time_zone)
     return card
 
 
@@ -269,8 +275,9 @@ async def update_meeting(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """Any of `title`, `notes` and `programme`, for the director and the secretary; `ministry`,
-    only while its list is empty and for those of them who reach the whole club."""
+    """Only what comes, for the director and the secretary. Moving it (`held_on`) and cancelling
+    it (`cancelled`), only while its list is empty; `ministry`, also only for those of them who
+    reach the whole club."""
     club, meeting, sight = await _meeting_to_record(db, current_user, club_id, meeting_id)
     changes = payload.model_dump(exclude_unset=True)
     if not changes:
@@ -283,8 +290,50 @@ async def update_meeting(
         request=request,
     )
     await db.commit()
-    (card,) = await attendance_service.cards(db, [meeting])
+    (card,) = await attendance_service.cards(db, [meeting], time_zone=club.time_zone)
     return card
+
+
+@router.delete("/{club_id}/meetings/{meeting_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_meeting(
+    club_id: uuid.UUID,
+    meeting_id: uuid.UUID,
+    request: Request,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """With its plan, and only while its list is empty: for the director and the secretary."""
+    club, meeting, sight = await _meeting_to_record(db, current_user, club_id, meeting_id)
+    await attendance_service.delete_meeting(
+        db, club=club, meeting=meeting, actor=current_user, sight=sight, request=request
+    )
+    await db.commit()
+
+
+@router.post("/{club_id}/meetings/{meeting_id}/repeat", response_model=RepeatOut)
+async def repeat_meeting(
+    club_id: uuid.UUID,
+    meeting_id: uuid.UUID,
+    payload: RepeatIn,
+    request: Request,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """A copy every seven days up to `until`, for the director and the secretary. A date that
+    already has the same meeting is skipped, and said."""
+    club, meeting, sight = await _meeting_to_record(db, current_user, club_id, meeting_id)
+    created, skipped = await attendance_service.repeat_meeting(
+        db, club=club, meeting=meeting, actor=current_user, sight=sight, until=payload.until,
+        request=request,
+    )
+    await db.commit()
+    return RepeatOut(
+        created=await attendance_service.cards(db, created, time_zone=club.time_zone),
+        skipped=[
+            RepeatSkipped(held_on=day, reason=attendance_service.DUPLICATE_SKIP)
+            for day in skipped
+        ],
+    )
 
 
 @router.put(

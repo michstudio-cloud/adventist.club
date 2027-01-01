@@ -141,7 +141,10 @@ def test_the_keys_are_closed():
         MeetingOut: {
             "id", "club_id", "held_on", "kind", "title", "notes", "created_at", "counts",
             "programme",
-        } | {"ministry"},
+        } | {"ministry"} | {
+            "starts_at", "ends_at", "ends_on", "place", "bring", "cancelled_at", "cancel_reason",
+            "updated_at", "time_zone",
+        },
         InvitationOut: {
             "id", "club_id", "role", "email", "unit_id", "max_uses", "uses", "expires_at",
             "state", "requires_approval", "created_by", "created_at",
