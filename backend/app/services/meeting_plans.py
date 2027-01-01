@@ -319,7 +319,8 @@ async def update_item(
 ) -> ClubMeetingPlanItem:
     """`changes`: fields of `PlanItemUpdate`. The item that results is asked what a new one is,
     and `actor` must write both for whom it was and for whom it will be. Another `kind` empties
-    what only the previous one had, unless it comes."""
+    what only the previous one had, unless it comes. Moving it alone asks nothing of what it
+    says: an honor withdrawn or a unit archived since does not pin it to its place."""
     await attendance.lock_meeting(db, meeting, sight)
     items = await _in_order(db, meeting)
     if item not in items:
@@ -329,7 +330,8 @@ async def update_item(
     if changes.get("kind", item.kind) != item.kind:
         values |= dict.fromkeys(_OWN_FIELDS[item.kind])
     values |= {key: changes[key] for key in _FIELDS if key in changes}
-    await _require_valid(db, club, meeting, actor, values)
+    if changes.keys() != {"position"}:
+        await _require_valid(db, club, meeting, actor, values)
     if "position" in changes:
         _line_up([row for row in items if row is not item], item, changes["position"])
     await _save(db, club, meeting, actor, item, values, request)

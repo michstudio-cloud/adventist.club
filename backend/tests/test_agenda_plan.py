@@ -480,6 +480,29 @@ async def test_moving_an_item_makes_room(client, factory):
 
 
 @requires_db
+async def test_an_item_that_is_no_longer_valid_still_moves(client, factory):
+    w = await agenda_world(factory, "stillmoves")
+    m = await new_meeting(client, w)
+    await _added(client, w, m, **NOTE)
+    honor = await _added(client, w, m, unit_id=None, kind="HONOR", honor_id=w["honor"]["id"])
+    theirs = await _added(client, w, m, **{**NOTE, "unit_id": w["u0"]})
+    await execute("UPDATE honors SET status = 'DRAFT' WHERE id = :id", id=uuid.UUID(w["honor"]["id"]))
+    await execute("UPDATE club_units SET status = 'archived' WHERE id = :id", id=uuid.UUID(w["u0"]))
+
+    for item, refusal in ((honor, (422, "honor_not_available")), (theirs, (404, UNIT_NOT_FOUND))):
+        moved = await _patch(client, w, m, item, position=1)
+        assert (moved.status_code, moved.json().get("position")) == (200, 1), moved.text
+        assert (await _detail(client, w, m))["plan_items"][0]["id"] == item["id"]
+        # Saying something else is asked what a new item is, also when it moves too.
+        for body in ({"note": "Otra"}, {"note": "Otra", "position": 3}):
+            assert _answer(await _patch(client, w, m, item, **body)) == refusal, body
+    # Moving is still for whoever writes the item.
+    assert _answer(await _patch(client, w, m, honor, "cou_a", position=1)) == (403, FORBIDDEN)
+    places = [(i["id"], i["position"]) for i in (await _detail(client, w, m))["plan_items"]]
+    assert places[:2] == [(theirs["id"], 1), (honor["id"], 2)]
+
+
+@requires_db
 async def test_writes_at_once_leave_neither_a_gap_nor_a_tie(client, factory):
     w = await agenda_world(factory, "atonce")
     m = await new_meeting(client, w)
