@@ -348,13 +348,16 @@ async def test_the_core_does_not_commit(client, factory):
         await db.rollback()
     assert await _complete(w) == 0
 
-    # A card the caller had already read, closed by somebody else meanwhile.
+    # A card the caller had already read (and keeps: the session forgets what nobody holds),
+    # closed by somebody else meanwhile.
     async with SessionLocal() as db:
-        assert (await db.get(HonorEnrollment, cards["a1"])).status == "IN_PROGRESS"
+        read = await db.get(HonorEnrollment, cards["a1"])
+        assert read.status == "IN_PROGRESS"
         await execute("UPDATE honor_enrollments SET status = 'CERTIFIED', certified_at = now()"
                       " WHERE id = :e", e=cards["a1"])
         out = await sign(db)
         assert (out.signed, [cell.reason for cell in out.skipped]) == (1, ["closed"])
+        assert read.status == "CERTIFIED"
         await db.rollback()
 
 
