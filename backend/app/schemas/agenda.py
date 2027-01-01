@@ -1,14 +1,23 @@
-"""Agenda del club: repeating a meeting, and the plan of the day.
+"""Agenda del club: repeating a meeting, the plan of the day, and the agenda of a person.
 
 Spec: docs/superpowers/specs/2026-12-31-agenda-del-club-design.md.
 """
 import uuid as uuid_module
-from datetime import date
+from datetime import date, datetime
 from typing import Literal
 
 from pydantic import BaseModel, Field, field_validator
 
-from app.schemas.secretaria import MeetingOut, PlanItemKind, _squeeze_text
+from app.schemas.ministry import MinistryRef
+from app.schemas.secretaria import (
+    MeetingOut,
+    PlanHonorRef,
+    PlanItemKind,
+    PlanRef,
+    ProgrammeLine,
+    _squeeze_text,
+)
+from app.schemas.unit import UnitRef
 
 MAX_PLACE = 999
 
@@ -65,3 +74,63 @@ class PlanItemUpdate(BaseModel):
     model_config = {"extra": "forbid"}
 
     _clean = field_validator("note", mode="before")(_squeeze_text)
+
+
+# ----------------------------------------------------------------------------
+# The agenda of a person. Members and guardians read it: nothing of the staff's goes in.
+# ----------------------------------------------------------------------------
+class AgendaClub(BaseModel):
+    id: str
+    name: str
+    # null until the direction of the club sets it.
+    time_zone: str | None = None
+
+
+class AgendaRequirement(BaseModel):
+    id: str
+    label: str
+    # In the language asked for, when it is written in it. Empty when it is written in none.
+    text: str
+
+
+class AgendaPlanItem(BaseModel):
+    """One item for the person: for everybody, or for a unit of theirs."""
+
+    id: str
+    kind: PlanItemKind
+    scope: Literal["all", "unit"]
+    unit: UnitRef | None = None
+    program: PlanRef | None = None
+    requirement: AgendaRequirement | None = None
+    honor: PlanHonorRef | None = None
+    note: str | None = None
+    # Their live card of the class, and whether they have that requirement complete.
+    enrollment_id: str | None = None
+    done: bool
+
+
+class AgendaEntry(BaseModel):
+    """One meeting, as those it is for see it."""
+
+    id: str
+    held_on: date
+    ends_on: date | None = None
+    # Hours of the club's clock, "HH:MM".
+    starts_at: str | None = None
+    ends_at: str | None = None
+    kind: str
+    title: str | None = None
+    place: str | None = None
+    bring: str | None = None
+    programme: list[ProgrammeLine] = []
+    # null = a meeting of the whole club.
+    ministry: MinistryRef | None = None
+    cancelled: bool
+    cancel_reason: str | None = None
+    updated_at: datetime
+    plan: list[AgendaPlanItem]
+
+
+class AgendaOut(BaseModel):
+    club: AgendaClub
+    entries: list[AgendaEntry]

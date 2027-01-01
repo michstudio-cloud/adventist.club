@@ -149,6 +149,8 @@ TABLE = [
     Row(PERSON, "GET", f"{API}/users/{{user_id}}"),
     Row(PERSON, "GET", f"{API}/users/{{user_id}}/attendance",
         params=lambda t: {"club_id": t["club_id"]}),
+    Row(PERSON, "GET", f"{API}/users/{{user_id}}/agenda",
+        params=lambda t: {"club_id": t["club_id"]}),
     Row(PERSON, "GET", f"{API}/users/{{user_id}}/xp"),
     Row(PERSON, "GET", f"{API}/profiles/{{handle}}"),
     Row(PERSON, "GET", f"{PORTFOLIO}/users/{{user_id}}"),
