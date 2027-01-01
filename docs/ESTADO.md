@@ -1205,8 +1205,11 @@ una reunión o de su plan. La firma avisa como la firma en bloque (`enrollment`)
    imagen nueva.
 2. El API. `PUBLIC_BASE_URL` tiene que ser su dirección pública con https: de ella sale el enlace del calendario.
    **La comprobación de salud (`/api/v1/health`) depende ahora de la 042:** lee también `organizations.time_zone`. Sobre una
-   base sin la 042 responde 500, el despliegue no sale y sigue sirviendo la imagen anterior. Si pasa, se aplica la 042
-   (paso 1) y se vuelve a desplegar.
+   base sin la 042 responde 500. **Eso solo detiene el despliegue si el servicio tiene puesta la ruta de salud** en la
+   plataforma de alojamiento (Health Check Path = `/api/v1/health`; `docs/LANZAMIENTO_ETAPA_1.md` la anotaba vacía y nadie
+   ha comprobado que ya esté): con ella, el despliegue no sale y sigue sirviendo la imagen anterior; sin ella, la imagen
+   nueva sale igual y fallan todas las rutas de club. Por eso el orden no se salta: primero la 042 (paso 1), después el
+   código. Si un despliegue se detiene por esto, se aplica la 042 y se vuelve a desplegar.
 3. La consulta de abajo.
 4. La web.
 
