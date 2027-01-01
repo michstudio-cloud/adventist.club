@@ -357,6 +357,21 @@ Los nombres de este apartado son los que usan los dos planes. Lo que no se nombr
   al guardar una hora sin zona.
 - **Canal.** `event: change` con `data: {"kind":"agenda","id":"<club>"}`.
 
+**Precisiones al escribir los planes (31 dic 2026).** Valen para los dos:
+
+- Toda salida de reunión trae también `cancel_reason`.
+- `position`, en el `POST` y el `PATCH` de un punto, es el lugar (1 = el primero) que debe ocupar entre los puntos
+  de la reunión: el API lo coloca ahí y renumera los demás. Reordenar es un solo `PATCH`.
+- En la agenda de una persona, un `to` anterior a `from` es 422 `invalid_range`; un `to` a más de 180 días se
+  recorta, sin error. Quien no tiene nada que ver con ese club recibe `entries` vacío.
+- Códigos que se añaden: 403 `club_direction_only` (poner la zona sin ser la dirección del club); 422
+  `invalid_hours`, `invalid_ends_on`, `not_cancelled`, `plan_item_shape` y `honor_not_available`; 409 `plan_full`
+  (el punto 31). Una especialidad de otro ministerio responde el 409 `program_not_in_club_ministry` de las clases.
+- Los motivos de salto de la firma son nueve: `not_found`, `out_of_reach`, `own_enrollment`, `closed`,
+  `already_complete`, `hours_only`, `not_present`, `not_enrolled` y `not_allowed`.
+- `POST …/repeat` y `POST …/agenda/feed` responden 200. El `GET` del perfil del club trae `time_zone` arriba del
+  todo; una vez puesta se puede cambiar, no vaciar.
+
 ## Lo que se deja a quien construye
 
 - El aspecto de «Agenda», sobre las piezas de `components/cq/desk/`, y su espécimen en la guía de estilo.
