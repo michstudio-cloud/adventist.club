@@ -13,7 +13,7 @@ import re
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, timedelta
 
 from app.main import app
 from app.security import utcnow
@@ -36,6 +36,7 @@ UNIT = f"{CLUB}/units/{{unit_id}}"
 OFFICER = f"{CLUB}/officers/{{officer_id}}"
 MEETING = f"{CLUB}/meetings/{{meeting_id}}"
 PLAN = f"{MEETING}/units/{{unit_id}}/plan"
+ITEM = f"{MEETING}/plan/{{plan_item_id}}"
 CLASS = f"{CLUB}/classes/{{program_id}}"
 MEDIA = f"{API}/media/clubs/{{club_id}}"
 NODE = f"{API}/org-nodes/clubs/{{club_id}}"
@@ -148,6 +149,8 @@ TABLE = [
     Row(PERSON, "GET", f"{API}/users/{{user_id}}"),
     Row(PERSON, "GET", f"{API}/users/{{user_id}}/attendance",
         params=lambda t: {"club_id": t["club_id"]}),
+    Row(PERSON, "GET", f"{API}/users/{{user_id}}/agenda",
+        params=lambda t: {"club_id": t["club_id"]}),
     Row(PERSON, "GET", f"{API}/users/{{user_id}}/xp"),
     Row(PERSON, "GET", f"{API}/profiles/{{handle}}"),
     Row(PERSON, "GET", f"{PORTFOLIO}/users/{{user_id}}"),
@@ -183,12 +186,24 @@ TABLE = [
         at={"meeting_id": "own_meeting_id"}, director=(409, "unit_ministry_mismatch")),
     Row(ROW, "DELETE", PLAN, expected=NO_MEETING),
     Row(ROW, "DELETE", PLAN, expected=NO_UNIT, at={"meeting_id": "own_meeting_id"}),
+    Row(ROW, "POST", f"{MEETING}/plan",
+        body=lambda t: {"unit_id": None, "kind": "NOTE", "note": "Ajena"}, expected=NO_MEETING),
+    Row(ROW, "PATCH", ITEM, body=lambda t: {"note": "Ajena"}, expected=NO_MEETING),
+    # Of a note: nothing to sign, whoever asks.
+    Row(ROW, "GET", f"{ITEM}/candidates", expected=NO_MEETING,
+        director=(422, "plan_item_not_signable")),
+    Row(ROW, "POST", f"{ITEM}/sign", body=lambda t: {}, expected=NO_MEETING,
+        director=(422, "plan_item_not_signable")),
+    Row(ROW, "DELETE", ITEM, expected=NO_MEETING),
     Row(ROW, "PUT", f"{MEETING}/attendance", body=_entries("membership_id"), expected=NO_MEETING),
     Row(ROW, "PUT", f"{MEETING}/attendance", body=_entries("own_membership_id"),
         expected=NO_MEETING,
         # The list of a meeting is its ministry's, whoever passes it (D9).
         director=NO_MEMBERSHIP),
     Row(ROW, "PUT", f"{MEETING}/sheet", body=_entries("membership_id", marks=[]),
+        expected=NO_MEETING),
+    Row(ROW, "POST", f"{MEETING}/repeat",
+        body=lambda t: {"until": (utcnow().date() + timedelta(days=7)).isoformat()},
         expected=NO_MEETING),
     Row(ROW, "POST", f"{CLASS}/enroll", body=lambda t: {"membership_ids": [t["membership_id"]]},
         expected=NO_MEMBERSHIP),
@@ -277,6 +292,8 @@ TABLE = [
         body=lambda t: {"latitude": 19.4, "longitude": -99.1}),
     Row(WHOLE, "PUT", f"{NODE}/placement-proposal", body=lambda t: {"church_name": "Otra iglesia"}),
     Row(WHOLE, "PATCH", f"{MEMBER}/ministry", body=lambda t: {"ministry": "adventurers"}),
+    # The last one on a meeting: with a list, nobody deletes it.
+    Row(ROW, "DELETE", MEETING, expected=NO_MEETING, director=(409, "meeting_has_attendance")),
     # -- and out of the club -------------------------------------------------------------------
     Row(ROW, "POST", f"{MEMBER}/remove", body=lambda t: {"reason": "Se mudó de ciudad"},
         expected=NO_MEMBERSHIP),
@@ -367,6 +384,12 @@ async def _rows_of(client, factory, label: str, club_id: str, director: dict, pe
         "held_on": _today(), "title": factory.name(f"{label}-meeting"), "ministry": ministry})
     await _ok(client, director, "PUT", f"{base}/meetings/{meeting['id']}/attendance",
               {"entries": [{"membership_id": person["membership_id"], "status": "PRESENT"}]})
+    plan_item_id = uuid.uuid4()
+    await execute(
+        "INSERT INTO club_meeting_plan_items (id, meeting_id, kind, note)"
+        " VALUES (:id, :m, 'NOTE', 'Traer cuerda')",
+        id=plan_item_id, m=uuid.UUID(meeting["id"]),
+    )
     officer = await _ok(client, director, "POST", f"{base}/officers", {
         "membership_id": person["membership_id"], "title": "OTRO",
         "custom_title": factory.name(f"{label}-cargo")})
@@ -391,6 +414,7 @@ async def _rows_of(client, factory, label: str, club_id: str, director: dict, pe
         "asker_id": asker["id"],
         "unit_id": unit_id,
         "meeting_id": meeting["id"],
+        "plan_item_id": str(plan_item_id),
         "officer_id": officer["id"],
         "invitation_id": await invite(max_uses=5),
         "staff_link_id": await invite(role="COUNSELOR", email=factory.email(f"{label}-staff")),
@@ -503,8 +527,8 @@ _SNAPSHOT = {
     "club_units": "t.club_id = :club AND t.ministry_id IS DISTINCT FROM :ministry",
     "club_invitations": "t.club_id = :club AND t.ministry_id IS DISTINCT FROM :ministry",
     "club_meetings": "t.club_id = :club AND t.ministry_id IS DISTINCT FROM :ministry",
-    "club_meeting_unit_plans": "t.unit_id IN (SELECT id FROM club_units WHERE club_id = :club"
-                               " AND ministry_id IS DISTINCT FROM :ministry)",
+    "club_meeting_plan_items": "t.meeting_id IN (SELECT id FROM club_meetings WHERE"
+                               " club_id = :club AND ministry_id IS DISTINCT FROM :ministry)",
     "club_attendance": "t.membership_id IN (SELECT id FROM club_memberships WHERE club_id = :club"
                        " AND ministry_id IS DISTINCT FROM :ministry)",
     "club_officers": "t.membership_id IN (SELECT id FROM club_memberships WHERE club_id = :club"

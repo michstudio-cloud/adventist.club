@@ -15,6 +15,7 @@ from app.config import settings
 from app.db import SessionLocal
 from app.deps import get_current_user
 from app.models import User
+from app.monitoring import hide_feed_secret
 from app.security import LIVE_TICKET_SECONDS, TOKEN_LIVE, create_live_ticket, decode_claims
 from app.services import live
 
@@ -70,14 +71,17 @@ class AppCORS(CORSMiddleware):
 
 class NoTicketInAccessLog(logging.Filter):
     """uvicorn writes each address to its access log with the query, and the stream's query is the
-    pass: that line goes out without it. Its arguments are (client, method, address, version, status)."""
+    pass: that line goes out without it, and that of a calendar without the secret of its path.
+    Its arguments are (client, method, address, version, status)."""
 
     def filter(self, record: logging.LogRecord) -> bool:
         args = record.args
         if isinstance(args, tuple) and len(args) >= 3 and isinstance(args[2], str):
-            path, mark, _ = args[2].partition("?")
+            address = hide_feed_secret(args[2])
+            path, mark, _ = address.partition("?")
             if mark and path.endswith(STREAM_PATH):
-                record.args = (*args[:2], path, *args[3:])
+                address = path
+            record.args = (*args[:2], address, *args[3:])
         return True
 
 

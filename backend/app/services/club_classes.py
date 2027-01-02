@@ -507,17 +507,44 @@ async def block_sign(
     payload: BlockSignIn,
     request: Request | None,
 ) -> BlockSignOut:
+    """`sign_cells`, for whoever signs in the club, in a transaction of its own."""
+    await require_signer(db, actor, club)
+    program = await club_program(db, program_id)
+    result = await sign_cells(
+        db, actor, club, program,
+        [(entry.enrollment_id, entry.requirement_id) for entry in payload.entries],
+        note=payload.note, request=request,
+    )
+    if result.signed:
+        await db.commit()
+    return result
+
+
+async def require_signer(db: AsyncSession, actor: User, club: Organization) -> None:
+    """403 for whoever signs nobody in the club. Whom they sign is asked per member."""
+    if not may_sign_in_club(actor, club, await led_unit_ids(db, actor, club)):
+        raise HTTPException(status.HTTP_403_FORBIDDEN, SIGN_FORBIDDEN)
+
+
+async def sign_cells(
+    db: AsyncSession,
+    actor: User,
+    club: Organization,
+    program: Program,
+    cells: list[tuple[uuid.UUID, uuid.UUID]],
+    *,
+    note: str | None,
+    request: Request | None,
+    audit: dict | None = None,
+) -> BlockSignOut:
     """Mark each (enrollment, requirement) COMPLETE. What is out of the actor's reach, closed,
     already complete or completed only by hours is skipped with its reason, never an error.
+    Only staged: the caller commits. `audit`: what else the trail of each signature says.
 
     A practical requirement is signed without evidence: the leader saw it done. The audit row
     says so (`decided_via: block_sign`, `is_practical`), so rule 1 of A is waived knowingly."""
     led = await led_unit_ids(db, actor, club)
-    if not may_sign_in_club(actor, club, led):
-        raise HTTPException(status.HTTP_403_FORBIDDEN, SIGN_FORBIDDEN)
-    program = await club_program(db, program_id)
-
-    entries = list(dict.fromkeys((e.enrollment_id, e.requirement_id) for e in payload.entries))
+    entries = list(dict.fromkeys(cells))
     enrollment_ids = sorted({enrollment_id for enrollment_id, _ in entries})
     requirement_ids = list({requirement_id for _, requirement_id in entries})
     reach = await reach_of(db, actor, club)
@@ -536,6 +563,8 @@ async def block_sign(
                 )
                 .order_by(HonorEnrollment.id)
                 .with_for_update(of=HonorEnrollment)
+                # As it is under the lock, also when the caller had read the card before.
+                .execution_options(populate_existing=True)
             )
         ).all()
     }
@@ -589,7 +618,7 @@ async def block_sign(
         cell.completed_via = "REVIEW"
         cell.reviewed_by_id = actor.id
         cell.reviewed_at = now
-        cell.review_note = payload.note
+        cell.review_note = note
         signed.append((cell, enrollment, previous))
         touched[enrollment.id] = enrollment
 
@@ -607,15 +636,15 @@ async def block_sign(
                 entity_type=portfolio.PROGRESS,
                 entity_id=cell.id,
                 actor=actor,
-                details=payload.note,
+                details=note,
                 metadata={"enrollment_id": str(enrollment.id), "position": cell.requirement_position,
                           "from": previous, "verdict": COMPLETE,
                           "enrollment_status": enrollment.status, "decided_via": BLOCK_SIGN,
                           "bulk_id": bulk_id, "program_id": str(program.id),
-                          "club_id": str(club.id), "is_practical": cell.is_practical},
+                          "club_id": str(club.id), "is_practical": cell.is_practical,
+                          **(audit or {})},
                 request=request,
             )
-        await db.commit()
     return BlockSignOut(signed=len(signed), skipped=skipped)
 
 

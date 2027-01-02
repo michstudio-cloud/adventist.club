@@ -27,6 +27,8 @@ MAX_MARKS = 6
 # The key of a mark, as a client sends it.
 MarkKey = Annotated[str, Field(max_length=40)]
 MAX_PROGRAMME_LINES = 20
+# An hour of the club's clock, "HH:MM".
+CLOCK_PATTERN = r"^([01][0-9]|2[0-3]):[0-5][0-9]$"
 
 CUSTOM_TITLE_RULE = "custom_title sólo se usa con el cargo OTRO, que siempre lo necesita"
 CUSTOM_TITLE_IS_A_CODE = "custom_title no puede ser el nombre de otro cargo"
@@ -42,6 +44,13 @@ def _squeeze(value: str | None) -> str | None:
 def _squeeze_text(value):
     """`_squeeze` before validation: what is not text is left for the type to refuse."""
     return _squeeze(value) if isinstance(value, str) else value
+
+
+def _trim_lines(value):
+    """A text of several lines: trimmed at both ends, its line breaks as they came."""
+    if not isinstance(value, str):
+        return value
+    return value.replace("\r\n", "\n").strip() or None
 
 
 def _free_title(value: str | None) -> str | None:
@@ -108,7 +117,7 @@ class PublicOfficer(BaseModel):
 class ProgrammeLine(BaseModel):
     """One line of a meeting's programme."""
 
-    time: str | None = Field(default=None, pattern=r"^([01][0-9]|2[0-3]):[0-5][0-9]$")
+    time: str | None = Field(default=None, pattern=CLOCK_PATTERN)
     title: str = Field(min_length=1, max_length=80)
 
     model_config = {"extra": "forbid"}
@@ -124,24 +133,45 @@ class MeetingCreate(BaseModel):
     programme: list[ProgrammeLine] = Field(default_factory=list, max_length=MAX_PROGRAMME_LINES)
     # A slug; without one, the meeting is born in the creator's ministry, if they have only one.
     ministry: str | None = Field(default=None, pattern=MINISTRY_SLUG_PATTERN)
+    starts_at: str | None = Field(default=None, pattern=CLOCK_PATTERN)
+    ends_at: str | None = Field(default=None, pattern=CLOCK_PATTERN)
+    # The last day of an outing of several.
+    ends_on: date | None = None
+    place: str | None = Field(default=None, max_length=160)
+    bring: str | None = Field(default=None, max_length=500)
 
     model_config = {"extra": "forbid"}
 
     _clean = field_validator("title", "notes", mode="before")(_squeeze)
+    _clean_place = field_validator("place", mode="before")(_squeeze_text)
+    _clean_bring = field_validator("bring", mode="before")(_trim_lines)
 
 
 class MeetingUpdate(BaseModel):
-    """Only what comes changes. A null `title` or `notes` empties it; the programme is emptied
-    with an empty list. A null `ministry` makes it a meeting of the whole club."""
+    """Only what comes changes. A null empties what may be empty; the programme is emptied with
+    an empty list. A null `starts_at` also empties `ends_at`. A null `ministry` makes it a
+    meeting of the whole club."""
 
     title: str | None = Field(default=None, max_length=120)
     notes: str | None = Field(default=None, max_length=500)
     programme: list[ProgrammeLine] = Field(default_factory=list, max_length=MAX_PROGRAMME_LINES)
     ministry: str | None = Field(default=None, pattern=MINISTRY_SLUG_PATTERN)
+    # A default that is never read (`exclude_unset`): a null date is refused.
+    held_on: date = Field(default=None)
+    starts_at: str | None = Field(default=None, pattern=CLOCK_PATTERN)
+    ends_at: str | None = Field(default=None, pattern=CLOCK_PATTERN)
+    ends_on: date | None = None
+    place: str | None = Field(default=None, max_length=160)
+    bring: str | None = Field(default=None, max_length=500)
+    cancelled: bool = False
+    cancel_reason: str | None = Field(default=None, max_length=200)
 
     model_config = {"extra": "forbid"}
 
-    _clean = field_validator("title", "notes", mode="before")(_squeeze_text)
+    _clean = field_validator("title", "notes", "place", "cancel_reason", mode="before")(
+        _squeeze_text
+    )
+    _clean_bring = field_validator("bring", mode="before")(_trim_lines)
 
 
 class MeetingCounts(BaseModel):
@@ -163,6 +193,17 @@ class MeetingOut(BaseModel):
     programme: list[ProgrammeLine] = []
     # null = a meeting of the whole club.
     ministry: MinistryRef | None = None
+    # Hours of the club's clock, "HH:MM".
+    starts_at: str | None = None
+    ends_at: str | None = None
+    ends_on: date | None = None
+    place: str | None = None
+    bring: str | None = None
+    cancelled_at: datetime | None = None
+    cancel_reason: str | None = None
+    updated_at: datetime
+    # The club's; null until its direction sets it.
+    time_zone: str | None = None
 
 
 class MeetingSheetMark(BaseModel):
@@ -215,6 +256,47 @@ class UnitPlanOut(BaseModel):
     members: int
 
 
+PlanItemKind = Literal["CLASS", "HONOR", "NOTE"]
+
+
+class PlanRef(BaseModel):
+    id: str
+    name: str
+
+
+class PlanRequirementRef(BaseModel):
+    id: str
+    label: str
+
+
+class PlanHonorRef(BaseModel):
+    id: str
+    slug: str
+    name: str
+    image_url: str | None = None
+
+
+class PlanItemOut(BaseModel):
+    """One item of the plan of a meeting, as whoever asks sees it. `members`, `signed` and
+    `ready` count only for a class with a requirement, and only whom they read."""
+
+    id: str
+    kind: PlanItemKind
+    # null = for everybody on the list of the meeting.
+    unit: UnitRef | None = None
+    program: PlanRef | None = None
+    requirement: PlanRequirementRef | None = None
+    honor: PlanHonorRef | None = None
+    note: str | None = None
+    position: int
+    members: int
+    signed: int
+    # How many can have it signed now.
+    ready: int
+    can_edit: bool
+    can_sign: bool
+
+
 class MeetingAttendee(BaseModel):
     membership_id: str
     user_id: str
@@ -234,7 +316,9 @@ class MeetingDetail(MeetingOut):
     attendees: list[MeetingAttendee]
     sheet: MeetingSheet
     unit_points: list[UnitPoints]
+    # The first class of each unit: what the previous app reads.
     plans: list[UnitPlanOut] = []
+    plan_items: list[PlanItemOut] = []
 
 
 def _one_entry_per_member(entries: list) -> None:
@@ -499,6 +583,8 @@ class ClubPublicProfile(BaseModel):
     maps_url: str | None = None
     latitude: float | None = None
     longitude: float | None = None
+    # 042: the IANA zone of the hours of its meetings; None until the direction sets it.
+    time_zone: str | None = None
 
 
 # ----------------------------------------------------------------------------

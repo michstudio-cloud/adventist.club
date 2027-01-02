@@ -14,6 +14,7 @@ from app.config import settings
 from app.schemas.ministry import MINISTRY_SLUG_PATTERN, MinistryRef
 from app.schemas.secretaria import Completeness
 from app.schemas.unit import PersonRef, UnitRef
+from app.services import club_time
 
 MembershipStatus = Literal[
     "PENDING_CONSENT", "PENDING_APPROVAL", "ACTIVE", "ENDED", "REJECTED", "CANCELLED"
@@ -153,6 +154,8 @@ class ClubProfileUpdate(BaseModel):
     # 022). Since 022 it is written to `organizations.logo_url`, and only the director or the
     # association (or above) changes it — the preferred way is `POST /media/clubs/{id}/logo`.
     logo_url: str | None = Field(default=None, max_length=500)
+    # 042: `organizations.time_zone`. Once set it may change, never be emptied.
+    time_zone: str | None = Field(default=None, max_length=64)
 
     model_config = {"extra": "forbid"}
 
@@ -189,6 +192,13 @@ class ClubProfileUpdate(BaseModel):
             or any(char.isspace() for char in value)
         ):
             raise ValueError("logo_url debe ser una imagen de la carpeta logos de la plataforma")
+        return value
+
+    @field_validator("time_zone")
+    @classmethod
+    def _a_known_zone(cls, value: str | None) -> str:
+        if value is None or not club_time.is_zone(value):
+            raise ValueError("time_zone debe ser el nombre de una zona horaria")
         return value
 
 

@@ -263,8 +263,8 @@ async def test_patching_a_meeting(client, world):
         assert refused.status_code == 403, (actor, refused.text)
     empty = await _patch(client, world, meeting["id"], {})
     assert (empty.status_code, empty.json()["detail"]) == (400, "No hay nada que actualizar")
-    for bad in ({"held_on": TODAY.isoformat()}, {"programme": None},
-                {"programme": [{"time": "24:00", "title": "x"}]}, {"title": "x" * 121}):
+    for bad in ({"programme": None}, {"programme": [{"time": "24:00", "title": "x"}]},
+                {"title": "x" * 121}):
         assert (await _patch(client, world, meeting["id"], bad)).status_code == 422, bad
     missing = await _patch(client, world, str(uuid.uuid4()), {"title": "Nobody"})
     assert missing.status_code == 404

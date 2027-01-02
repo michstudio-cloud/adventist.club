@@ -1,6 +1,6 @@
 import uuid
-from datetime import date, datetime
-from sqlalchemy import BigInteger, Boolean, Column, Date, DateTime, FetchedValue, Float, ForeignKey, ForeignKeyConstraint, Integer, Numeric, SmallInteger, String, Text, func
+from datetime import date, datetime, time
+from sqlalchemy import BigInteger, Boolean, Column, Date, DateTime, FetchedValue, Float, ForeignKey, ForeignKeyConstraint, Integer, Numeric, SmallInteger, String, Text, Time, func
 from sqlalchemy.dialects.postgresql import ARRAY, CITEXT, INET, JSONB, UUID
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 from sqlalchemy.types import UserDefinedType
@@ -75,6 +75,8 @@ class Organization(Base):
     place_id: Mapped[str|None]=mapped_column(String(255))
     maps_url: Mapped[str|None]=mapped_column(Text)
     logo_url: Mapped[str|None]=mapped_column(Text)
+    # 042_agenda.sql: the IANA zone of the club's clock (NULL until its direction sets it).
+    time_zone: Mapped[str|None]=mapped_column(String(64))
 
 class OrganizationMinistry(Base):
     """022_club_ministries.sql: every ministry a club works with (one row each)."""
@@ -1235,6 +1237,18 @@ class ClubMeeting(Base):
     # none_as_null: None is SQL NULL, not the JSON `null` that `sheet IS NULL` would miss.
     sheet: Mapped[dict | None] = mapped_column(JSONB(none_as_null=True))
     programme: Mapped[list] = mapped_column(JSONB, server_default="[]")
+    # 042_agenda.sql: hours of the club's clock, and the last day of an outing of several.
+    starts_at: Mapped[time | None] = mapped_column(Time)
+    ends_at: Mapped[time | None] = mapped_column(Time)
+    ends_on: Mapped[date | None] = mapped_column(Date)
+    place: Mapped[str | None] = mapped_column(String(160))
+    bring: Mapped[str | None] = mapped_column(String(500))
+    cancelled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    cancelled_by_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL")
+    )
+    cancel_reason: Mapped[str | None] = mapped_column(String(200))
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
 class ClubAttendance(Base):
@@ -1301,6 +1315,51 @@ class ClubMeetingUnitPlan(Base):
     updated_by: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL")
     )
+
+
+class ClubMeetingPlanItem(Base):
+    """042_agenda.sql: one point of the plan of a meeting, for one unit or for everybody."""
+
+    __tablename__ = "club_meeting_plan_items"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
+    meeting_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("club_meetings.id", ondelete="CASCADE")
+    )
+    # NULL: for everybody on the list of the meeting.
+    unit_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("club_units.id", ondelete="CASCADE")
+    )
+    # CLASS (`program_id`, maybe a requirement of it), HONOR (`honor_id`) or NOTE (`note`).
+    kind: Mapped[str] = mapped_column(String(8))
+    program_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("programs.id")
+    )
+    requirement_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("program_requirements.id", ondelete="SET NULL")
+    )
+    honor_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("honors.id"))
+    note: Mapped[str | None] = mapped_column(String(200))
+    position: Mapped[int] = mapped_column(SmallInteger, server_default="0")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_by: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL")
+    )
+
+
+class AgendaFeed(Base):
+    """042_agenda.sql: the private calendar link of a person, at most one."""
+
+    __tablename__ = "agenda_feeds"
+
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), primary_key=True
+    )
+    # SHA-256 of the secret, to find it; and its encrypted copy, to show it again.
+    secret_hash: Mapped[str] = mapped_column(String(64), unique=True)
+    secret_enc: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
 # ----------------------------------------------------------------------------

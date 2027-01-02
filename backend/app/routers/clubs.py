@@ -20,9 +20,11 @@ from app.models import ClubInvitation, ClubMembership, Guardianship, Organizatio
 from app.people import age_in_years, is_minor_user
 from app.rbac import (
     CONSENT_GRANTED,
+    TIME_ZONE_FORBIDDEN,
     can_appoint_counselor,
     can_grant_club_role,
     can_manage_members,
+    can_set_time_zone,
     can_view_guardian_contact,
     can_view_roster,
     is_admin_role,
@@ -864,7 +866,8 @@ async def update_club_profile(
     the description and logo of its public page (`GET /clubs/{id}/profile`).
     A whitelist inside `metadata_json.profile`: it never touches the name, the
     location or the place of the club in the tree. An act of the whole club: 403
-    `club_wide_only` for whoever reaches one ministry."""
+    `club_wide_only` for whoever reaches one ministry. The time zone is a column, and only
+    the direction of the whole club sets it: 403 `club_direction_only` for its secretary."""
     club, _ = await _club_for_manager(db, current_user, club_id)
     changes = payload.model_dump(exclude_unset=True)
     if not changes:
@@ -873,13 +876,18 @@ async def update_club_profile(
         # 022: the logo is a column, and only the director or the association (or above)
         # changes it — the secretary edits the rest of the profile, never the logo.
         await club_logo.require_logo_rights(db, current_user, club)
-    await require_club_wide(db, current_user, club)
+    reach = await require_club_wide(db, current_user, club)
+    if "time_zone" in changes and not can_set_time_zone(reach, current_user):
+        raise HTTPException(status.HTTP_403_FORBIDDEN, TIME_ZONE_FORBIDDEN)
     if "logo_url" in changes:
         club.logo_url = changes["logo_url"]
+    if "time_zone" in changes:
+        club.time_zone = changes["time_zone"]
 
     metadata = dict(club.metadata_json or {})
     profile = {**metadata.get("profile", {}), **changes}
     profile.pop("logo_url", None)
+    profile.pop("time_zone", None)
     # Reassign a new dict: in-place JSONB mutations are not tracked.
     club.metadata_json = {**metadata, "profile": profile}
     club.updated_at = utcnow()
@@ -898,7 +906,7 @@ async def update_club_profile(
     return ClubProfileOut(
         club_id=str(club.id),
         name=club.name,
-        profile={**profile, "logo_url": club.logo_url},
+        profile={**profile, "logo_url": club.logo_url, "time_zone": club.time_zone},
         ministry=ministries[0] if ministries else None,
         ministries=ministries,
         logo_url=club.logo_url,

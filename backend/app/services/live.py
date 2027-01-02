@@ -1,7 +1,8 @@
 """The live channel: tells the open screens that something changed, never what.
 
-A service notes the change on its session (`stage_enrollment`) and a hook publishes it only once
-the transaction commits. The screen then asks again the usual way, where permissions apply.
+A service notes the change on its session (`stage_enrollment`, `stage_agenda`) and a hook
+publishes it only once the transaction commits. The screen then asks again the usual way, where
+permissions apply.
 
 The broker lives in the memory of THIS process. With more than one instance or worker, a change
 only reaches the people connected to the one that made it: it would have to become a shared broker.
@@ -13,15 +14,15 @@ import time
 import uuid
 from collections.abc import AsyncIterator, Iterable
 
-from sqlalchemy import event, or_, select
+from sqlalchemy import event, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
 
-from app.models import ClubMembership, Guardianship, HonorEnrollment, User
-from app.people import minor_condition
+from app.models import ClubMembership, HonorEnrollment, User
 from app.rbac import (
-    CONSENT_GRANTED,
+    club_of_person,
     club_staff_in_good_standing,
+    consented_children,
     led_unit_ids,
     may_handle_minors,
     member_club,
@@ -35,6 +36,7 @@ LIFETIME_SECONDS = 600.0
 MAX_CONNECTIONS = 5
 
 ENROLLMENT = "enrollment"
+AGENDA = "agenda"
 
 PING = b": ping\n\n"
 # Without a `data` line the browser would drop the event.
@@ -162,21 +164,25 @@ broker = Broker()
 # ----------------------------------------------------------------------------
 # Topics
 # ----------------------------------------------------------------------------
+def agenda_topic(club_id: uuid.UUID) -> str:
+    return f"agenda:{club_id}"
+
+
 async def topics_for(db: AsyncSession, user: User) -> frozenset[str]:
     """What `user` hears of. Staff who may not handle minors get neither units nor club, and the
-    hierarchy and the secretary only their own: their screens refresh without the channel."""
+    hierarchy and the secretary only their own: their screens refresh without the channel.
+
+    The agenda is apart: whoever is of a club hears of it, and so does the guardian of a minor of
+    that club. The notice carries no content, so it asks for no church letter."""
     topics = {f"user:{user.id}"}
-    # The guardian's rule of `rbac.can_view_portfolio`.
     children = (
-        select(Guardianship.child_id)
-        .join(User, User.id == Guardianship.child_id)
-        .where(
-            Guardianship.guardian_id == user.id,
-            Guardianship.consent_status == CONSENT_GRANTED,
-            or_(minor_condition(), User.birth_date.is_(None)),
-        )
-    )
-    topics |= {f"user:{child_id}" for child_id in (await db.execute(children)).scalars()}
+        await db.scalars(select(User).where(User.id.in_(consented_children(user.id))))
+    ).all()
+    topics |= {f"user:{child.id}" for child in children}
+    for person in (user, *children):
+        own_club = await club_of_person(db, person)
+        if own_club is not None:
+            topics.add(agenda_topic(own_club.id))
 
     club = await member_club(db, user)
     if club is not None and may_handle_minors(user):
@@ -209,23 +215,30 @@ async def _topics_of(db: AsyncSession, enrollment: HonorEnrollment) -> frozenset
 # ----------------------------------------------------------------------------
 # Noted on the session, published by its commit
 # ----------------------------------------------------------------------------
-_STAGED = "live_enrollments"
+_STAGED = "live_changes"  # {(kind, id): topics}
 
 
 async def stage_enrollment(db: AsyncSession, enrollment: HonorEnrollment) -> None:
     """Tell of a change in `enrollment` if, and once, the transaction of `db` commits."""
     staged = db.sync_session.info.setdefault(_STAGED, {})
-    if enrollment.id not in staged:
-        staged[enrollment.id] = await _topics_of(db, enrollment)
+    change = (ENROLLMENT, enrollment.id)
+    if change not in staged:
+        staged[change] = await _topics_of(db, enrollment)
+
+
+def stage_agenda(db: AsyncSession, club_id: uuid.UUID) -> None:
+    """Tell that the agenda of the club changed if, and once, the transaction of `db` commits."""
+    staged = db.sync_session.info.setdefault(_STAGED, {})
+    staged[(AGENDA, club_id)] = frozenset({agenda_topic(club_id)})
 
 
 @event.listens_for(Session, "after_commit")
 def _publish_staged(session: Session) -> None:
     if session.in_nested_transaction():
         return  # the release of a savepoint: the transaction may still roll back
-    for enrollment_id, topics in session.info.pop(_STAGED, {}).items():
+    for (kind, entity_id), topics in session.info.pop(_STAGED, {}).items():
         try:
-            broker.publish(topics, ENROLLMENT, enrollment_id)
+            broker.publish(topics, kind, entity_id)
         except Exception as exc:  # already committed: the channel must not turn it into an error
             logger.error("live channel: a change was not published (%s)", type(exc).__name__)
 

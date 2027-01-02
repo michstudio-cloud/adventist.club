@@ -1,5 +1,6 @@
 """Sentry error tracking. A strict no-op unless SENTRY_DSN is set."""
 import logging
+import re
 
 from app.config import settings
 
@@ -19,6 +20,10 @@ SENSITIVE_KEYS = (
     "cookie",
     "dsn",
 )
+# The secret of a calendar link, which travels in the path (`agenda_feed.FEED_PATH`).
+_FEED_SECRET = re.compile(r"(/agenda/feed/)[^?#\s'\",]+")
+# A real one, as `security.generate_url_token` makes them.
+_WHOLE_FEED_SECRET = re.compile(r"/agenda/feed/([A-Za-z0-9_-]{43})\.ics")
 UNSAMPLED_PATHS = {"/", "/docs", "/redoc", "/openapi.json", "/api/v1/health"}
 
 
@@ -38,6 +43,31 @@ def _redact(value):
     return value
 
 
+def hide_feed_secret(text: str) -> str:
+    return _FEED_SECRET.sub(rf"\1{REDACTED}", text)
+
+
+def _hide_texts(value, secret: str | None):
+    if isinstance(value, str):
+        text = hide_feed_secret(value)
+        return text.replace(secret, REDACTED) if secret else text
+    if isinstance(value, dict):
+        return {key: _hide_texts(item, secret) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_hide_texts(item, secret) for item in value]
+    return value
+
+
+def _hide_feed_secrets(event):
+    """The address of a calendar out of every text of the event: it is also in the breadcrumbs, the
+    spans and the variables of each frame. There the secret goes alone too, inside the text of
+    other objects, so the one this request came with is looked for by itself."""
+    request = event.get("request")
+    url = request.get("url") if isinstance(request, dict) else None
+    came_with = _WHOLE_FEED_SECRET.search(url) if isinstance(url, str) else None
+    return _hide_texts(event, came_with[1] if came_with else None)
+
+
 def before_send(event, hint):
     request = event.get("request")
     if isinstance(request, dict):
@@ -49,7 +79,7 @@ def before_send(event, hint):
     for section in ("extra", "contexts"):
         if section in event:
             event[section] = _redact(event[section])
-    return event
+    return _hide_feed_secrets(event)
 
 
 def traces_sampler(sampling_context) -> float:

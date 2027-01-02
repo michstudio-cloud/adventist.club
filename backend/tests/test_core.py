@@ -3,11 +3,14 @@
 import pathlib
 import re
 
+import httpx
+import pytest
+from sqlalchemy import event
 from sqlalchemy.engine import make_url
 
 from app import monitoring
 from app.config import Settings
-from app.db import connect_args_for, normalize_database_url
+from app.db import connect_args_for, engine, normalize_database_url
 from tests.conftest import fetch_all, requires_db
 
 APP_DIR = pathlib.Path(__file__).resolve().parents[1] / "app"
@@ -21,6 +24,30 @@ async def test_root_and_health(client):
     health = await client.get("/api/v1/health")
     assert health.status_code == 200
     assert health.json() == {"ok": True, "service": "adventist.club", "database": "connected"}
+
+
+@requires_db
+@pytest.mark.parametrize("column", ["ministries.id", "organizations.time_zone"])
+async def test_health_fails_when_a_column_it_reads_is_missing(client, column):
+    """A deploy onto a database without 042_agenda.sql must not pass the health check."""
+    from app.main import app
+
+    table = column.split(".")[0]
+
+    def without_the_column(conn, cursor, statement, parameters, context, executemany):
+        return statement.replace(column, f"{table}.not_migrated"), parameters
+
+    event.listen(engine.sync_engine, "before_cursor_execute", without_the_column, retval=True)
+    try:
+        # As the server answers it: the client of the other tests raises the error instead.
+        transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as http:
+            broken = await http.get("/api/v1/health")
+    finally:
+        event.remove(engine.sync_engine, "before_cursor_execute", without_the_column)
+    assert (broken.status_code, broken.text) == (500, "Internal Server Error")
+    assert engine.pool.checkedout() == 0
+    assert (await client.get("/api/v1/health")).status_code == 200
 
 
 @requires_db

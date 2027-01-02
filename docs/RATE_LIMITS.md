@@ -61,6 +61,7 @@ vacío o ilegible usa el valor por omisión (con aviso), nunca apaga el límite.
 | `RATE_LIMIT_INVITATION_PREVIEW` | `30/minute` | Por IP: vistas previas de invitaciones de membresía, de consentimiento y de organización |
 | (sin variable) | `30/minute` | Por IP: `GET /sites/resolve` sin `X-Proxy-Auth` válido (la app web no tiene límite) |
 | (sin variable) | `10/hour` | Por persona (id de la cuenta): `GET /portfolio/enrollments/{id}/folder.pdf` |
+| (sin variable) | `120/hour` | Por enlace (id de la cuenta dueña): `GET /agenda/feed/{secreto}.ics` |
 | `PROXY_SHARED_SECRET` | sin valor | Secreto compartido con el servidor de Next (≥ 32 caracteres). Sin valor, `X-Proxy-Client-IP` nunca se cree |
 | `NODO_OPERADOR_TOKEN` | sin valor | Sólo en el nodo: token de coordinación (≥ 32 caracteres) para `/api/v1/nodo/operador/*`. Sin valor (o más corto), esas rutas responden 404 |
 

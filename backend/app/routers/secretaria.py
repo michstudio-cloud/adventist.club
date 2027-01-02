@@ -8,7 +8,7 @@ new columns, its CSV and the renewal of an invitation live with the rest of the 
 import uuid
 from datetime import date
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request, status
 from sqlalchemy import exists, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -24,6 +24,16 @@ from app.rbac import (
     profile_is_minor,
 )
 from app.reach import reach_of, require_club_wide
+from app.schemas.agenda import (
+    PlanCandidates,
+    PlanItemIn,
+    PlanItemUpdate,
+    PlanSignIn,
+    PlanSignOut,
+    RepeatIn,
+    RepeatOut,
+    RepeatSkipped,
+)
 from app.schemas.secretaria import (
     AttendanceSummary,
     AttendanceUpdate,
@@ -36,6 +46,7 @@ from app.schemas.secretaria import (
     OfficerCreate,
     OfficerOut,
     OfficerUpdate,
+    PlanItemOut,
     PublicOfficer,
     ServiceHoursSummary,
     SheetSaveOut,
@@ -47,13 +58,14 @@ from app.schemas.secretaria import (
 )
 from app.security import CLUB_SECRETARY, STUDENT, utcnow
 from app.services import attendance as attendance_service
-from app.services import club_score
+from app.services import club_classes, club_score
 from app.services import meeting_plans
 from app.services import meeting_sheet
 from app.services import memberships as membership_service
 from app.services import ministries as ministry_service
+from app.services import notifications
 from app.services import officers as officer_service
-from app.services import placement
+from app.services import placement, plan_sign
 from app.services import service_hours
 from app.services.invitations import DIRECTOR_JA
 
@@ -224,10 +236,15 @@ async def create_meeting(
         notes=payload.notes,
         programme=[line.model_dump() for line in payload.programme],
         ministry=payload.ministry,
+        starts_at=payload.starts_at,
+        ends_at=payload.ends_at,
+        ends_on=payload.ends_on,
+        place=payload.place,
+        bring=payload.bring,
         request=request,
     )
     await db.commit()
-    (card,) = await attendance_service.cards(db, [meeting])
+    (card,) = await attendance_service.cards(db, [meeting], time_zone=club.time_zone)
     return card
 
 
@@ -269,8 +286,9 @@ async def update_meeting(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """Any of `title`, `notes` and `programme`, for the director and the secretary; `ministry`,
-    only while its list is empty and for those of them who reach the whole club."""
+    """Only what comes, for the director and the secretary. Moving it (`held_on`) and cancelling
+    it (`cancelled`), only while its list is empty; `ministry`, also only for those of them who
+    reach the whole club."""
     club, meeting, sight = await _meeting_to_record(db, current_user, club_id, meeting_id)
     changes = payload.model_dump(exclude_unset=True)
     if not changes:
@@ -283,8 +301,50 @@ async def update_meeting(
         request=request,
     )
     await db.commit()
-    (card,) = await attendance_service.cards(db, [meeting])
+    (card,) = await attendance_service.cards(db, [meeting], time_zone=club.time_zone)
     return card
+
+
+@router.delete("/{club_id}/meetings/{meeting_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_meeting(
+    club_id: uuid.UUID,
+    meeting_id: uuid.UUID,
+    request: Request,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """With its plan, and only while its list is empty: for the director and the secretary."""
+    club, meeting, sight = await _meeting_to_record(db, current_user, club_id, meeting_id)
+    await attendance_service.delete_meeting(
+        db, club=club, meeting=meeting, actor=current_user, sight=sight, request=request
+    )
+    await db.commit()
+
+
+@router.post("/{club_id}/meetings/{meeting_id}/repeat", response_model=RepeatOut)
+async def repeat_meeting(
+    club_id: uuid.UUID,
+    meeting_id: uuid.UUID,
+    payload: RepeatIn,
+    request: Request,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """A copy every seven days up to `until`, for the director and the secretary. A date that
+    already has the same meeting is skipped, and said."""
+    club, meeting, sight = await _meeting_to_record(db, current_user, club_id, meeting_id)
+    created, skipped = await attendance_service.repeat_meeting(
+        db, club=club, meeting=meeting, actor=current_user, sight=sight, until=payload.until,
+        request=request,
+    )
+    await db.commit()
+    return RepeatOut(
+        created=await attendance_service.cards(db, created, time_zone=club.time_zone),
+        skipped=[
+            RepeatSkipped(held_on=day, reason=attendance_service.DUPLICATE_SKIP)
+            for day in skipped
+        ],
+    )
 
 
 @router.put(
@@ -327,6 +387,138 @@ async def clear_unit_plan(
         db, club=club, meeting=meeting, unit_id=unit_id, actor=current_user, request=request
     )
     await db.commit()
+
+
+async def _plan_item_out(
+    db: AsyncSession, actor: User, club: Organization, meeting: ClubMeeting, item_id: uuid.UUID
+) -> PlanItemOut:
+    """The item as the detail of the meeting shows it to whoever has just written it. Before the
+    commit: once the meeting is unlocked, somebody else may remove it."""
+    reading = await attendance_service.reading_scope(db, actor, club)
+    (item,) = await meeting_plans.items_of(db, actor, club, meeting, reading, only=item_id)
+    return item
+
+
+@router.post(
+    "/{club_id}/meetings/{meeting_id}/plan",
+    response_model=PlanItemOut,
+    status_code=status.HTTP_201_CREATED,
+)
+async def create_plan_item(
+    club_id: uuid.UUID,
+    meeting_id: uuid.UUID,
+    payload: PlanItemIn,
+    request: Request,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """For one unit: the director, the secretary or whoever leads it. For everybody: the
+    director and the secretary."""
+    club, meeting, sight = await _meeting_to_record(db, current_user, club_id, meeting_id)
+    item = await meeting_plans.create_item(
+        db, club=club, meeting=meeting, actor=current_user, sight=sight, payload=payload,
+        request=request,
+    )
+    saved = await _plan_item_out(db, current_user, club, meeting, item.id)
+    await db.commit()
+    return saved
+
+
+@router.patch("/{club_id}/meetings/{meeting_id}/plan/{plan_item_id}", response_model=PlanItemOut)
+async def update_plan_item(
+    club_id: uuid.UUID,
+    meeting_id: uuid.UUID,
+    plan_item_id: uuid.UUID,
+    payload: PlanItemUpdate,
+    request: Request,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Only what comes. `position` moves it to that place, and the others make room."""
+    club, meeting, sight = await _meeting_to_record(db, current_user, club_id, meeting_id)
+    item = await meeting_plans.get_item(db, meeting, plan_item_id)
+    changes = payload.model_dump(exclude_unset=True)
+    if not changes:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "No hay nada que actualizar")
+    await meeting_plans.update_item(
+        db, club=club, meeting=meeting, item=item, actor=current_user, sight=sight,
+        changes=changes, request=request,
+    )
+    saved = await _plan_item_out(db, current_user, club, meeting, item.id)
+    await db.commit()
+    return saved
+
+
+@router.delete(
+    "/{club_id}/meetings/{meeting_id}/plan/{plan_item_id}", status_code=status.HTTP_204_NO_CONTENT
+)
+async def delete_plan_item(
+    club_id: uuid.UUID,
+    meeting_id: uuid.UUID,
+    plan_item_id: uuid.UUID,
+    request: Request,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    club, meeting, sight = await _meeting_to_record(db, current_user, club_id, meeting_id)
+    item = await meeting_plans.get_item(db, meeting, plan_item_id)
+    await meeting_plans.delete_item(
+        db, club=club, meeting=meeting, item=item, actor=current_user, sight=sight,
+        request=request,
+    )
+    await db.commit()
+
+
+@router.get(
+    "/{club_id}/meetings/{meeting_id}/plan/{plan_item_id}/candidates",
+    response_model=PlanCandidates,
+)
+async def list_plan_candidates(
+    club_id: uuid.UUID,
+    meeting_id: uuid.UUID,
+    plan_item_id: uuid.UUID,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Whom a class item with a requirement is for, of those the caller reads, and to whom they
+    may sign it now."""
+    club = await _club_for_reader(db, current_user, club_id)
+    sight = await attendance_service.meeting_sight(db, current_user, club)
+    meeting = await attendance_service.get_meeting(db, club, meeting_id, sight=sight)
+    item = await meeting_plans.get_item(db, meeting, plan_item_id)
+    return await plan_sign.candidates(db, current_user, club, meeting, item)
+
+
+@router.post(
+    "/{club_id}/meetings/{meeting_id}/plan/{plan_item_id}/sign", response_model=PlanSignOut
+)
+async def sign_plan_item(
+    club_id: uuid.UUID,
+    meeting_id: uuid.UUID,
+    plan_item_id: uuid.UUID,
+    payload: PlanSignIn,
+    request: Request,
+    background: BackgroundTasks,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Signs the requirement to those present. 200 even when some are not signed: they come in
+    `skipped`. Each member signed is told as by the bulk sign of a class."""
+    club = await _club_for_reader(db, current_user, club_id)
+    await club_classes.require_signer(db, current_user, club)
+    sight = await attendance_service.meeting_sight(db, current_user, club)
+    meeting = await attendance_service.get_meeting(db, club, meeting_id, sight=sight)
+    item = await meeting_plans.get_item(db, meeting, plan_item_id)
+    since = utcnow()
+    result, signed = await plan_sign.sign_present(
+        db, current_user, club, meeting, item, sight, payload, request
+    )
+    if signed:
+        await notifications.queue_block_signed(
+            db, background, signed_by_enrollment=signed, since=since
+        )
+        await db.commit()
+    return result
 
 
 @router.put("/{club_id}/meetings/{meeting_id}/attendance", response_model=MeetingDetail)
@@ -520,6 +712,7 @@ async def public_profile(
         maps_url=club.maps_url,
         latitude=club.latitude,
         longitude=club.longitude,
+        time_zone=club.time_zone,
     )
 
 
